@@ -4,7 +4,11 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { atomicWrite, FileChangedError } from "./atomic-write";
+import {
+  atomicWrite,
+  FileChangedError,
+  syncExistingFile,
+} from "./atomic-write";
 
 describe("atomicWrite", () => {
   let directory: string;
@@ -15,6 +19,7 @@ describe("atomicWrite", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
@@ -35,6 +40,60 @@ describe("atomicWrite", () => {
     } finally {
       fs.closeSync(originalReader);
     }
+  });
+
+  it("publishes and resyncs a Windows file without a read-only flush", () => {
+    const target = path.join(directory, "draft.md");
+    fs.writeFileSync(target, "Before");
+    vi.stubGlobal(
+      "process",
+      Object.create(process, { platform: { value: "win32" } }),
+    );
+    const open = fs.openSync;
+    const sync = fs.fsyncSync;
+    const handleFlags = new Map<number, fs.OpenMode>();
+    const flushed = { files: 0, directories: 0 };
+    vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+      // Simulate Windows opening writable directories even when this test
+      // runs on Unix. Track the requested mode, not the test handle's mode.
+      const fd = open(file, file === directory ? "r" : flags, mode);
+      handleFlags.set(fd, flags ?? "r");
+      return fd;
+    });
+    vi.spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+      if (handleFlags.get(fd) === "r")
+        throw Object.assign(new Error("Flush requires write access"), {
+          code: "EPERM",
+        });
+      if (fs.fstatSync(fd).isDirectory()) flushed.directories++;
+      else {
+        sync(fd);
+        flushed.files++;
+      }
+    });
+
+    atomicWrite(target, "After");
+    syncExistingFile(target);
+
+    expect(flushed).toEqual({ files: 2, directories: 2 });
+    expect(fs.readFileSync(target, "utf8")).toBe("After");
+    expect(fs.readdirSync(directory)).toEqual(["draft.md"]);
+  });
+
+  it("still refuses a failed file flush on Windows", () => {
+    const target = path.join(directory, "draft.md");
+    fs.writeFileSync(target, "Before");
+    vi.stubGlobal(
+      "process",
+      Object.create(process, { platform: { value: "win32" } }),
+    );
+    vi.spyOn(fs, "fsyncSync").mockImplementation(() => {
+      throw Object.assign(new Error("File flush failed"), { code: "EPERM" });
+    });
+
+    expect(() => atomicWrite(target, "After")).toThrow("File flush failed");
+    expect(fs.readFileSync(target, "utf8")).toBe("Before");
+    expect(fs.readdirSync(directory)).toEqual(["draft.md"]);
   });
 
   it("writes through a symlink while preserving its target permissions and link", () => {
