@@ -1224,6 +1224,100 @@ test("an older notice queued during an own save cannot roll back its acknowledge
   expect(controller.getSnapshot().conflict).toBeNull();
 });
 
+test("an own save echo carrying an outside file update prepares and adopts it after acknowledgement", async () => {
+  let server = state();
+  server.review = {
+    ...server.review,
+    destinationPath: "/practice.md",
+    savedPath: "/practice.md",
+    savedText: server.draft.markdown,
+    autosave: "/practice.md",
+  };
+  server.disk = {
+    path: "/practice.md",
+    version: "one",
+    hash: "one",
+    text: server.draft.markdown,
+    availability: "available",
+  };
+  let release: ((result: SyncResult<ComparisonReviewData>) => void) | undefined;
+  let response: SyncResult<ComparisonReviewData> | undefined;
+  const requests: ReconcileRequest[] = [];
+  const api = async <T>(route: string, body?: object): Promise<T | null> => {
+    if (!body) return structuredClone(server) as T;
+    if (route.endsWith("/checkpoint"))
+      return { checkpointId: "preserved" } as T;
+    if (!route.endsWith("/reconcile")) throw new Error(`Unexpected ${route}`);
+    const request = body as ReconcileRequest;
+    requests.push(structuredClone(request));
+    server = commit(server, request);
+    if (request.writeFile) {
+      const text = request.draft.cleanMarkdown ?? request.draft.markdown;
+      server.disk = {
+        ...required(server.disk),
+        text,
+        version: `written-${server.revision}`,
+      };
+      server.review = { ...server.review, savedText: text };
+    }
+    if (!release) {
+      response = { status: "committed", state: structuredClone(server) };
+      return new Promise<T>((resolve) => {
+        release = (value) => resolve(value as T);
+      });
+    }
+    return { status: "committed", state: structuredClone(server) } as T;
+  };
+  const schema = getSchema([...createEditorExtensions(""), RevisionSource]);
+  const model = EditorState.create({ schema });
+  const prepare = vi.fn(
+    (
+      value: RevisionDraft,
+      options?: Parameters<NonNullable<RevisionRemoteAdapter["prepare"]>>[1],
+    ) => prepareRevisionDraft(value, model, options),
+  );
+  const adopt = vi.fn((_base: RevisionDraft, markdown: string) =>
+    draft(markdown),
+  );
+  const controller = install(server, api, { prepare, adopt });
+  await vi.advanceTimersByTimeAsync(0);
+  controller.updateDraft(() => draft("Saved first.\n\nLast.\n"));
+  const saving = controller.flush(false);
+  await vi.advanceTimersByTimeAsync(0);
+  if (!release || !response)
+    throw new Error("Expected a committed save with its HTTP reply held");
+  const requestsBeforeOutside = requests.length;
+  const incoming = `${required(server.disk).text}\nOutside insertion.\n`;
+  server.disk = {
+    ...required(server.disk),
+    text: incoming,
+    version: "outside",
+    hash: "outside",
+  };
+  server.review = { ...server.review, targetChanged: true };
+  server.registryGeneration = "outside";
+  await controller.refresh(true);
+  release(response);
+  await saving;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(controller.readDraft().markdown).toBe(incoming);
+  expect(controller.getSnapshot().conflict).toBeNull();
+  expect(prepare).toHaveBeenCalledWith(
+    { markdown: incoming, decisions: {}, reviewComments: [] },
+    { useSourceComments: true },
+  );
+  expect(adopt).toHaveBeenCalledWith(
+    expect.anything(),
+    incoming,
+    false,
+    expect.anything(),
+  );
+  expect(
+    requests.slice(requestsBeforeOutside).some((request) => request.writeFile),
+  ).toBe(false);
+  expect(server.disk?.text).toBe(incoming);
+});
+
 test("the first flush rebases preserved local work before it may write a newer loaded review", async () => {
   const initial = state("Original.\n");
   const latest = state("External.\n");

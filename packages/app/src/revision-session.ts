@@ -2309,6 +2309,9 @@ export class RevisionSessionController {
     ) {
       if (await this.applyAcknowledgment(state, own)) {
         if (this.finishAcknowledgment(own)) this.schedule(0);
+        // An own save echo can already carry a newer outside file version.
+        // Acknowledge the save, then prepare/adopt that authoritative source.
+        if (!this.diskSourceReady(state)) this.resumeLatestDiskAdoption();
       }
       return;
     }
