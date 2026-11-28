@@ -341,6 +341,55 @@ test("Revert keeps the existing clean file spelling when the accepted model is u
   expect(captured.draft?.cleanMarkdown).toBe(savedClean);
 });
 
+test("Undo and Redo of Keep retain a later root comment edit from the real rail", async () => {
+  const comment =
+    'A {==source anchor==}{>>Original root feedback<<}{id="c1" by="AI" at="2026-11-19T05:13:01.272Z"}.\n';
+  const source = `${prefix}{~~\n${oldBlocks}\n~>\n${newBlocks}\n~~}{#s24}\n\n${comment}`;
+  const latest = "Latest saved root feedback";
+  await renderSource(source, "decision-comment-history");
+  await click("comment-rail-s24-action-accept");
+  await click("comment-thread-c1");
+  await click("comment-rail-c1-action-edit");
+  const textarea = container.querySelector<HTMLTextAreaElement>(
+    '[data-testid="comment-rail-c1-editor"]',
+  );
+  if (!textarea) throw new Error("The real root comment editor did not open");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )?.set?.call(textarea, latest);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click("comment-rail-c1-action-save");
+  const latestComment = captured.draft?.reviewComments.find(
+    (item) => item.id === "c1",
+  );
+  expect(latestComment).toEqual(
+    expect.objectContaining({ content: latest, authorType: "ai" }),
+  );
+  const accepted = `${prefix}${newBlocks}\n\n${comment.replace("Original root feedback", latest)}`;
+  expect(captured.draft?.markdown).toBe(accepted);
+  await click("revision-undo");
+  expect(
+    captured.draft?.reviewComments.find((item) => item.id === "c1"),
+  ).toEqual(latestComment);
+  expect(captured.draft?.markdown).toBe(
+    source.replace("Original root feedback", latest),
+  );
+  expect(captured.draft?.reviewed).toEqual([]);
+  expect(captured.editor?.state.doc.textContent).toContain("Original setup.");
+  expect(captured.editor?.state.doc.textContent).toContain("Proposed setup.");
+  await click("revision-redo");
+  expect(
+    captured.draft?.reviewComments.find((item) => item.id === "c1"),
+  ).toEqual(latestComment);
+  expect(captured.draft?.markdown).toBe(accepted);
+  expect(captured.draft?.reviewed).toContainEqual(
+    expect.objectContaining({ decision: "accept", keptIds: ["s24"] }),
+  );
+});
+
 test("Keep flushes queued native edits before resolving the imported source", async () => {
   const source = `${prefix}{~~${oldBlocks}~>${newBlocks}~~}{#s24}${suffix}`;
   await renderSource(source, "queued-edit");

@@ -28,6 +28,7 @@ import {
 
 interface DecisionSourceSpelling {
   doc: Node;
+  comments: Map<string, CriticComment>;
   markdown: string;
   canonical: string;
   cleanMarkdown: string;
@@ -41,9 +42,28 @@ export interface NativeDecisionSpelling {
 /** Exact spellings belong only to explicit decisions and their source history. */
 export class RevisionDecisionSpelling {
   private snapshots = new Map<string, DecisionSourceSpelling>();
-  private reviewProof = new RevisionSpellingProof();
   private acceptedProof = new RevisionSpellingProof();
   private canonicalProof = new RevisionCanonicalSpellingProof();
+
+  private commentsMatch(
+    represented: Map<string, CriticComment>,
+    current: Map<string, CriticComment>,
+    privateIds: ReadonlySet<string>,
+  ) {
+    const signature = (comment: CriticComment) =>
+      JSON.stringify([
+        comment.content,
+        comment.authorType ?? "user",
+        comment.authorId ?? null,
+        comment.parentCommentId ?? null,
+        comment.scope ?? null,
+      ]);
+    return [...represented].every(([id, comment]) => {
+      if (privateIds.has(id)) return false;
+      const latest = current.get(id);
+      return latest !== undefined && signature(comment) === signature(latest);
+    });
+  }
 
   private cleanMatches(
     markdown: string,
@@ -73,13 +93,11 @@ export class RevisionDecisionSpelling {
       { frontmatter: metadata?.frontmatter, endmatter: metadata?.endmatter },
       privateIds,
     );
+    const parsed = parseRemoteRevision(markdown, state);
     if (
       !sameMetadata(documentMetadata(markdown), documentMetadata(canonical)) ||
-      (!this.reviewProof.matches(
-        markdown,
-        publicRevisionNode(doc, privateIds),
-        state,
-      ) &&
+      !this.commentsMatch(parsed.comments, comments, privateIds) ||
+      (!sameSourceContent(parsed.doc, publicRevisionNode(doc, privateIds)) &&
         !sameRevisionMarkup(markdown, canonical))
     ) {
       console.debug(
@@ -127,6 +145,7 @@ export class RevisionDecisionSpelling {
     }
     const snapshot = {
       doc,
+      comments: parsed.comments,
       markdown,
       canonical,
       cleanMarkdown,
@@ -231,7 +250,8 @@ export class RevisionDecisionSpelling {
     comments: Map<string, CriticComment>,
     privateIds: ReadonlySet<string>,
   ): DecisionSourceSpelling | null {
-    if (this.matches(prepared.after, doc, privateIds)) return prepared.after;
+    if (this.matches(prepared.after, doc, comments, privateIds))
+      return prepared.after;
     const metadata = doc.attrs.sourceMetadata;
     const canonical = serializeRevisionNode(
       doc,
@@ -253,6 +273,7 @@ export class RevisionDecisionSpelling {
   private matches(
     snapshot: DecisionSourceSpelling,
     doc: Node,
+    comments: Map<string, CriticComment>,
     privateIds: ReadonlySet<string>,
   ) {
     return (
@@ -263,8 +284,65 @@ export class RevisionDecisionSpelling {
       sameMetadata(
         documentMetadata(snapshot.canonicalClean),
         documentMetadata(cleanRevisionNode(doc)),
-      )
+      ) &&
+      this.commentsMatch(snapshot.comments, comments, privateIds)
     );
+  }
+
+  private rebaseComments(
+    markdown: string,
+    state: EditorState,
+    comments: Map<string, CriticComment>,
+    privateIds: ReadonlySet<string>,
+    snapshot?: DecisionSourceSpelling,
+  ) {
+    const source = snapshot ?? parseRemoteRevision(markdown, state);
+    if (this.commentsMatch(source.comments, comments, privateIds)) return null;
+    const metadata = source.doc.attrs.sourceMetadata;
+    const canonicalBefore =
+      snapshot?.canonical ??
+      serializeRevisionNode(
+        source.doc,
+        source.comments,
+        { frontmatter: metadata?.frontmatter, endmatter: metadata?.endmatter },
+        privateIds,
+      );
+    const currentMetadata = state.doc.attrs.sourceMetadata;
+    const canonical = serializeRevisionNode(
+      state.doc,
+      comments,
+      {
+        frontmatter: currentMetadata?.frontmatter,
+        endmatter: currentMetadata?.endmatter,
+      },
+      privateIds,
+    );
+    const withLatestComments = serializeRevisionNode(
+      source.doc,
+      comments,
+      {
+        frontmatter: metadata?.frontmatter,
+        endmatter: metadata?.endmatter,
+      },
+      privateIds,
+    );
+    // Only the represented comment registry may change here. New prose or
+    // document metadata must keep using the actual editor's ordinary fallback.
+    if (
+      !sameMetadata(
+        documentMetadata(canonicalBefore),
+        documentMetadata(canonical),
+      ) ||
+      !sameRevisionMarkup(withLatestComments, canonical)
+    )
+      return null;
+    const rebased = createSourceSpellingPreserver(
+      markdown,
+      canonicalBefore,
+    )(canonical);
+    return rebased === null
+      ? null
+      : this.snapshot(rebased, state.doc, state, comments, privateIds);
   }
 
   restore(
@@ -276,9 +354,10 @@ export class RevisionDecisionSpelling {
   ) {
     const snapshot = this.snapshots.get(markdown);
     const restored =
-      snapshot && this.matches(snapshot, state.doc, privateIds)
+      snapshot && this.matches(snapshot, state.doc, comments, privateIds)
         ? snapshot
-        : this.snapshot(markdown, state.doc, state, comments, privateIds);
+        : (this.snapshot(markdown, state.doc, state, comments, privateIds) ??
+          this.rebaseComments(markdown, state, comments, privateIds, snapshot));
     if (
       restored &&
       cleanSpelling !== undefined &&

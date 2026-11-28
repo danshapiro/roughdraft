@@ -159,3 +159,77 @@ test("restored decision source cannot replace changed document metadata", () => 
     spelling.restore(source, state, parsed.comments, new Set()),
   ).toBeNull();
 });
+
+test.each([
+  "cached",
+  "fresh",
+] as const)("%s decision restoration preserves the current represented comment body and author", (cache) => {
+  const source =
+    '# Comment history\n\nKeep {++new++}{#s24} text.\n\nA {==source anchor==}{>>Earlier feedback<<}{id="c1" by="AI" at="2026-11-19T05:13:01.272Z"}.\n';
+  const schema = getSchema([...createEditorExtensions(""), RevisionSource]);
+  const parsed = criticMarkdownToEditorState(source);
+  let state = EditorState.create({
+    doc: schema.nodeFromJSON({
+      ...parsed.doc,
+      attrs: {
+        ...parsed.doc.attrs,
+        sourceMetadata: {
+          markdown: source,
+          sourceSpelling: source,
+          frontmatter: parsed.frontmatter,
+          endmatter: parsed.endmatter,
+        },
+      },
+    }),
+  });
+  const spelling = new RevisionDecisionSpelling();
+  const prepared = spelling.begin(
+    source,
+    state,
+    ["s24"],
+    "accept",
+    parsed.comments,
+    new Set(),
+  );
+  if (!prepared)
+    throw new Error("The real native decision could not be prepared");
+  const transaction = state.tr;
+  expect(applySuggestionDecisions(transaction, ["s24"], "accept")).toBe(true);
+  const completed = spelling.complete(
+    prepared,
+    transaction.doc,
+    state,
+    parsed.comments,
+    new Set(),
+  );
+  if (!completed)
+    throw new Error("The real native decision could not be completed");
+  state = state.apply(transaction);
+  const original = parsed.comments.get("c1");
+  if (!original) throw new Error("The source comment was not parsed");
+  const current = new Map(parsed.comments);
+  current.set("c1", {
+    ...original,
+    content: "Latest feedback",
+    authorType: "user",
+    authorId: "Dan Review",
+  });
+  const restored = (
+    cache === "cached" ? spelling : new RevisionDecisionSpelling()
+  ).restore(completed.markdown, state, current, new Set());
+  const expected = source
+    .replace("{++new++}{#s24}", "new")
+    .replace("Earlier feedback", "Latest feedback")
+    .replace('by="AI"', 'by="Dan Review"');
+  expect(restored?.markdown).toBe(expected);
+  const represented = criticMarkdownToEditorState(
+    restored?.markdown ?? "",
+  ).comments.get("c1");
+  expect(represented).toEqual(
+    expect.objectContaining({
+      content: "Latest feedback",
+      authorType: "user",
+      authorId: "Dan Review",
+    }),
+  );
+});
