@@ -10,6 +10,9 @@ export default defineConfig({
     },
   },
   test: {
+    // Large editor fixtures parse real documents. Bound cross-file contention
+    // on shared hosts; each concurrency test still runs its own actors.
+    maxWorkers: 4,
     coverage: {
       provider: "v8",
       reportsDirectory: "../../coverage/app",

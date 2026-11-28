@@ -459,26 +459,29 @@ test.describe("basic editing audit", () => {
   });
 
   for (const key of ["Enter", "Shift+Enter"]) {
-    test(`native-file Suggest ${key} saves review markup and Revert restores the original`, async ({
+    test(`native-file Suggest ${key} saves review markup in the review and Revert restores the original`, async ({
       page,
+      request,
     }) => {
       const original = "Alpha beta gamma.\n";
       const filename = writeProjectFile(project, "native.md", original);
       await openMarkdownFile(page, filename);
-      await page.getByTestId("document-mode-trigger").click();
-      await page.getByTestId("document-mode-suggesting").click();
+      await page.getByTestId("revision-mode").click();
+      await page.getByTestId("revision-mode-suggest").click();
+      const id = new URL(page.url()).searchParams.get("comparison");
+      if (!id) throw new Error("The file has no saved review URL");
       await caret(page, "beta", "before");
       await page.keyboard.press(key);
       await page.keyboard.type("New ");
-      await expect
-        .poll(() => fs.readFileSync(filename, "utf8"))
-        .toContain("{~~");
-      await expect
-        .poll(() => fs.readFileSync(filename, "utf8"))
-        .toContain("New beta gamma.");
+      await expect.poll(() => draft(request, id)).toContain("{~~");
+      await expect.poll(() => draft(request, id)).toContain("New beta gamma.");
+      expect(fs.readFileSync(filename, "utf8")).toBe(original);
       await page.reload();
       await expect(page.getByTestId("document-review-rail")).toBeVisible();
-      await page.getByTestId("document-reject-all").click();
+      await expect(page.getByTestId("revision-pending")).toHaveText("1");
+      await page.getByTestId("revision-reject-all").click();
+      await expect(page.getByTestId("revision-pending")).toBeEmpty();
+      await expect(richTextEditor(page)).toHaveText("Alpha beta gamma.");
       await expect.poll(() => fs.readFileSync(filename, "utf8")).toBe(original);
     });
   }

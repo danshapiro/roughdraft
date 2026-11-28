@@ -158,7 +158,7 @@ const test = base.extend<{ lifecycle: Lifecycle }>({
       await expect(richTextEditor(page)).toBeVisible();
       await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        /^(Review saved|Saved to file)$/,
+        /^(Not saved to a file|Saved to file)$/,
       );
       await use({
         project,
@@ -818,7 +818,7 @@ for (const peerConnection of ["live", "reconnected"] as const) {
         .toContain("garden schedule");
       await expect(peer.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        /^(Review saved|Saved to file)$/,
+        /^(Not saved to a file|Saved to file)$/,
       );
       if (peerConnection === "reconnected") await peerContext.setOffline(true);
       held.release();

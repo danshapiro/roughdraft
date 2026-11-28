@@ -69,6 +69,17 @@ describe("server runtime regressions", () => {
     return { server, url: `http://127.0.0.1:${address.port}` };
   }
 
+  it("still refuses network-bound startup without its configured token", async () => {
+    const host = startChild(
+      "import {createServer} from './packages/server/src/index.ts'; await createServer(0);",
+      { ROUGHDRAFT_BIND_HOST: "0.0.0.0", ROUGHDRAFT_TOKEN: "" },
+    );
+    const [exitCode] = await once(host.child, "exit");
+    expect(exitCode).toBe(1);
+    expect(host.stderr()).toContain("refuses to bind");
+    expect(host.stdout()).not.toContain("Roughdraft running");
+  });
+
   it("keeps local filesystem APIs unavailable on a network-bound server", async () => {
     const probe = createHttpServer();
     await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
@@ -110,7 +121,6 @@ describe("server runtime regressions", () => {
       "/api/fs/list",
       "/api/pages",
       "/api/comparisons",
-      "/api/review-events/status",
     ]) {
       expect((await fetch(new URL(route, base))).status).toBe(403);
     }
@@ -129,55 +139,11 @@ describe("server runtime regressions", () => {
         content: "# Remote\n",
       }),
     });
-    expect(register.status).toBe(201);
-  });
-
-  it("keeps a connected remote stream alive after its connection deadline", async () => {
-    const host = await startHost();
-    const documentPath = path.join(fixture, "draft.md");
-    fs.writeFileSync(documentPath, "# Original\n");
-    // Shorten native deadlines so this tests the actual fetch body/abort boundary
-    // without making every suite run wait ten seconds.
-    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
-    vi.spyOn(AbortSignal, "timeout").mockImplementation(() =>
-      nativeTimeout(250),
-    );
-    const nativeSetTimeout = globalThis.setTimeout;
-    vi.spyOn(globalThis, "setTimeout").mockImplementation(
-      (callback, delay, ...args) =>
-        nativeSetTimeout(callback, delay === 10_000 ? 250 : delay, ...args),
-    );
-    let openedUrl: string | null = null;
-    let exited = false;
-    const cli = runCli(["open", documentPath, "--no-open", "--json"], {
-      env: { ROUGHDRAFT_HOST: host.url },
-      log: (message) => {
-        openedUrl = (JSON.parse(message) as { url: string }).url;
-      },
-      error: () => {},
-    }).finally(() => {
-      exited = true;
-    });
-    try {
-      await vi.waitFor(() => expect(openedUrl).not.toBeNull());
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      expect(exited).toBe(false);
-      const id = new URL(openedUrl as unknown as string).searchParams.get(
-        "session",
-      );
-      const save = await fetch(`${host.url}/api/remote-document/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: "# Later save\n" }),
-      });
-      expect(save.status).toBe(200);
-      await vi.waitFor(() =>
-        expect(fs.readFileSync(documentPath, "utf8")).toBe("# Later save\n"),
-      );
-    } finally {
-      host.server.closeAllConnections();
-      await cli;
-    }
+    expect(register.status).toBe(410);
+    expect((await register.json()).error).toContain("roughdraft edit");
+    expect(
+      (await fetch(new URL("/api/review-events/status", base))).status,
+    ).toBe(410);
   });
 
   it.each([

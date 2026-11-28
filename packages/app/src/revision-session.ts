@@ -56,7 +56,7 @@ export interface RevisionRemoteAdapter {
   /** Validate an immutable merged candidate without changing the live editor. */
   prepare?(
     draft: RevisionDraft,
-    options?: { beforeReflection?: boolean },
+    options?: { beforeReflection?: boolean; useSourceComments?: boolean },
   ): RevisionDraft | null;
   canRestorePrivateComment?(id: string, draft: unknown): boolean;
   apply(
@@ -441,7 +441,7 @@ export class RevisionSessionController {
   private checkpointEntryId: string | undefined;
   private checkpointRecoveryId: string | undefined;
   private checkpointEpisode: CheckpointEpisode | undefined;
-  private diskProjections = new Map<string, string>();
+  private diskProjections = new Map<string, string | null>();
   private diskAdoption: DiskAdoptionEntry | null = null;
   private diskAdoptionVariants = new Map<string, DiskAdoptionEntry>();
   private diskAdoptionGeneration = 0;
@@ -1251,6 +1251,7 @@ export class RevisionSessionController {
     if (adapter) this.adapterRegistered = true;
     this.unsubscribeUi?.();
     this.invalidateDiskAdoption();
+    if (adapter !== this.adapter) this.clearFailedDiskProjections();
     this.latestDiskAdoptionInputs = null;
     this.adapter = adapter;
     if (!adapter) this.projectionReady = false;
@@ -1863,7 +1864,7 @@ export class RevisionSessionController {
   }
   private rememberDiskProjection(
     state: SyncState<ComparisonReviewData>,
-    clean: string | undefined,
+    clean: string | null | undefined,
   ) {
     if (clean === undefined || !state.disk) return;
     this.diskProjections.set(this.diskKey(state), clean);
@@ -1871,6 +1872,81 @@ export class RevisionSessionController {
       this.diskProjections.delete(
         this.diskProjections.keys().next().value as string,
       );
+  }
+  private clearFailedDiskProjections() {
+    for (const [key, clean] of this.diskProjections)
+      if (clean === null) this.diskProjections.delete(key);
+  }
+  private diskProjectionReady(
+    state: SyncState<ComparisonReviewData>,
+    draft = this.current,
+  ) {
+    const disk = state.disk;
+    if (!state.review.destinationPath || disk?.availability !== "available")
+      return true;
+    if (draft.markdown === disk.text) {
+      this.rememberDiskProjection(state, draft.cleanMarkdown);
+      return true;
+    }
+    if (
+      typeof disk.text === "string" &&
+      disk.text === state.draft.cleanMarkdown
+    )
+      this.rememberDiskProjection(state, disk.text);
+    return typeof this.diskProjections.get(this.diskKey(state)) === "string";
+  }
+  private prepareDiskProjection(state: SyncState<ComparisonReviewData>) {
+    if (
+      this.diskProjectionReady(state) ||
+      this.diskProjections.has(this.diskKey(state)) ||
+      !this.adapter ||
+      typeof state.disk?.text !== "string"
+    )
+      return;
+    const adapter = this.adapter;
+    let clean: string | null = null;
+    let error: string | undefined;
+    try {
+      // The file, rather than the seed or current accepted prose, is the
+      // immutable baseline. Its exact spelling can differ from both of them.
+      const projected = adapter.prepare?.(
+        {
+          markdown: state.disk.text,
+          decisions: {},
+          reviewComments: [],
+        },
+        { useSourceComments: true },
+      );
+      if (
+        projected?.markdown === state.disk.text &&
+        typeof projected.cleanMarkdown === "string"
+      )
+        clean = projected.cleanMarkdown;
+    } catch (cause) {
+      // Unsupported source remains recoverable and cannot authorize a write.
+      error = errorMessage(cause);
+    }
+    if (adapter !== this.adapter || !this.diskAdoptionStateMatches(state))
+      return;
+    this.rememberDiskProjection(state, clean);
+    if (clean === null)
+      console.warn(
+        JSON.stringify({
+          severity: "warning",
+          component: "revision-session",
+          event: "disk-projection-unavailable",
+          path: state.disk.path,
+          version: state.disk.version,
+          ...(error ? { error } : {}),
+        }),
+      );
+  }
+  private waitForDiskProjection(state: SyncState<ComparisonReviewData>) {
+    this.wait(
+      "waiting",
+      "The file could not be checked safely. Your draft is preserved. Retry when the editor is ready.",
+      state,
+    );
   }
   private needsFileWrite(
     state: SyncState<ComparisonReviewData>,
@@ -1886,6 +1962,7 @@ export class RevisionSessionController {
       this.rememberDiskProjection(state, draft.cleanMarkdown);
       return false;
     }
+    if (!this.diskProjectionReady(state, draft)) return false;
     return Boolean(
       state.review.destinationPath &&
         (draft.cleanMarkdown ?? draft.markdown) !==
@@ -2232,6 +2309,9 @@ export class RevisionSessionController {
     ) {
       if (await this.applyAcknowledgment(state, own)) {
         if (this.finishAcknowledgment(own)) this.schedule(0);
+        // An own save echo can already carry a newer outside file version.
+        // Acknowledge the save, then prepare/adopt that authoritative source.
+        if (!this.diskSourceReady(state)) this.resumeLatestDiskAdoption();
       }
       return;
     }
@@ -2250,6 +2330,9 @@ export class RevisionSessionController {
       this.adapter?.adoptAsync &&
         (!state.disk || state.disk.availability === "available"),
     );
+    // Parse an unchanged file at most once per file version, outside the save
+    // queue. Rendering, local typing and repeated notices only read the cache.
+    this.prepareDiskProjection(state);
     const prepared = prepareOutsideQueue
       ? await this.incomingFor(state)
       : undefined;
@@ -2318,16 +2401,11 @@ export class RevisionSessionController {
         );
         return;
       }
-      if (
-        !this.diskProjections.has(this.diskKey(state)) &&
-        state.disk?.text === this.seed.markdown
-      )
-        this.rememberDiskProjection(
-          state,
-          this.current.markdown === this.seed.markdown
-            ? this.current.cleanMarkdown
-            : this.seed.cleanMarkdown,
-        );
+      if (!this.diskProjectionReady(state)) {
+        if (!this.adapter) this.retainIncoming(state);
+        else this.waitForDiskProjection(state);
+        return;
+      }
       if (sameReviewDraft(incoming, this.base)) {
         this.base = state.draft as RevisionDraft;
         this.baseRevision = state.revision;
@@ -2693,6 +2771,10 @@ export class RevisionSessionController {
         return false;
       }
       if (!this.state) return false;
+      if (!this.diskProjectionReady(this.state)) {
+        this.waitForDiskProjection(this.state);
+        return false;
+      }
       if (
         sameReviewDraft(this.current, this.base) &&
         !this.needsFileWrite(this.state) &&
@@ -2726,6 +2808,12 @@ export class RevisionSessionController {
         ? state.revision
         : this.baseRevision;
       const generation = preparedAttempt?.generation ?? this.generation;
+      if (reason !== "recreate" && !this.diskProjectionReady(state, snapshot)) {
+        this.waitForDiskProjection(state);
+        this.retainIncoming(state);
+        this.resumeIncoming();
+        return false;
+      }
       // The queue is free while disk preparation runs. A retry's newer CAS
       // version alone must not acknowledge prose that has not reached the editor.
       if (
@@ -2904,6 +2992,15 @@ export class RevisionSessionController {
               result.state,
               adoption ?? undefined,
             );
+            return false;
+          }
+          if (
+            reason !== "recreate" &&
+            !this.diskProjectionReady(result.state)
+          ) {
+            this.waitForDiskProjection(result.state);
+            this.retainIncoming(result.state);
+            this.resumeIncoming();
             return false;
           }
           if (!this.adapter?.rebasesBufferedDocument) this.adapter?.flush?.();
@@ -3485,6 +3582,7 @@ export class RevisionSessionController {
   };
   retry = async () => {
     this.invalidateDiskAdoption();
+    this.clearFailedDiskProjections();
     this.latestDiskAdoptionInputs = null;
     this.emit({ recoveryError: "" });
     if (this.operation && !(await this.resolvePending())) return false;

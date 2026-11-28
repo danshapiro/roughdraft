@@ -6,6 +6,7 @@ import {
   type Page,
   test,
 } from "@playwright/test";
+import { extractRoughdraftReviewIndex } from "@roughdraft/rfm";
 import {
   createMarkdownProject,
   openMarkdownFile,
@@ -183,23 +184,60 @@ test.describe("native text composition", () => {
 
   test("native file composition stays pending and Revert restores its original", async ({
     page,
+    request,
   }) => {
     const original = "Alpha beta.\n";
     const filename = writeProjectFile(project, "native.md", original);
     await openMarkdownFile(page, filename);
-    await page.getByTestId("document-mode-trigger").click();
-    await page.getByTestId("document-mode-suggesting").click();
+    await chooseSuggest(page);
+    const id = new URL(page.url()).searchParams.get("comparison");
+    if (!id) throw new Error("The file has no saved review URL");
     await richTextEditor(page).click();
     await page.keyboard.press("End");
     await setComposition(page, "n");
+    await expect(richTextEditor(page)).toHaveText("Alpha beta.n");
+    expect(fs.readFileSync(filename, "utf8")).toBe(original);
     await setComposition(page, "ni");
+    await expect(richTextEditor(page)).toHaveText("Alpha beta.ni");
+    expect((await draft(request, id)) ?? "").not.toContain("beta.n");
     await commitComposition(page, "你");
     await expect(richTextEditor(page)).not.toContainText("nni");
+    await expect(page.getByTestId("revision-pending")).toHaveText("1");
+    await expect
+      .poll(async () =>
+        extractRoughdraftReviewIndex(
+          (await draft(request, id)) ?? "",
+        ).items.filter((item) => item.kind === "suggestion"),
+      )
+      .toHaveLength(1);
+    for (const [view, text] of [
+      ["accepted", "Alpha beta.你"],
+      ["rejected", "Alpha beta."],
+    ] as const) {
+      await page.getByTestId("revision-view").click();
+      await page.getByTestId(`revision-view-${view}`).click();
+      await expect(
+        page.getByTestId("revision-preview").locator(".ProseMirror"),
+      ).toHaveText(text);
+      expect(fs.readFileSync(filename, "utf8")).toBe(original);
+    }
+    await page.getByTestId("revision-view").click();
+    await page.getByTestId("revision-view-changes").click();
+    expect(fs.readFileSync(filename, "utf8")).toBe(original);
     await expect(
       page.getByTestId(/^comment-rail-.*-action-reject$/),
     ).toHaveCount(1);
     await page.getByTestId(/^comment-rail-.*-action-reject$/).click();
     await expect(richTextEditor(page)).toHaveText("Alpha beta.");
+    await expect(page.getByTestId("revision-pending")).toBeEmpty();
     await expect.poll(() => fs.readFileSync(filename, "utf8")).toBe(original);
+    await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
+      "aria-label",
+      "Saved to file",
+    );
+    await page.reload();
+    await expect(richTextEditor(page)).toHaveText("Alpha beta.");
+    await expect(page.getByTestId("revision-pending")).toBeEmpty();
+    expect(fs.readFileSync(filename, "utf8")).toBe(original);
   });
 });

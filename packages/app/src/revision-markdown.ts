@@ -342,9 +342,15 @@ export async function copyRevisionMarkdown(markdown: string) {
 }
 
 export function downloadRevisionMarkdown(markdown: string, filename: string) {
-  const url = URL.createObjectURL(
+  downloadRevisionBlob(
     new Blob([markdown], { type: "text/markdown;charset=utf-8" }),
+    filename,
   );
+}
+
+/** Keep server file bytes intact, including their encoding and line endings. */
+export function downloadRevisionBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
   link.download = filename;

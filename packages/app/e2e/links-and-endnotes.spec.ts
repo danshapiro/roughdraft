@@ -3,8 +3,10 @@ import { expect, test } from "@playwright/test";
 import {
   createMarkdownProject,
   openMarkdownFile,
+  readCurrentReview,
   readProjectFile,
   removeMarkdownProject,
+  setRevisionMode,
   writeProjectFile,
 } from "./helpers";
 
@@ -28,12 +30,6 @@ const draft = [
   "",
   noteDefinition,
 ].join("\n");
-
-async function setMode(page: Page, name: "Suggesting" | "Editing" | "Viewing") {
-  await page.getByTestId("document-mode-trigger").click();
-  await page.getByRole("option", { name, exact: true }).click(); // selector-check-ignore: the option label is the control contract.
-  await expect(page.getByTestId("document-mode-trigger")).toContainText(name);
-}
 
 function linkPreview(page: Page) {
   return page.getByRole("dialog", { name: "Link preview", exact: true }); // selector-check-ignore: generated preview has a stable accessible label.
@@ -63,15 +59,15 @@ test("document links support clicks, previews and keyboard activation in every m
   page.on("pageerror", (error) => errors.push(error.message));
   const editor = page.getByTestId("rich-text-editor");
   try {
-    for (const mode of ["Suggesting", "Editing", "Viewing"] as const) {
+    for (const mode of ["Suggest", "Edit", "Read"] as const) {
       await openMarkdownFile(page, target);
-      await setMode(page, mode);
+      await setRevisionMode(page, mode);
       await editor
         .getByRole("link", { name: "Next", exact: true })
         .first()
         .click();
       await expect(editor).toContainText("The neighboring document.");
-      expect(new URL(page.url()).searchParams.get("path")).toBe(
+      expect((await readCurrentReview(page)).targetPath).toBe(
         target.replace(/Draft\.md$/, "Next.md"),
       );
       expect(readProjectFile(directory, "Draft.md")).toBe(draft);
@@ -161,14 +157,14 @@ test("formatted multiline endnotes retain repeated references through navigation
       .first()
       .click();
     await expect(references.last()).toBeFocused();
-    expect(new URL(page.url()).searchParams.get("path")).toBe(target);
+    expect((await readCurrentReview(page)).targetPath).toBe(target);
     await page.mouse.move(0, 0);
     await references.first().focus();
     await expect(preview).toContainText("A clear note");
     await page.keyboard.press("Escape");
     await expect(preview).toBeHidden();
 
-    await setMode(page, "Editing");
+    await setRevisionMode(page, "Edit");
     await page
       .locator('[data-testid="rich-text-editor"] p')
       .filter({ hasText: "Opening paragraph" })
@@ -205,7 +201,7 @@ for (const navigation of ["document link", "endnote preview link"] as const) {
     page.on("pageerror", (error) => errors.push(error.message));
     try {
       await openMarkdownFile(page, target);
-      await setMode(page, "Editing");
+      await setRevisionMode(page, "Edit");
       const editor = page.getByTestId("rich-text-editor");
       await page
         .locator('[data-testid="rich-text-editor"] p')
@@ -216,9 +212,9 @@ for (const navigation of ["document link", "endnote preview link"] as const) {
       const now = Date.now();
       await page.clock.install({ time: now });
       await page.clock.pauseAt(now + 1_000);
-      await expect(page.getByTestId("document-save-status")).toHaveAttribute(
+      await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        "Saved",
+        "Saved to file",
       );
       const savedBeforeTyping = readProjectFile(directory, "Draft.md");
       await page.keyboard.type("Pending edit. ");
@@ -232,6 +228,10 @@ for (const navigation of ["document link", "endnote preview link"] as const) {
         )
           savedWhenNavigating = readProjectFile(directory, "Draft.md");
       });
+      const navigationCommitted = page.waitForURL(
+        (url) => url.searchParams.get("path") === destination,
+        { waitUntil: "commit" },
+      );
       if (navigation === "endnote preview link") {
         await editor
           .getByRole("link", { name: "Endnote 1", exact: true })
@@ -249,10 +249,7 @@ for (const navigation of ["document link", "endnote preview link"] as const) {
           .first()
           .click();
       }
-      await page.waitForURL(
-        (url) => url.searchParams.get("path") === destination,
-        { waitUntil: "commit" },
-      );
+      await navigationCommitted;
       expect(savedWhenNavigating).toContain("Pending edit. Opening paragraph");
       expect(readProjectFile(directory, "Draft.md")).toContain(
         "Pending edit. Opening paragraph",
@@ -261,6 +258,7 @@ for (const navigation of ["document link", "endnote preview link"] as const) {
       // Let the destination's deferred editor mount after navigation commits.
       await page.clock.resume();
       await expect(editor).toContainText("The neighboring document.");
+      expect((await readCurrentReview(page)).targetPath).toBe(destination);
       expect(readProjectFile(directory, "Draft.md")).toContain(
         "Pending edit. Opening paragraph",
       );

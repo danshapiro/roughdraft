@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import { createServer as createHttpServer, type Server } from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateRoughdraftMarkdown } from "@roughdraft/rfm";
@@ -84,7 +83,9 @@ describe("cli", () => {
   );
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "roughdraft-cli-"));
+    const temporaryRoot = path.join(serverRoot, ".test-tmp");
+    fs.mkdirSync(temporaryRoot, { recursive: true });
+    tempDir = fs.mkdtempSync(path.join(temporaryRoot, "roughdraft-cli-"));
     stateDir = path.join(tempDir, "state");
     projectDir = path.join(tempDir, "project");
     devFrontendStateFile = path.join(tempDir, "dev-frontend.json");
@@ -94,13 +95,6 @@ describe("cli", () => {
     serverByPid = new Map<number, StartedServer>();
     portByPid = new Map<number, number>();
   });
-
-  function expectedOpenUrl(baseUrl: string, documentPath: string): string {
-    const url = new URL(baseUrl);
-    url.pathname = "/";
-    url.searchParams.set("path", documentPath);
-    return url.toString();
-  }
 
   function parseOnlyJsonLog<T>(logs: string[]): T {
     expect(logs).toHaveLength(1);
@@ -198,6 +192,7 @@ describe("cli", () => {
           projectDir: nextProjectDir,
           serverRoot,
           staticDirPath: nextProjectDir,
+          comparisonsDir: path.join(tempDir, "comparisons"),
         });
         const started = await listenOnLoopbackServers(port, app);
         runningPids.add(pid);
@@ -343,33 +338,10 @@ describe("cli", () => {
     expect(typeof persisted.startedAt).toBe("string");
   });
 
-  it("auto-starts from open and opens the requested markdown file URL", async () => {
-    const test = createTestDependencies();
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
-
-    const exitCode = await runCli(
-      ["open", documentPath, "--no-watch"],
-      test.deps,
-    );
-    const persisted = JSON.parse(
-      fs.readFileSync(getServerStateFilePath(test.deps.env), "utf8"),
-    ) as { port: number };
-
-    expect(exitCode).toBe(0);
-    expect(test.getSpawnCount()).toBe(1);
-    expect(test.getLastOpenedUrl()).toBe(
-      expectedOpenUrl(`http://localhost:${persisted.port}`, documentPath),
-    );
-    expect(fs.existsSync(getServerStateFilePath(test.deps.env))).toBeTruthy();
-  });
-
   it("prints an update notice after a successful human-readable command", async () => {
     const test = createTestDependencies();
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
 
-    const exitCode = await runCli(["open", documentPath, "--no-watch"], {
+    const exitCode = await runCli(["start"], {
       ...test.deps,
       resolveUpdateStatus: async () => ({
         packageName: "roughdraft",
@@ -388,34 +360,27 @@ describe("cli", () => {
 
   it("does not add an update notice to JSON command output", async () => {
     const test = createTestDependencies();
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
 
-    const exitCode = await runCli(
-      ["open", documentPath, "--no-watch", "--json"],
-      {
-        ...test.deps,
-        resolveUpdateStatus: async () => ({
-          packageName: "roughdraft",
-          currentVersion: "0.1.1",
-          latestVersion: "0.1.3",
-          updateAvailable: true,
-          updateCommand: "npm i -g roughdraft@latest",
-        }),
-      },
-    );
-    const payload = parseOnlyJsonLog<{ opened: boolean }>(test.logs);
+    const exitCode = await runCli(["start", "--json"], {
+      ...test.deps,
+      resolveUpdateStatus: async () => ({
+        packageName: "roughdraft",
+        currentVersion: "0.1.1",
+        latestVersion: "0.1.3",
+        updateAvailable: true,
+        updateCommand: "npm i -g roughdraft@latest",
+      }),
+    });
+    const payload = parseOnlyJsonLog<{ running: boolean }>(test.logs);
 
     expect(exitCode).toBe(0);
-    expect(payload.opened).toBe(true);
+    expect(payload.running).toBe(true);
   });
 
   it("keeps the original command result when the update check fails", async () => {
     const test = createTestDependencies();
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
 
-    const exitCode = await runCli(["open", documentPath, "--no-watch"], {
+    const exitCode = await runCli(["start"], {
       ...test.deps,
       resolveUpdateStatus: async () => {
         throw new Error("registry unavailable");
@@ -424,81 +389,6 @@ describe("cli", () => {
 
     expect(exitCode).toBe(0);
     expect(test.logs).not.toContain("registry unavailable");
-  });
-
-  it("reuses a connected document window before opening another browser window", async () => {
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
-
-    let postedOpenRequest: { path?: string; url?: string } | null = null;
-    let lastOpenedUrl: string | null = null;
-    const deps = createCliDependencies({
-      env: {
-        ...process.env,
-        ROUGHDRAFT_STATE_DIR: stateDir,
-      },
-      cwd: projectDir,
-      fetchImpl: async (input, init) => {
-        const url =
-          input instanceof URL
-            ? input
-            : new URL(
-                typeof input === "string" ? input : input.url,
-                "http://localhost",
-              );
-
-        if (
-          url.pathname === "/api/status" &&
-          url.port === String(ROUGHDRAFT_DEFAULT_PORT)
-        ) {
-          return new Response(
-            JSON.stringify({
-              backend: "local-files",
-              port: ROUGHDRAFT_DEFAULT_PORT,
-              projectDir,
-              serverRoot,
-            }),
-            {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            },
-          );
-        }
-
-        if (url.pathname === "/api/open-request" && init?.method === "POST") {
-          postedOpenRequest = JSON.parse(String(init.body));
-          return new Response(JSON.stringify({ delivered: true }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-
-        throw new Error("connect ECONNREFUSED");
-      },
-      isProcessRunning: () => false,
-      stopProcess: async () => {},
-      spawnServerProcess: async () => {
-        throw new Error("should not spawn");
-      },
-      openUrl: (url) => {
-        lastOpenedUrl = url;
-        return "browser";
-      },
-      log: () => {},
-      error: () => {},
-    });
-
-    const exitCode = await runCli(["open", documentPath, "--no-watch"], deps);
-
-    expect(exitCode).toBe(0);
-    expect(postedOpenRequest).toEqual({
-      path: documentPath,
-      url: expectedOpenUrl(
-        `http://localhost:${ROUGHDRAFT_DEFAULT_PORT}`,
-        documentPath,
-      ),
-    });
-    expect(lastOpenedUrl).toBeNull();
   });
 
   it("opens the default browser on macOS when Chrome is installed but not the default browser", () => {
@@ -640,238 +530,62 @@ describe("cli", () => {
     ]);
   });
 
-  it("prints only the document URL from open --print-url", async () => {
+  const viewerShell =
+    '<html><head><title>Roughdraft</title></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>';
+
+  it.each([
+    "full-dev",
+    "preview-web",
+  ] as const)("opens a modern saved review through the matching %s frontend", async (mode) => {
     const test = createTestDependencies();
+    test.deps.env.ROUGHDRAFT_PUBLIC_URL = "";
     const documentPath = path.join(projectDir, "draft.md");
     fs.writeFileSync(documentPath, "# Draft\n");
-
-    const exitCode = await runCli(
-      ["open", documentPath, "--print-url"],
-      test.deps,
+    fs.writeFileSync(path.join(projectDir, "index.html"), viewerShell);
+    const running = await ensureServerRunning(test.deps, { projectDir });
+    const frontendUrl = "http://localhost:15173/";
+    fs.writeFileSync(
+      devFrontendStateFile,
+      JSON.stringify({
+        apiPort: mode === "full-dev" ? running.server.port : null,
+        appPort: 15173,
+        mode,
+        repoRoot: serverRoot,
+        startedAt: new Date().toISOString(),
+        url: frontendUrl,
+      }),
     );
-    const persisted = JSON.parse(
-      fs.readFileSync(getServerStateFilePath(test.deps.env), "utf8"),
-    ) as { port: number };
-
-    expect(exitCode).toBe(0);
-    expect(test.logs).toEqual([
-      expectedOpenUrl(`http://localhost:${persisted.port}`, documentPath),
-    ]);
-    expect(test.getLastOpenedUrl()).toBeNull();
-  });
-
-  it("emits JSON from open --no-watch --json without scraping human prose", async () => {
-    const test = createTestDependencies();
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
-
-    const exitCode = await runCli(
-      ["open", documentPath, "--no-watch", "--json"],
-      test.deps,
-    );
-    const persisted = JSON.parse(
-      fs.readFileSync(getServerStateFilePath(test.deps.env), "utf8"),
-    ) as { port: number };
-    const payload = parseOnlyJsonLog<{
-      opened: boolean;
+    const fetchBackend = test.deps.fetchImpl;
+    test.deps.fetchImpl = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin === new URL(frontendUrl).origin) {
+        const backend = new URL(running.server.url);
+        backend.pathname = url.pathname;
+        backend.search = url.search;
+        const response = await fetchBackend(backend, init);
+        return new Response(await response.arrayBuffer(), {
+          status: response.status,
+          headers: response.headers,
+        });
+      }
+      return fetchBackend(input, init);
+    };
+    expect(await runCli([documentPath, "--json"], test.deps)).toBe(0);
+    const opened = JSON.parse(test.logs[0]) as {
+      event: string;
       url: string;
-      serverUrl: string;
-      path: string;
-      openMode: string;
-    }>(test.logs);
-
-    expect(exitCode).toBe(0);
-    expect(payload).toEqual({
-      opened: true,
-      url: expectedOpenUrl(`http://localhost:${persisted.port}`, documentPath),
-      serverUrl: `http://localhost:${persisted.port}`,
-      path: documentPath,
-      openMode: "disabled",
-    });
-  });
-
-  it("prefers the live dev frontend URL when it matches this checkout", async () => {
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
-    fs.writeFileSync(
-      devFrontendStateFile,
-      `${JSON.stringify(
-        {
-          apiPort: 3000,
-          appPort: 5173,
-          mode: "full-dev",
-          repoRoot: serverRoot,
-          startedAt: new Date().toISOString(),
-          url: "http://localhost:5173",
-        },
-        null,
-        2,
-      )}\n`,
+      comparisonId: string;
+      comparison: { editor: string; handoff: string };
+    };
+    expect(opened.event).toBe("comparison.opened");
+    expect(opened.comparison.editor).toBe("unified");
+    expect(opened.comparison.handoff).toBe("chat");
+    expect(new URL(opened.url).origin).toBe(new URL(frontendUrl).origin);
+    expect(new URL(opened.url).searchParams.get("comparison")).toBe(
+      opened.comparisonId,
     );
-
-    let lastOpenedUrl: string | null = null;
-    let spawnCount = 0;
-
-    const deps = createCliDependencies({
-      env: {
-        ...process.env,
-        ROUGHDRAFT_STATE_DIR: stateDir,
-        ROUGHDRAFT_DEV_FRONTEND_STATE_FILE: devFrontendStateFile,
-      },
-      cwd: projectDir,
-      fetchImpl: async (input, init) => {
-        const url =
-          input instanceof URL
-            ? input
-            : new URL(
-                typeof input === "string" ? input : input.url,
-                "http://localhost",
-              );
-
-        if (url.pathname === "/api/status" && url.port === "5173") {
-          return new Response(
-            JSON.stringify({
-              backend: "local-files",
-              projectDir,
-              serverRoot,
-            }),
-            {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            },
-          );
-        }
-
-        return fetch(input, init);
-      },
-      spawnServerProcess: async () => {
-        spawnCount += 1;
-        throw new Error("should not spawn");
-      },
-      isProcessRunning: (pid) => runningPids.has(pid),
-      stopProcess: async (pid) => {
-        const server = serverByPid.get(pid);
-        if (server) {
-          await server.close();
-        }
-        serverByPid.delete(pid);
-        portByPid.delete(pid);
-        runningPids.delete(pid);
-      },
-      openUrl: (url) => {
-        lastOpenedUrl = url;
-        return "disabled";
-      },
-      log: () => {},
-      error: () => {},
-    });
-
-    const exitCode = await runCli(["open", documentPath, "--no-watch"], deps);
-
-    expect(exitCode).toBe(0);
-    expect(spawnCount).toBe(0);
-    expect(lastOpenedUrl).toBe(
-      expectedOpenUrl("http://localhost:5173", documentPath),
-    );
-  });
-
-  it("posts the default open watcher to the dev API behind the live frontend", async () => {
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
-    fs.writeFileSync(
-      devFrontendStateFile,
-      `${JSON.stringify(
-        {
-          apiPort: 3000,
-          appPort: 5173,
-          mode: "full-dev",
-          repoRoot: serverRoot,
-          startedAt: new Date().toISOString(),
-          url: "http://localhost:5173",
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
-    let lastOpenedUrl: string | null = null;
-    let watchUrl: string | null = null;
-    let spawnCount = 0;
-
-    const deps = createCliDependencies({
-      env: {
-        ...process.env,
-        ROUGHDRAFT_STATE_DIR: stateDir,
-        ROUGHDRAFT_DEV_FRONTEND_STATE_FILE: devFrontendStateFile,
-      },
-      cwd: projectDir,
-      fetchImpl: async (input, _init) => {
-        const url =
-          input instanceof URL
-            ? input
-            : new URL(
-                typeof input === "string" ? input : input.url,
-                "http://localhost",
-              );
-
-        if (url.pathname === "/api/status" && url.port === "5173") {
-          return new Response(
-            JSON.stringify({
-              backend: "local-files",
-              port: 3000,
-              projectDir,
-              serverRoot,
-            }),
-            {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            },
-          );
-        }
-
-        if (url.pathname === "/api/review-events/watch") {
-          watchUrl = url.toString();
-          return new Response(
-            JSON.stringify({
-              events: [{ documentPath, type: "review.completed" }],
-              timedOut: false,
-              nextSequence: 2,
-            }),
-            {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            },
-          );
-        }
-
-        throw new Error(`Unexpected request: ${url.toString()}`);
-      },
-      spawnServerProcess: async () => {
-        spawnCount += 1;
-        throw new Error("should not spawn");
-      },
-      isProcessRunning: () => false,
-      stopProcess: async () => {},
-      openUrl: (url) => {
-        lastOpenedUrl = url;
-        return "disabled";
-      },
-      log: () => {},
-      error: () => {},
-      resolveUpdateStatus: noUpdateStatus,
-    });
-
-    const exitCode = await runCli(
-      ["open", documentPath, "--json", "--batch-window", "0"],
-      deps,
-    );
-
-    expect(exitCode).toBe(0);
-    expect(spawnCount).toBe(0);
-    expect(lastOpenedUrl).toBe(
-      expectedOpenUrl("http://localhost:5173", documentPath),
-    );
-    expect(watchUrl).toBe("http://localhost:3000/api/review-events/watch");
+    expect(test.getLastOpenedUrl()).toBe(opened.url);
+    expect(test.getSpawnCount()).toBe(1);
   });
 
   it("falls back to the api server URL when the dev frontend hint is stale", async () => {
@@ -894,100 +608,90 @@ describe("cli", () => {
     );
 
     const test = createTestDependencies();
-    const exitCode = await runCli(
-      ["open", documentPath, "--no-watch"],
-      test.deps,
-    );
+    test.deps.env.ROUGHDRAFT_PUBLIC_URL = "";
+    fs.writeFileSync(path.join(projectDir, "index.html"), viewerShell);
+    const exitCode = await runCli(["edit", documentPath, "--json"], test.deps);
     const persisted = JSON.parse(
       fs.readFileSync(getServerStateFilePath(test.deps.env), "utf8"),
     ) as { port: number };
 
     expect(exitCode).toBe(0);
     expect(test.getSpawnCount()).toBe(1);
-    expect(test.getLastOpenedUrl()).toBe(
-      expectedOpenUrl(`http://localhost:${persisted.port}`, documentPath),
+    const opened = JSON.parse(test.logs[0]) as {
+      url: string;
+      comparisonId: string;
+    };
+    expect(new URL(opened.url).origin).toBe(
+      `http://localhost:${persisted.port}`,
     );
+    expect(new URL(opened.url).searchParams.get("comparison")).toBe(
+      opened.comparisonId,
+    );
+    expect(test.getLastOpenedUrl()).toBe(opened.url);
   });
 
-  it("uses the preview-web frontend URL when that workflow is active", async () => {
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
-    fs.writeFileSync(
-      devFrontendStateFile,
-      `${JSON.stringify(
-        {
-          apiPort: null,
-          appPort: 5174,
-          mode: "preview-web",
-          repoRoot: serverRoot,
-          startedAt: new Date().toISOString(),
-          url: "http://localhost:5174",
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
-    let lastOpenedUrl: string | null = null;
-    let spawnCount = 0;
-
-    const deps = createCliDependencies({
-      env: {
-        ...process.env,
-        ROUGHDRAFT_STATE_DIR: stateDir,
-        ROUGHDRAFT_DEV_FRONTEND_STATE_FILE: devFrontendStateFile,
-      },
-      cwd: projectDir,
-      fetchImpl: async (input) => {
-        const url =
-          input instanceof URL
-            ? input
-            : new URL(
-                typeof input === "string" ? input : input.url,
-                "http://localhost",
-              );
-
-        if (url.href === "http://localhost:5174/") {
-          return new Response("<!doctype html><html></html>", {
-            status: 200,
-            headers: { "Content-Type": "text/html" },
-          });
-        }
-
-        throw new Error("connect ECONNREFUSED");
-      },
-      spawnServerProcess: async () => {
-        spawnCount += 1;
-        throw new Error("should not spawn");
-      },
-      isProcessRunning: () => false,
-      stopProcess: async () => {},
-      openUrl: (url) => {
-        lastOpenedUrl = url;
-        return "disabled";
-      },
-      log: () => {},
-      error: () => {},
-    });
-
-    const exitCode = await runCli(["open", documentPath, "--no-watch"], deps);
-
-    expect(exitCode).toBe(0);
-    expect(spawnCount).toBe(0);
-    expect(lastOpenedUrl).toBe(
-      expectedOpenUrl("http://localhost:5174", documentPath),
-    );
-  });
-
-  it("rejects missing markdown files before opening", async () => {
+  it("creates a named Markdown file and opens its bound saved review", async () => {
     const test = createTestDependencies();
     const missingPath = path.join(projectDir, "missing.md");
+    test.deps.env.ROUGHDRAFT_PUBLIC_URL = "";
+    fs.writeFileSync(path.join(projectDir, "index.html"), viewerShell);
 
-    const exitCode = await runCli(["open", missingPath], test.deps);
+    const exitCode = await runCli(["edit", missingPath, "--json"], test.deps);
+
+    expect(exitCode).toBe(0);
+    expect(test.getSpawnCount()).toBe(1);
+    expect(fs.readFileSync(missingPath)).toEqual(Buffer.alloc(0));
+    const opened = parseOnlyJsonLog<{
+      event: string;
+      url: string;
+      comparisonId: string;
+      comparison: {
+        mode: string;
+        targetPath: string;
+        destinationPath: string;
+        liveSourcePath: string;
+        autosave: string;
+        savedText: string;
+      };
+    }>(test.logs);
+    expect(opened).toMatchObject({
+      event: "comparison.opened",
+      comparison: {
+        mode: "document",
+        targetPath: missingPath,
+        destinationPath: missingPath,
+        liveSourcePath: missingPath,
+        autosave: missingPath,
+        savedText: "",
+      },
+    });
+    expect(new URL(opened.url).searchParams.get("comparison")).toBe(
+      opened.comparisonId,
+    );
+    expect(test.getLastOpenedUrl()).toBe(opened.url);
+    const stored = JSON.parse(
+      fs.readFileSync(
+        path.join(tempDir, "comparisons", `${opened.comparisonId}.json`),
+        "utf8",
+      ),
+    );
+    expect(stored).toMatchObject({
+      id: opened.comparisonId,
+      targetPath: missingPath,
+      destinationPath: missingPath,
+    });
+  });
+
+  it("rejects a missing parent directory without starting a server or creating files", async () => {
+    const test = createTestDependencies();
+    const missingParent = path.join(projectDir, "missing-folder");
+    const missingPath = path.join(missingParent, "draft.md");
+
+    const exitCode = await runCli(["edit", missingPath], test.deps);
 
     expect(exitCode).toBe(1);
     expect(test.getSpawnCount()).toBe(0);
-    expect(test.errors).toContain(`Path not found: ${missingPath}`);
+    expect(fs.existsSync(missingParent)).toBe(false);
     expect(test.getLastOpenedUrl()).toBeNull();
   });
 
@@ -1046,159 +750,6 @@ describe("cli", () => {
       startedAt: result.server.startedAt,
       stateFile: getServerStateFilePath(test.deps.env),
       managed: true,
-    });
-  });
-
-  it("prints watch and mcp in top-level help", async () => {
-    const test = createTestDependencies();
-
-    const exitCode = await runCli(["--help"], test.deps);
-
-    expect(exitCode).toBe(0);
-    expect(test.logs.join("\n")).toContain("watch <path>");
-    expect(test.logs.join("\n")).toContain("mcp");
-  });
-
-  it("waits for a review completed event from watch --json", async () => {
-    const test = createTestDependencies();
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
-
-    const watchPromise = runCli(
-      [
-        "watch",
-        documentPath,
-        "--json",
-        "--timeout",
-        "2",
-        "--batch-window",
-        "0",
-      ],
-      test.deps,
-    );
-
-    let persisted: { port: number } | null = null;
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const stateFile = getServerStateFilePath(test.deps.env);
-      if (fs.existsSync(stateFile)) {
-        persisted = JSON.parse(fs.readFileSync(stateFile, "utf8")) as {
-          port: number;
-        };
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-
-    expect(persisted).not.toBeNull();
-    await fetch(`http://localhost:${persisted?.port}/api/review-events`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        projectPath: projectDir,
-        path: "draft.md",
-        overallComment: "Please prioritize the CLI contract.",
-      }),
-    });
-
-    const exitCode = await watchPromise;
-    const payload = parseOnlyJsonLog<{
-      timedOut: boolean;
-      events: Array<{
-        documentPath: string;
-        overallComment?: string;
-        type: string;
-      }>;
-    }>(test.logs);
-
-    expect(exitCode).toBe(0);
-    expect(payload.timedOut).toBe(false);
-    expect(payload.events).toHaveLength(1);
-    expect(payload.events[0]).toMatchObject({
-      documentPath,
-      overallComment: "Please prioritize the CLI contract.",
-      type: "review.completed",
-    });
-  });
-
-  it("opens a document and waits for the next review event by default from open --json", async () => {
-    const test = createTestDependencies();
-    const documentPath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(documentPath, "# Draft\n");
-    let watchRequestBody: {
-      timeoutSeconds?: number;
-      batchWindowSeconds?: number;
-    } | null = null;
-    const deps = {
-      ...test.deps,
-      fetchImpl: async (input: Parameters<typeof fetch>[0], init) => {
-        const url =
-          input instanceof URL
-            ? input
-            : new URL(
-                typeof input === "string" ? input : input.url,
-                "http://localhost",
-              );
-        if (
-          url.pathname === "/api/review-events/watch" &&
-          typeof init?.body === "string"
-        ) {
-          watchRequestBody = JSON.parse(init.body) as {
-            timeoutSeconds?: number;
-            batchWindowSeconds?: number;
-          };
-        }
-        return test.deps.fetchImpl(input, init);
-      },
-    };
-
-    const watchPromise = runCli(
-      ["open", documentPath, "--json", "--batch-window", "0"],
-      deps,
-    );
-
-    let persisted: { port: number } | null = null;
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const stateFile = getServerStateFilePath(test.deps.env);
-      if (fs.existsSync(stateFile)) {
-        persisted = JSON.parse(fs.readFileSync(stateFile, "utf8")) as {
-          port: number;
-        };
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-
-    expect(persisted).not.toBeNull();
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      if (watchRequestBody) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(watchRequestBody).toMatchObject({
-      batchWindowSeconds: 0,
-    });
-    expect(watchRequestBody).not.toHaveProperty("timeoutSeconds");
-    await fetch(`http://localhost:${persisted?.port}/api/review-events`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ projectPath: projectDir, path: "draft.md" }),
-    });
-
-    const exitCode = await watchPromise;
-    const payload = parseOnlyJsonLog<{
-      timedOut: boolean;
-      events: Array<{ documentPath: string; type: string }>;
-    }>(test.logs);
-
-    expect(exitCode).toBe(0);
-    expect(test.getLastOpenedUrl()).toContain(encodeURIComponent(documentPath));
-    expect(payload).toMatchObject({
-      timedOut: false,
-      events: [
-        {
-          documentPath,
-          type: "review.completed",
-        },
-      ],
     });
   });
 
@@ -1287,13 +838,10 @@ describe("cli", () => {
     fs.writeFileSync(documentPath, "# Draft\n");
 
     const statusExitCode = await runCli(["status"], deps);
-    const openExitCode = await runCli(
-      ["open", documentPath, "--no-watch"],
-      deps,
-    );
+    const startExitCode = await runCli(["start"], deps);
 
     expect(statusExitCode).toBe(0);
-    expect(openExitCode).toBe(0);
+    expect(startExitCode).toBe(0);
     expect(logs).toContain(
       `Roughdraft is running at http://localhost:${ROUGHDRAFT_DEFAULT_PORT}`,
     );
@@ -1306,13 +854,12 @@ describe("cli", () => {
   it("rejects directories before opening", async () => {
     const test = createTestDependencies();
 
-    const exitCode = await runCli(["open", projectDir], test.deps);
+    const exitCode = await runCli(["edit", projectDir], test.deps);
 
     expect(exitCode).toBe(1);
     expect(test.getSpawnCount()).toBe(0);
-    expect(test.errors).toContain(
-      `Roughdraft can only open .md files: ${projectDir}`,
-    );
+    expect(fs.statSync(projectDir).isDirectory()).toBe(true);
+    expect(fs.readdirSync(projectDir)).toEqual([]);
     expect(test.getLastOpenedUrl()).toBeNull();
   });
 
@@ -1561,23 +1108,6 @@ describe("cli", () => {
     expect(exitCode).toBe(0);
     expect(test.logs).toHaveLength(1);
     expect(test.logs[0]).toMatch(/^\d+\.\d+\.\d+/);
-  });
-
-  it("shows per-command help", async () => {
-    const test = createTestDependencies();
-
-    const exitCode = await runCli(["open", "--help"], test.deps);
-
-    expect(exitCode).toBe(0);
-    expect(test.logs).toContain(
-      "  roughdraft open <path> [--no-open] [--no-watch] [--print-url] [--port <port>]",
-    );
-    expect(test.logs).toContain(
-      "  --no-watch           Open the file without waiting",
-    );
-    expect(test.logs).toContain(
-      "  --timeout <seconds>  Maximum watch time; omitted means no timeout",
-    );
   });
 
   it("shows doctor help with the optional markdown path", async () => {
@@ -1836,478 +1366,5 @@ describe("cli", () => {
     expect(spawnedPort).toBe(ROUGHDRAFT_DEFAULT_PORT + 1);
     expect(spawnedProjectDir).toBe(projectDir);
     expect(result.server.port).toBe(ROUGHDRAFT_DEFAULT_PORT + 1);
-  });
-});
-
-describe("runCli open in remote mode", () => {
-  let tempDir: string;
-  let projectDir: string;
-
-  beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "roughdraft-cli-remote-"));
-    projectDir = path.join(tempDir, "project");
-    fs.mkdirSync(projectDir, { recursive: true });
-  });
-
-  afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  });
-
-  async function startRemoteHost(remoteDocumentToken?: string): Promise<{
-    url: string;
-    close: () => Promise<void>;
-  }> {
-    const { app } = createApp({
-      homeDir: tempDir,
-      remoteDocumentToken,
-      staticDirPath: tempDir,
-    });
-    const server = createHttpServer(app);
-    await new Promise<void>((resolve) =>
-      server.listen(0, "127.0.0.1", () => resolve()),
-    );
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      throw new Error("Failed to bind remote host");
-    }
-    return {
-      url: `http://127.0.0.1:${address.port}`,
-      close: () =>
-        new Promise<void>((resolve) => {
-          server.closeAllConnections?.();
-          server.close(() => resolve());
-        }),
-    };
-  }
-
-  it("prints register failure and exits 1 when the remote host is unreachable", async () => {
-    const filePath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(filePath, "# hello\n");
-
-    const logs: string[] = [];
-    const errors: string[] = [];
-
-    const exitCode = await runCli(["open", filePath], {
-      env: { ROUGHDRAFT_HOST: "http://127.0.0.1:1" },
-      cwd: projectDir,
-      log: (m) => logs.push(m),
-      error: (m) => errors.push(m),
-      openUrl: () => "disabled",
-      resolveUpdateStatus: async () => ({
-        packageName: "roughdraft",
-        currentVersion: "0.1.0",
-        latestVersion: "0.1.0",
-        updateAvailable: false,
-        updateCommand: "",
-      }),
-    });
-
-    expect(exitCode).toBe(1);
-    expect(errors.join("\n")).toContain("Could not register remote session");
-  });
-
-  it("rejects non-.md targets in remote mode without contacting the host", async () => {
-    const filePath = path.join(projectDir, "notes.txt");
-    fs.writeFileSync(filePath, "hello");
-
-    const errors: string[] = [];
-    let fetchCalls = 0;
-
-    const exitCode = await runCli(["open", filePath], {
-      env: { ROUGHDRAFT_HOST: "http://127.0.0.1:1" },
-      cwd: projectDir,
-      log: () => {},
-      error: (m) => errors.push(m),
-      openUrl: () => "disabled",
-      fetchImpl: async () => {
-        fetchCalls += 1;
-        return new Response("", { status: 200 });
-      },
-      resolveUpdateStatus: async () => ({
-        packageName: "roughdraft",
-        currentVersion: "0.1.0",
-        latestVersion: "0.1.0",
-        updateAvailable: false,
-        updateCommand: "",
-      }),
-    });
-
-    expect(exitCode).toBe(1);
-    expect(fetchCalls).toBe(0);
-    expect(errors.join("\n")).toContain("can only open .md files");
-  });
-
-  it("registers a session, opens the viewer URL, and writes save events to disk", {
-    timeout: 15_000,
-  }, async () => {
-    const remote = await startRemoteHost();
-    try {
-      const filePath = path.join(projectDir, "draft.md");
-      fs.writeFileSync(filePath, "before\n");
-
-      const logs: string[] = [];
-      const errors: string[] = [];
-      let openedUrl: string | null = null;
-
-      const cliPromise = runCli(["open", filePath], {
-        env: { ROUGHDRAFT_HOST: remote.url },
-        cwd: projectDir,
-        log: (m) => logs.push(m),
-        error: (m) => errors.push(m),
-        openUrl: (url) => {
-          openedUrl = url;
-          return "disabled";
-        },
-        resolveUpdateStatus: async () => ({
-          packageName: "roughdraft",
-          currentVersion: "0.1.0",
-          latestVersion: "0.1.0",
-          updateAvailable: false,
-          updateCommand: "",
-        }),
-      });
-
-      // Wait for the CLI to register and open the SSE channel.
-      const deadline = Date.now() + 4000;
-      while (openedUrl === null && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(openedUrl).not.toBeNull();
-      const sessionId = new URL(
-        openedUrl as unknown as string,
-      ).searchParams.get("session");
-      expect(sessionId).toBeTruthy();
-
-      // Wait until the server actually has the SSE client connected before PUTting.
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      // Trigger a save event by PUTting new content.
-      const putResponse = await fetch(
-        `${remote.url}/api/remote-document/${sessionId}`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: "after\n" }),
-        },
-      );
-      expect(putResponse.status).toBe(200);
-
-      // Wait until the file on disk reflects the save.
-      const writeDeadline = Date.now() + 4000;
-      while (
-        fs.readFileSync(filePath, "utf-8") !== "after\n" &&
-        Date.now() < writeDeadline
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(fs.readFileSync(filePath, "utf-8")).toBe("after\n");
-
-      // Closing the server ends the SSE stream and lets the CLI exit cleanly.
-      await remote.close();
-      const exitCode = await cliPromise;
-      expect(exitCode).toBe(0);
-      expect(
-        logs.some((m) => m.includes("Opened remote Roughdraft session")),
-      ).toBe(true);
-    } finally {
-      await remote.close();
-    }
-  });
-
-  it("authenticates remote registration and the CLI save-back stream with ROUGHDRAFT_TOKEN", {
-    timeout: 15_000,
-  }, async () => {
-    const remote = await startRemoteHost("secret-token");
-    try {
-      const filePath = path.join(projectDir, "draft.md");
-      fs.writeFileSync(filePath, "before\n");
-
-      const logs: string[] = [];
-      const errors: string[] = [];
-      let openedUrl: string | null = null;
-
-      const cliPromise = runCli(["open", filePath], {
-        env: {
-          ROUGHDRAFT_HOST: remote.url,
-          ROUGHDRAFT_TOKEN: "secret-token",
-        },
-        cwd: projectDir,
-        log: (m) => logs.push(m),
-        error: (m) => errors.push(m),
-        openUrl: (url) => {
-          openedUrl = url;
-          return "disabled";
-        },
-        resolveUpdateStatus: async () => ({
-          packageName: "roughdraft",
-          currentVersion: "0.1.0",
-          latestVersion: "0.1.0",
-          updateAvailable: false,
-          updateCommand: "",
-        }),
-      });
-
-      const openDeadline = Date.now() + 4000;
-      while (openedUrl === null && Date.now() < openDeadline) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(openedUrl).not.toBeNull();
-
-      const parsedOpenedUrl = new URL(openedUrl as unknown as string);
-      const sessionId = parsedOpenedUrl.searchParams.get("session");
-      expect(sessionId).toBeTruthy();
-      expect(parsedOpenedUrl.searchParams.get("token")).toBe("secret-token");
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      const putResponse = await fetch(
-        `${remote.url}/api/remote-document/${sessionId}`,
-        {
-          method: "PUT",
-          headers: {
-            Authorization: "Bearer secret-token",
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ content: "after-token\n" }),
-        },
-      );
-      expect(putResponse.status).toBe(200);
-
-      const writeDeadline = Date.now() + 4000;
-      while (
-        fs.readFileSync(filePath, "utf-8") !== "after-token\n" &&
-        Date.now() < writeDeadline
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(fs.readFileSync(filePath, "utf-8")).toBe("after-token\n");
-
-      await remote.close();
-      expect(await cliPromise).toBe(0);
-      expect(errors).toEqual([]);
-      expect(
-        logs.some((m) => m.includes("Opened remote Roughdraft session")),
-      ).toBe(true);
-    } finally {
-      await remote.close();
-    }
-  });
-
-  it("writes remote saves to disk without altering markdown constructs", {
-    timeout: 15_000,
-  }, async () => {
-    const remote = await startRemoteHost();
-    try {
-      const filePath = path.join(projectDir, "roundtrip.md");
-      const originalContent = [
-        "---",
-        "title: Remote Roundtrip",
-        "---",
-        "",
-        "# Remote Roundtrip",
-        "",
-        "{>>Keep this comment<<}",
-        "{++new text++}",
-        "{--old text--}",
-        "{~~old~>new~~}",
-        "{==highlight==}",
-        "",
-        "| A | B |",
-        "| - | - |",
-        "| 1 | 2 |",
-        "",
-        "- [ ] task",
-        "",
-        "```md",
-        "{>>literal example<<}",
-        "```",
-        "",
-        "Inline `{>>literal<<}` and [local](./neighbor.md).",
-        "",
-        "<aside>supported html</aside>",
-        "",
-      ].join("\n");
-      const savedContent = originalContent.replace(
-        "# Remote Roundtrip",
-        "# Remote Roundtrip Edited",
-      );
-      fs.writeFileSync(filePath, originalContent);
-
-      const logs: string[] = [];
-      const errors: string[] = [];
-      let openedUrl: string | null = null;
-
-      const cliPromise = runCli(["open", filePath], {
-        env: { ROUGHDRAFT_HOST: remote.url },
-        cwd: projectDir,
-        log: (m) => logs.push(m),
-        error: (m) => errors.push(m),
-        openUrl: (url) => {
-          openedUrl = url;
-          return "disabled";
-        },
-        resolveUpdateStatus: async () => ({
-          packageName: "roughdraft",
-          currentVersion: "0.1.0",
-          latestVersion: "0.1.0",
-          updateAvailable: false,
-          updateCommand: "",
-        }),
-      });
-
-      const openDeadline = Date.now() + 4000;
-      while (openedUrl === null && Date.now() < openDeadline) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(openedUrl).not.toBeNull();
-
-      const sessionId = new URL(
-        openedUrl as unknown as string,
-      ).searchParams.get("session");
-      expect(sessionId).toBeTruthy();
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      const loaded = await fetch(
-        `${remote.url}/api/remote-document/${sessionId}`,
-      );
-      expect(loaded.status).toBe(200);
-      const payload = (await loaded.json()) as { version: string };
-
-      const putResponse = await fetch(
-        `${remote.url}/api/remote-document/${sessionId}`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            content: savedContent,
-            expectedVersion: payload.version,
-          }),
-        },
-      );
-      expect(putResponse.status).toBe(200);
-
-      const writeDeadline = Date.now() + 4000;
-      while (
-        fs.readFileSync(filePath, "utf-8") !== savedContent &&
-        Date.now() < writeDeadline
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(fs.readFileSync(filePath, "utf-8")).toBe(savedContent);
-
-      await remote.close();
-      expect(await cliPromise).toBe(0);
-      expect(errors).toEqual([]);
-      expect(
-        logs.some((m) => m.includes("Saved") && m.includes("roundtrip.md")),
-      ).toBe(true);
-    } finally {
-      await remote.close();
-    }
-  });
-
-  it("keeps the CLI save-back stream when a browser also watches the remote session", {
-    timeout: 15_000,
-  }, async () => {
-    const remote = await startRemoteHost();
-    let browserEventsReader: ReadableStreamDefaultReader<Uint8Array> | null =
-      null;
-
-    try {
-      const filePath = path.join(projectDir, "draft.md");
-      fs.writeFileSync(filePath, "before\n");
-
-      const logs: string[] = [];
-      const errors: string[] = [];
-      let openedUrl: string | null = null;
-      let cliSettled = false;
-
-      const cliPromise = runCli(["open", filePath], {
-        env: { ROUGHDRAFT_HOST: remote.url },
-        cwd: projectDir,
-        log: (m) => logs.push(m),
-        error: (m) => errors.push(m),
-        openUrl: (url) => {
-          openedUrl = url;
-          return "disabled";
-        },
-        resolveUpdateStatus: async () => ({
-          packageName: "roughdraft",
-          currentVersion: "0.1.0",
-          latestVersion: "0.1.0",
-          updateAvailable: false,
-          updateCommand: "",
-        }),
-      }).finally(() => {
-        cliSettled = true;
-      });
-
-      const openDeadline = Date.now() + 4000;
-      while (openedUrl === null && Date.now() < openDeadline) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(openedUrl).not.toBeNull();
-
-      const sessionId = new URL(
-        openedUrl as unknown as string,
-      ).searchParams.get("session");
-      expect(sessionId).toBeTruthy();
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      const browserEvents = await fetch(
-        `${remote.url}/api/remote-document/${sessionId}/events?role=viewer`,
-      );
-      expect(browserEvents.status).toBe(200);
-      browserEventsReader = browserEvents.body?.getReader() ?? null;
-      expect(browserEventsReader).not.toBeNull();
-
-      const decoder = new TextDecoder();
-      let connectedChunk = "";
-      const browserConnectDeadline = Date.now() + 4000;
-      while (
-        !connectedChunk.includes("event: connected") &&
-        Date.now() < browserConnectDeadline
-      ) {
-        const chunk = await browserEventsReader?.read();
-        if (!chunk || chunk.done) break;
-        connectedChunk += decoder.decode(chunk.value);
-      }
-      expect(connectedChunk).toContain("event: connected");
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(cliSettled).toBe(false);
-
-      const putResponse = await fetch(
-        `${remote.url}/api/remote-document/${sessionId}`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: "after-browser-watch\n" }),
-        },
-      );
-      expect(putResponse.status).toBe(200);
-
-      const writeDeadline = Date.now() + 4000;
-      while (
-        fs.readFileSync(filePath, "utf-8") !== "after-browser-watch\n" &&
-        Date.now() < writeDeadline
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(fs.readFileSync(filePath, "utf-8")).toBe("after-browser-watch\n");
-
-      await browserEventsReader?.cancel();
-      await remote.close();
-      expect(await cliPromise).toBe(0);
-      expect(errors).toEqual([]);
-      expect(
-        logs.some((m) => m.includes("Opened remote Roughdraft session")),
-      ).toBe(true);
-    } finally {
-      await browserEventsReader?.cancel().catch(() => undefined);
-      await remote.close();
-    }
   });
 });

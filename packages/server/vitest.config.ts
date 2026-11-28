@@ -11,6 +11,10 @@ export default defineConfig({
     },
   },
   test: {
+    // These suites fsync real journals. Unrelated files competing for the same
+    // disk can expire their clocks; each concurrency test still runs its own
+    // simultaneous requests and processes.
+    maxWorkers: 1,
     coverage: {
       provider: "v8",
       reportsDirectory: "../../coverage/server",

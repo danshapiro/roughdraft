@@ -48,7 +48,7 @@ test("an idle tab receives the final peer update when its previous live read was
     await expect(richTextEditor(page)).toBeVisible();
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     let captured = false;
     await page.route(`**/api/comparisons/${id}/state`, async (route) => {

@@ -4,10 +4,7 @@ import { createServer as createHttpServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  appendRoughdraftDocumentComment,
-  extractRoughdraftReviewIndex,
-} from "@roughdraft/rfm";
+import { extractRoughdraftReviewIndex } from "@roughdraft/rfm";
 import express, {
   type Express,
   type NextFunction,
@@ -28,7 +25,6 @@ import {
   ROUGHDRAFT_PUBLIC_HOST,
   resolveBindHosts,
 } from "./network.js";
-import { ReviewEventQueue } from "./review-events.js";
 import { resolveUpdateStatus } from "./update-status.js";
 import { staticAssets } from "./static-assets.js";
 
@@ -99,72 +95,6 @@ interface CreateAppResult {
   dispose(): void;
 }
 
-interface OpenRequestClient {
-  id: number;
-  path: string | null;
-  response: Response;
-}
-
-interface OpenRequestPayload {
-  path?: string;
-  url?: string;
-}
-
-interface RemoteSession {
-  id: string;
-  originPath: string;
-  content: string;
-  version: string;
-  saveClient: Response | null;
-  viewers: Set<Response>;
-  disconnectedAt: number | null;
-}
-
-interface RemoteDocumentRegisterPayload {
-  sessionId?: string;
-  originPath?: string;
-  content?: string;
-}
-
-interface RemoteDocumentSavePayload {
-  content?: string;
-  expectedVersion?: string;
-}
-
-const REMOTE_SESSION_TTL_MS = 5 * 60 * 1000;
-const REMOTE_SESSION_SWEEP_INTERVAL_MS = 60 * 1000;
-const REMOTE_SESSION_KEEPALIVE_MS = 15 * 1000;
-const MAX_OVERALL_COMMENT_LENGTH = 4_000;
-
-let nextOpenRequestClientId = 1;
-
-function remoteSessionVersion(content: string): string {
-  const hash = crypto.createHash("sha256").update(content).digest("hex");
-  return `${hash}:${crypto.randomUUID()}`;
-}
-
-function remoteSessionView(session: RemoteSession): {
-  id: string;
-  originPath: string;
-  content: string;
-  version: string;
-} {
-  return {
-    id: session.id,
-    originPath: session.originPath,
-    content: session.content,
-    version: session.version,
-  };
-}
-
-function writeRemoteSessionEvent(
-  response: Response,
-  event: string,
-  data: unknown,
-): void {
-  response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-}
-
 function listMdFiles(projectDir: string): string[] {
   try {
     return fs
@@ -193,12 +123,6 @@ function fileVersionFromFile(filePath: string): string {
   const content = fs.readFileSync(filePath);
   const stats = fs.statSync(filePath);
   return fileVersionFromContent(stats, content);
-}
-
-function normalizeOverallComment(input: unknown): string | undefined {
-  if (typeof input !== "string") return undefined;
-  const trimmed = input.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function markdownPageFromFile(
@@ -497,9 +421,6 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       : null;
   const app = express();
   app.use("/api", jsonCompression());
-  const openRequestClients = new Set<OpenRequestClient>();
-  const reviewEvents = new ReviewEventQueue();
-  const remoteSessions = new Map<string, RemoteSession>();
 
   function isAuthorizedRemoteDocumentRequest(req: Request): boolean {
     if (!remoteDocumentToken) return true;
@@ -527,30 +448,39 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   function rejectUnauthorizedRemoteDocumentRequest(res: Response): void {
     res.status(401).json({
       error:
-        "Remote document endpoints require a valid token. Set ROUGHDRAFT_TOKEN on the client; browser event streams may include ?token=... in the URL.",
+        "Legacy remote document requests still require a valid token. The inline review workflow has been removed; use roughdraft edit and roughdraft comparison --read for saved editor reviews.",
     });
   }
 
-  const remoteSessionSweeper = setInterval(() => {
-    const now = Date.now();
-    for (const [id, session] of remoteSessions) {
-      if (
-        session.disconnectedAt !== null &&
-        now - session.disconnectedAt > REMOTE_SESSION_TTL_MS
-      ) {
-        remoteSessions.delete(id);
-      }
+  const retiredInlineWorkflow = (req: Request, res: Response) => {
+    logServerEvent("server", "inline-workflow.retired", {
+      method: req.method,
+      path: req.path,
+    });
+    res.status(410).json({
+      error:
+        'The inline review workflow has been removed. Use `roughdraft edit FILE --autosave FILE` to edit a file, or `--autosave none` to keep a saved review without writing its source. Read saved feedback with `roughdraft comparison "FULL_REVIEW_URL" --read --json`. Existing files and saved editor reviews remain available.',
+    });
+  };
+  // Retired routes finish before any file access, queue registration, or body
+  // handling. Keep their remote token boundary while preserving local API guards.
+  app.all(/^\/api\/remote-document(?:\/|$)/, (req, res) => {
+    if (!isAuthorizedRemoteDocumentRequest(req)) {
+      rejectUnauthorizedRemoteDocumentRequest(res);
+      return;
     }
-  }, REMOTE_SESSION_SWEEP_INTERVAL_MS);
-  remoteSessionSweeper.unref?.();
+    retiredInlineWorkflow(req, res);
+  });
+  app.all(
+    /^\/api\/(?:review-events|open-requests?)(?:\/|$)/,
+    retiredInlineWorkflow,
+  );
 
   app.use("/api", (req, res, next) => {
     if (
       allowLocalFiles ||
       req.path === "/status" ||
-      req.path === "/update-status" ||
-      req.path === "/remote-document" ||
-      req.path.startsWith("/remote-document/")
+      req.path === "/update-status"
     ) {
       next();
       return;
@@ -564,7 +494,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     );
     res.status(403).json({
       error:
-        "Local file APIs are disabled on network-bound servers. Open a remote document session or use a loopback-only server.",
+        "Local file APIs are disabled on network-bound servers. Use a loopback-only server with access to the source files.",
     });
   });
 
@@ -779,103 +709,6 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     });
   });
 
-  app.post("/api/review-events", (req, res) => {
-    const target = markdownPathFromRequest(req, res);
-    if (!target) return;
-
-    const overallComment = normalizeOverallComment(req.body?.overallComment);
-    if (
-      overallComment !== undefined &&
-      overallComment.length > MAX_OVERALL_COMMENT_LENGTH
-    ) {
-      res.status(400).json({
-        error: `overallComment must be ${MAX_OVERALL_COMMENT_LENGTH} characters or fewer`,
-      });
-      return;
-    }
-
-    const currentVersion = fileVersionFromFile(target.absolutePath);
-    const markdown = fs.readFileSync(target.absolutePath, "utf-8");
-    const persistedMarkdown = overallComment
-      ? appendRoughdraftDocumentComment(markdown, {
-          message: overallComment,
-          author: "user",
-        })
-      : markdown;
-    if (persistedMarkdown !== markdown) {
-      atomicWrite(target.absolutePath, persistedMarkdown, {
-        allowBusyFallback: options.allowFileBindMountWrites,
-        beforePublish: () => {
-          if (fileVersionFromFile(target.absolutePath) !== currentVersion)
-            throw new FileChangedError();
-        },
-      });
-    }
-
-    const index = extractRoughdraftReviewIndex(persistedMarkdown);
-    const result = reviewEvents.emit({
-      documentPath: target.absolutePath,
-      projectPath: target.projectDir,
-      relativePath: target.relativePath,
-      version: fileVersionFromFile(target.absolutePath),
-      summary: index.summary,
-      overallComment,
-    });
-
-    res.status(201).json(result);
-  });
-
-  app.post("/api/review-events/watch", async (req, res) => {
-    const target = markdownPathFromRequest(req, res);
-    if (!target) return;
-
-    const fromNow = req.body?.fromNow !== false;
-    const timeoutSeconds =
-      typeof req.body?.timeoutSeconds === "number"
-        ? req.body.timeoutSeconds
-        : undefined;
-    const batchWindowSeconds =
-      typeof req.body?.batchWindowSeconds === "number"
-        ? req.body.batchWindowSeconds
-        : 0.25;
-    const afterSequence =
-      typeof req.body?.afterSequence === "number" ? req.body.afterSequence : 0;
-
-    const controller = new AbortController();
-    const cancel = () => controller.abort();
-    res.once("close", cancel);
-    if (res.destroyed) cancel();
-    try {
-      const result = await reviewEvents.wait({
-        documentPath: target.absolutePath,
-        afterSequence: fromNow ? reviewEvents.latestSequence() : afterSequence,
-        timeoutMs:
-          timeoutSeconds !== undefined ? timeoutSeconds * 1000 : undefined,
-        batchWindowMs: batchWindowSeconds * 1000,
-        signal: controller.signal,
-      });
-      if (!controller.signal.aborted) res.json(result);
-    } finally {
-      res.off("close", cancel);
-    }
-  });
-
-  app.get("/api/review-events/status", (req, res) => {
-    const target = markdownPathFromRequest(req, res);
-    if (!target) return;
-
-    const watcherCount = reviewEvents.waiterCountForDocument(
-      target.absolutePath,
-    );
-    res.json({
-      documentPath: target.absolutePath,
-      projectPath: target.projectDir,
-      relativePath: target.relativePath,
-      watching: watcherCount > 0,
-      watcherCount,
-    });
-  });
-
   app.put("/api/pages/:id", (req, res) => {
     const projectDir = projectDirFromRequest(req, res);
     if (!projectDir) return;
@@ -993,276 +826,8 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
         projectPathRequired: allowLocalFiles,
         fileSystemBrowsing: allowLocalFiles,
         fileComparisons: allowLocalFiles,
-        remoteDocuments: true,
-        remoteDocumentTokenRequired: remoteDocumentToken !== null,
+        remoteDocuments: false,
       },
-    });
-  });
-
-  app.get("/api/open-requests", (req, res) => {
-    const requestedPath =
-      typeof req.query.path === "string" && req.query.path.trim().length > 0
-        ? req.query.path.trim()
-        : null;
-    const client: OpenRequestClient = {
-      id: nextOpenRequestClientId,
-      path: requestedPath,
-      response: res,
-    };
-    nextOpenRequestClientId += 1;
-
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders?.();
-    res.write(
-      `event: connected\ndata: ${JSON.stringify({ id: client.id })}\n\n`,
-    );
-
-    openRequestClients.add(client);
-    const keepAlive = setInterval(() => {
-      res.write(": keep-alive\n\n");
-    }, 15_000);
-
-    req.on("close", () => {
-      clearInterval(keepAlive);
-      openRequestClients.delete(client);
-    });
-  });
-
-  app.post("/api/open-request", (req, res) => {
-    const payload = req.body as OpenRequestPayload;
-    const targetPath =
-      typeof payload.path === "string" && payload.path.trim().length > 0
-        ? payload.path.trim()
-        : null;
-    const targetUrl =
-      typeof payload.url === "string" && payload.url.trim().length > 0
-        ? payload.url.trim()
-        : null;
-
-    if (!targetPath || !targetUrl) {
-      res.status(400).json({ error: "path and url are required" });
-      return;
-    }
-
-    const matchingClient = Array.from(openRequestClients)
-      .reverse()
-      .find((client) => client.path === targetPath);
-
-    if (!matchingClient) {
-      res.json({ delivered: false });
-      return;
-    }
-
-    matchingClient.response.write(
-      `event: open-request\ndata: ${JSON.stringify({
-        path: targetPath,
-        url: targetUrl,
-      })}\n\n`,
-    );
-    res.json({ delivered: true });
-  });
-
-  app.post("/api/remote-document", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
-    const payload = req.body as RemoteDocumentRegisterPayload;
-    const sessionId =
-      typeof payload.sessionId === "string" &&
-      payload.sessionId.trim().length > 0
-        ? payload.sessionId.trim()
-        : null;
-    const originPath =
-      typeof payload.originPath === "string" &&
-      payload.originPath.trim().length > 0
-        ? payload.originPath.trim()
-        : null;
-    const content =
-      typeof payload.content === "string" ? payload.content : null;
-
-    if (!sessionId || !originPath || content === null) {
-      res
-        .status(400)
-        .json({ error: "sessionId, originPath, and content are required" });
-      return;
-    }
-
-    if (remoteSessions.has(sessionId)) {
-      res.status(409).json({ error: "session already exists" });
-      return;
-    }
-
-    const session: RemoteSession = {
-      id: sessionId,
-      originPath,
-      content,
-      version: remoteSessionVersion(content),
-      saveClient: null,
-      viewers: new Set<Response>(),
-      disconnectedAt: null,
-    };
-    remoteSessions.set(sessionId, session);
-
-    const host = req.get("host");
-    const viewerUrl =
-      host !== undefined
-        ? `${req.protocol}://${host}/?session=${encodeURIComponent(sessionId)}`
-        : null;
-
-    res.status(201).json({
-      id: session.id,
-      version: session.version,
-      viewerUrl,
-    });
-  });
-
-  app.get("/api/remote-document/:id", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
-    const session = remoteSessions.get(req.params.id);
-    if (!session) {
-      res.status(404).json({ error: "Remote document session not found" });
-      return;
-    }
-    res.json(remoteSessionView(session));
-  });
-
-  app.put("/api/remote-document/:id", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
-    const session = remoteSessions.get(req.params.id);
-    if (!session) {
-      res.status(404).json({ error: "Remote document session not found" });
-      return;
-    }
-
-    const payload = req.body as RemoteDocumentSavePayload;
-    const content =
-      typeof payload.content === "string" ? payload.content : null;
-
-    if (content === null) {
-      res.status(400).json({ error: "content is required" });
-      return;
-    }
-
-    if (
-      typeof payload.expectedVersion === "string" &&
-      payload.expectedVersion !== session.version
-    ) {
-      res.status(409).json({
-        error: "Remote document changed",
-        current: remoteSessionView(session),
-      });
-      return;
-    }
-
-    session.content = content;
-    session.version = remoteSessionVersion(content);
-
-    let deliveredToClient = true;
-    if (session.saveClient) {
-      try {
-        writeRemoteSessionEvent(session.saveClient, "save", {
-          content: session.content,
-          version: session.version,
-        });
-      } catch {
-        deliveredToClient = false;
-        session.saveClient = null;
-        session.disconnectedAt = Date.now();
-      }
-    } else {
-      deliveredToClient = false;
-    }
-
-    if (!deliveredToClient) {
-      res.status(503).json({
-        error: "No active CLI session; save not delivered to disk.",
-        version: session.version,
-      });
-      return;
-    }
-
-    res.json({ id: session.id, version: session.version });
-  });
-
-  app.get("/api/remote-document/:id/events", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
-    const session = remoteSessions.get(req.params.id);
-    if (!session) {
-      res.status(404).json({ error: "Remote document session not found" });
-      return;
-    }
-
-    const role = req.query.role === "viewer" ? "viewer" : "cli";
-
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders?.();
-
-    if (role === "cli") {
-      if (session.saveClient) {
-        session.saveClient.end();
-      }
-
-      session.saveClient = res;
-      session.disconnectedAt = null;
-
-      writeRemoteSessionEvent(res, "connected", {
-        id: session.id,
-        role,
-        version: session.version,
-      });
-      for (const viewer of session.viewers) {
-        writeRemoteSessionEvent(viewer, "connected", {
-          id: session.id,
-          role: "viewer",
-          version: session.version,
-        });
-      }
-    } else {
-      session.viewers.add(res);
-      writeRemoteSessionEvent(
-        res,
-        session.saveClient ? "connected" : "disconnected",
-        {
-          id: session.id,
-          role,
-          version: session.version,
-        },
-      );
-    }
-
-    const keepAlive = setInterval(() => {
-      res.write(": keep-alive\n\n");
-    }, REMOTE_SESSION_KEEPALIVE_MS);
-
-    req.on("close", () => {
-      clearInterval(keepAlive);
-      if (role === "cli" && session.saveClient === res) {
-        session.saveClient = null;
-        session.disconnectedAt = Date.now();
-        for (const viewer of session.viewers) {
-          writeRemoteSessionEvent(viewer, "disconnected", {
-            id: session.id,
-            role: "viewer",
-            version: session.version,
-          });
-        }
-      } else if (role === "viewer") {
-        session.viewers.delete(res);
-      }
     });
   });
 
@@ -1456,7 +1021,6 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     port,
     dispose: () => {
       if (!options.watchers) watchers.close();
-      clearInterval(remoteSessionSweeper);
     },
   };
 }
@@ -1474,9 +1038,9 @@ export async function createServer(
     throw new Error(
       [
         `Roughdraft refuses to bind ${bindHosts.join(", ")} without a token.`,
-        "Non-loopback bindings expose the remote-document endpoints, which can",
-        "rewrite files on every connected CLI machine. Set ROUGHDRAFT_TOKEN to",
-        "a strong secret and pass the same value to your CLI before retrying,",
+        "The configured network binding still requires ROUGHDRAFT_TOKEN.",
+        "Local file APIs remain disabled on network-bound servers. Set the token",
+        "before retrying,",
         "or remove ROUGHDRAFT_BIND_HOST to keep loopback-only.",
       ].join(" "),
     );
@@ -1486,7 +1050,7 @@ export async function createServer(
     port,
     projectDir,
     // Do not infer trust from socket addresses: reverse proxies also arrive
-    // through loopback. Network hosts expose remote sessions, never local files.
+    // through loopback. Network bindings must keep local file APIs unavailable.
     allowLocalFiles: !hasNonLoopbackHost(bindHosts),
     allowFileBindMountWrites:
       process.env.ROUGHDRAFT_ALLOW_FILE_BIND_MOUNT_WRITES === "1",

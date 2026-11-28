@@ -1,6 +1,3 @@
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 import {
   appendInCodeEditor,
@@ -8,84 +5,13 @@ import {
   createMarkdownProject,
   documentSaveStatus,
   openMarkdownFile,
+  readCurrentReview,
   readProjectFile,
   removeMarkdownProject,
   richTextEditor,
+  setRevisionMode,
   writeProjectFile,
 } from "./helpers";
-
-test("remote session opens, saves through the CLI, and reports disconnection @smoke", async ({
-  page,
-}) => {
-  const projectDir = createMarkdownProject("remote-browser");
-  const filePath = writeProjectFile(
-    projectDir,
-    "remote.md",
-    "# Remote document\n\nOriginal.\n",
-  );
-  const cli = spawn(
-    process.execPath,
-    [
-      fileURLToPath(
-        new URL("../../server/bin/roughdraft.mjs", import.meta.url),
-      ),
-      "open",
-      filePath,
-      "--no-open",
-      "--json",
-    ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        ROUGHDRAFT_HOST: `http://127.0.0.1:${process.env.API_PORT ?? 4317}`,
-      },
-    },
-  );
-  let stdout = "";
-  let stderr = "";
-  let viewerUrl = "";
-  cli.stdout.on("data", (chunk) => {
-    stdout += String(chunk);
-    try {
-      viewerUrl = (JSON.parse(stdout) as { url: string }).url;
-    } catch {
-      // CLI stdout may arrive in separate chunks.
-    }
-  });
-  cli.stderr.on("data", (chunk) => {
-    stderr += String(chunk);
-  });
-  const stopCli = async () => {
-    if (cli.exitCode !== null || cli.signalCode !== null) return;
-    const exited = once(cli, "exit");
-    cli.kill("SIGTERM");
-    await exited;
-  };
-  try {
-    await expect
-      .poll(() => {
-        if (cli.exitCode !== null)
-          throw new Error(`Remote CLI exited: ${stderr}`);
-        return viewerUrl;
-      })
-      .not.toBe("");
-    const url = new URL(viewerUrl);
-    url.searchParams.set("editor", "code");
-    await page.goto(url.toString());
-    await expect(codeEditor(page)).toContainText("Original.");
-    await expect(page.getByTestId("remote-session-connected")).toBeVisible();
-    await appendInCodeEditor(page, "\nSaved through the remote CLI.");
-    await expect
-      .poll(() => readProjectFile(projectDir, "remote.md"))
-      .toContain("Saved through the remote CLI.");
-    await stopCli();
-    await expect(page.getByTestId("remote-session-disconnected")).toBeVisible();
-  } finally {
-    await stopCli();
-    removeMarkdownProject(projectDir);
-  }
-});
 
 test("saves the latest draft after a delayed save response @smoke", async ({
   page,
@@ -97,23 +23,44 @@ test("saves the latest draft after a delayed save response @smoke", async ({
   });
   let writes = 0;
   let completedWrites = 0;
+  const revisions: number[] = [];
   try {
     const filePath = writeProjectFile(
       projectDir,
       "draft.md",
       "# Draft\n\nOriginal.\n",
     );
-    // Isolate response ordering from the independent filesystem watcher.
-    await page.route("**/api/markdown-file/events**", (route) => route.abort());
-    await page.route("**/api/markdown-file?**", async (route) => {
-      if (route.request().method() !== "PUT") return route.continue();
-      const requestNumber = ++writes;
-      const response = await route.fetch();
-      if (requestNumber === 1) await responseGate;
-      await route.fulfill({ response });
-      completedWrites += 1;
+    // Isolate request acknowledgments from independent live notifications.
+    // Polling stays real, but its delivery follows the same first-response gate.
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "SharedWorker", { value: undefined });
     });
     await openMarkdownFile(page, filePath, "code");
+    await expect(documentSaveStatus(page)).toHaveAttribute(
+      "aria-label",
+      "Saved to file",
+    );
+    const review = await readCurrentReview(page);
+    await page.route(`**/api/comparisons/${review.id}/state`, async (route) => {
+      const response = await route.fetch();
+      if (writes > completedWrites) await responseGate;
+      await route.fulfill({ response });
+    });
+    await page.route(
+      `**/api/comparisons/${review.id}/reconcile`,
+      async (route) => {
+        const body = route.request().postDataJSON();
+        if (route.request().method() !== "POST" || body.writeFile !== true)
+          return route.continue();
+        const requestNumber = ++writes;
+        revisions.push(body.expectedRevision);
+        const response = await route.fetch();
+        expect((await response.json()).status).toBe("committed");
+        if (requestNumber === 1) await responseGate;
+        await route.fulfill({ response });
+        completedWrites += 1;
+      },
+    );
     await expect(codeEditor(page)).toContainText("Original.");
     await page.clock.install();
     await appendInCodeEditor(page, "\nFirst edit.");
@@ -126,18 +73,18 @@ test("saves the latest draft after a delayed save response @smoke", async ({
     releaseFirstResponse();
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
-      "Saved",
+      "Saved to file",
     );
     await expect
       .poll(() => readProjectFile(projectDir, "draft.md"))
       .toContain("First edit.\nSecond edit.");
     expect(writes).toBe(2);
-    await page.getByTestId("document-mode-trigger").click();
-    await page.getByTestId("document-mode-viewing").click();
+    expect(revisions[1]).toBeGreaterThan(revisions[0]);
+    await setRevisionMode(page, "Read");
+    await expect(codeEditor(page)).toHaveAttribute("contenteditable", "false");
     await expect(codeEditor(page)).toContainText("First edit.");
     await expect(codeEditor(page)).toContainText("Second edit.");
-    await page.getByTestId("document-mode-trigger").click();
-    await page.getByTestId("document-mode-editing").click();
+    await setRevisionMode(page, "Edit");
     await appendInCodeEditor(page, "\nAfter mode change.");
     await page.clock.runFor(600);
     await expect
@@ -146,11 +93,12 @@ test("saves the latest draft after a delayed save response @smoke", async ({
     await expect.poll(() => completedWrites).toBe(3);
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
-      "Saved",
+      "Saved to file",
     );
   } finally {
     releaseFirstResponse();
     await page.unrouteAll({ behavior: "wait" });
+    await page.goto("about:blank");
     removeMarkdownProject(projectDir);
   }
 });
@@ -182,8 +130,7 @@ test("rich-text edits preserve fenced examples and literal Markdown on disk @smo
     );
     await openMarkdownFile(page, filePath);
     await expect(richTextEditor(page)).toContainText("Edit here.");
-    await page.getByTestId("document-mode-trigger").click();
-    await page.getByTestId("document-mode-editing").click();
+    await setRevisionMode(page, "Edit");
     await richTextEditor(page).click();
     await page.keyboard.press(
       process.platform === "darwin" ? "Meta+End" : "Control+End",
@@ -205,6 +152,7 @@ test("rich-text edits preserve fenced examples and literal Markdown on disk @smo
       richTextEditor(page).getByRole("heading", { level: 4 }),
     ).toHaveText("Deep heading");
   } finally {
+    await page.goto("about:blank");
     removeMarkdownProject(projectDir);
   }
 });

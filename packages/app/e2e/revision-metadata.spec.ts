@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import {
-  expect,
-  test,
-  type Page,
   type APIRequestContext,
+  expect,
+  type Page,
+  test,
 } from "@playwright/test";
 import {
   createMarkdownProject,
@@ -60,9 +60,13 @@ test("YAML-only changes remain reviewable and reopenable after refresh", async (
     const revised = before.replace("Old", "New");
     const { newPath } = await open(page, request, project, original, revised);
     await expect(page.getByTestId("revision-pending")).toHaveText("1");
-    await expect(
-      richTextEditor(page).getByTestId("yaml-frontmatter"),
-    ).toContainText("title: New");
+    const yaml = richTextEditor(page).getByTestId("yaml-frontmatter");
+    await expect(yaml.locator(".critic-change-substitution-old")).toHaveText(
+      "Old",
+    );
+    await expect(yaml.locator(".critic-change-substitution-new")).toHaveText(
+      "New",
+    );
     await page.getByTestId(/^comment-rail-.*-action-reject$/).click();
     await saved(page);
     expect(fs.readFileSync(newPath, "utf8")).toBe(original);
@@ -122,12 +126,14 @@ test("bulk outcomes and exports include YAML while undo preserves exact unrelate
     }
     const download = page.waitForEvent("download");
     await page.getByTestId("revision-download").click();
+    await page.getByTestId("revision-download-accepted").click();
     const exported = await download;
     const filename = await exported.path();
     if (!filename) throw new Error("No downloaded preview");
     const text = fs.readFileSync(filename, "utf8");
     expect(text).toContain("title: New");
     expect(text).toContain("Use blue.");
+    await exported.delete();
     expect(fs.readFileSync(newPath, "utf8")).toBe(before);
     expect(await (await request.get(`${api}/${id}`)).json()).toEqual(initial);
   } finally {

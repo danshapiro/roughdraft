@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { getRequestedPathState } from "./app-navigation";
 import { preloadComparison } from "./comparison-bootstrap";
 import { deferredComponent } from "./deferred-component";
 
@@ -14,6 +15,13 @@ const Documents = deferredComponent(
   "document",
   true,
 );
+const RetiredSession = deferredComponent(
+  async () => ({
+    default: (await import("./NewDocumentDialog")).RetiredSessionNotice,
+  }),
+  "document",
+  true,
+);
 
 export function Application() {
   const [route] = useState(() => {
@@ -26,10 +34,10 @@ export function Application() {
       void initialReview.catch(() => {});
       return { id, initialReview };
     }
-    const linkedPath = query.get("path");
-    return linkedPath && query.get("editor") === "unified"
-      ? { id: "document", linkedPath }
-      : null;
+    const linkedPath = getRequestedPathState().rawPath;
+    if (linkedPath) return { id: "document", linkedPath };
+    return query.has("session") ? { retired: true as const } : null;
   });
+  if (route && "retired" in route) return <RetiredSession />;
   return route ? <Comparison {...route} /> : <Documents />;
 }

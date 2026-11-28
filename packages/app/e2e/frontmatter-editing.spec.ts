@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import {
-  expect,
-  test,
-  type Page,
   type APIRequestContext,
+  expect,
+  type Page,
+  test,
 } from "@playwright/test";
 import {
   activeCommentDraft,
@@ -111,15 +111,17 @@ test("YAML suggestions and selected comments persist while outcome downloads exc
     for (const choice of ["rejected", "accepted"] as const) {
       await page.getByTestId("revision-view").click();
       await page.getByTestId(`revision-view-${choice}`).click();
+      await expect(page.getByTestId("revision-preview")).toContainText(
+        choice === "accepted" ? "title: Proposed" : "title: Original",
+      );
       const download = page.waitForEvent("download");
       await page.getByTestId("revision-download").click();
+      await page.getByTestId("revision-download-accepted").click();
       const downloaded = await download;
       const file = await downloaded.path();
       if (!file) throw new Error("No downloaded outcome");
       const text = fs.readFileSync(file, "utf8");
-      expect(text).toContain(
-        choice === "accepted" ? "title: Proposed" : "title: Original",
-      );
+      expect(text).toContain("title: Proposed");
       expect(text).toContain("owner: Product team");
       expect(text).toContain("example: '{++literal++}'");
       expect(text).not.toContain("frontmatterAnchor");
@@ -143,7 +145,17 @@ test("Enter and multiline typing in a YAML suggestion remain a pending proposal 
     const { id, filename } = await open(page, request, project);
     await mode(page, "suggest");
     await selectRichText(page, "Original");
-    await page.keyboard.press("ArrowRight");
+    await richTextEditor(page).evaluate((editor) => {
+      const selection = window.getSelection();
+      if (!selection?.rangeCount)
+        throw new Error("Expected the selected YAML value");
+      selection.collapseToEnd();
+      document.dispatchEvent(new Event("selectionchange", { bubbles: true }));
+      if (!selection.isCollapsed || !editor.contains(selection.anchorNode))
+        throw new Error("Expected a caret after the YAML value");
+    });
+    await expect(page.getByTestId("selection-menu")).toBeHidden();
+    await expect(richTextEditor(page)).toBeFocused();
     await page.keyboard.press("Enter");
     await page.keyboard.type("release: next");
     await expect

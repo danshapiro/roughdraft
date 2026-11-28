@@ -267,7 +267,7 @@ describe("production static delivery", () => {
         {
           host: "127.0.0.1",
           port,
-          path: "/api/open-requests",
+          path: `/api/markdown-file/events?projectPath=${encodeURIComponent(directory)}&path=review.md`,
           headers: { "Accept-Encoding": "gzip,br" },
           agent: false,
         },
@@ -285,7 +285,7 @@ describe("production static delivery", () => {
     expect(streamed.headers["content-type"]).toBe("text/event-stream");
     expect(streamed.headers["content-encoding"]).toBeUndefined();
     expect(streamed.headers["cache-control"]).toContain("no-transform");
-    expect(streamed.body).toContain("event: connected");
+    expect(streamed.body).toContain("retry: 1000");
     fs.writeFileSync(path.join(directory, "image.svg"), `<svg>${script}</svg>`);
     const image = await get(
       `/api/files?projectPath=${encodeURIComponent(directory)}&path=image.svg`,

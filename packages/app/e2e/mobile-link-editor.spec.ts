@@ -6,14 +6,14 @@ import {
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
+  setRevisionMode,
   writeProjectFile,
 } from "./helpers";
 
 async function startEditing(page: Page, targetPath: string) {
   await openMarkdownFile(page, targetPath);
   await expect(richTextEditor(page)).toBeVisible();
-  await page.getByTestId("document-mode-trigger").tap();
-  await page.getByTestId("document-mode-editing").tap();
+  await setRevisionMode(page, "Edit");
 }
 
 async function insideCoverScreen(page: Page, popup: Locator) {
@@ -105,7 +105,7 @@ test.describe("mobile inline editing popups", () => {
         ),
       ).toBeVisible();
     }
-    await expect(page.getByTestId("file-conflict-notice")).toHaveCount(0);
+    await expect(page.getByTestId("revision-conflict")).toHaveCount(0);
   });
 
   test("an unfinished existing URL edit survives unfolding and anchor movement before save @smoke", async ({
@@ -168,7 +168,7 @@ test.describe("mobile inline editing popups", () => {
     await expect(
       richTextEditor(page).locator(`a[data-markdown-src="${editedUrl}"]`),
     ).toBeVisible();
-    await expect(page.getByTestId("file-conflict-notice")).toHaveCount(0);
+    await expect(page.getByTestId("revision-conflict")).toHaveCount(0);
   });
 
   for (const edge of ["left", "right"]) {
@@ -190,7 +190,7 @@ test.describe("mobile inline editing popups", () => {
       await expect
         .poll(() => fs.readFileSync(targetPath, "utf8"))
         .toContain(`**${word}**`);
-      await expect(page.getByTestId("file-conflict-notice")).toHaveCount(0);
+      await expect(page.getByTestId("revision-conflict")).toHaveCount(0);
     });
   }
 });

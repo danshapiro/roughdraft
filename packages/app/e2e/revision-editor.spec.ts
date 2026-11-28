@@ -78,7 +78,7 @@ function contents(filename: string) {
 function saved(page: Page) {
   return expect(page.getByTestId("revision-file-status")).toHaveAttribute(
     "aria-label",
-    /^(Saved to file|Review saved)$/,
+    /^(Saved to file|Not saved to a file)$/,
   );
 }
 
@@ -148,9 +148,11 @@ test.describe("the single revision editor", () => {
       .toBe(initial);
     const download = page.waitForEvent("download");
     await page.getByTestId("revision-download").click();
+    await page.getByTestId("revision-download-disk").click();
     const artifact = await download;
     expect(artifact.suggestedFilename()).toBe("notes.md");
     expect(contents(await artifact.path())).toBe(initial);
+    await artifact.delete();
 
     const accepted = "# Notes\n\nUse new wording.\n";
     await page.getByTestId(keep).click();
@@ -596,6 +598,8 @@ test.describe("the single revision editor", () => {
     await expect(richTextEditor(page)).toHaveText("Original");
     const second = await context.newPage();
     await second.goto(`/?comparison=${id}`);
+    await expect(richTextEditor(second)).toHaveText("Original");
+    await saved(second);
     let releaseSave = () => {};
     const delayedSave = new Promise<void>((resolve) => {
       releaseSave = resolve;
@@ -622,6 +626,9 @@ test.describe("the single revision editor", () => {
     await reply.press("Control+Enter");
     const rail = page.getByTestId("document-review-rail");
     await expect(rail).toContainText(comment);
+    // Both tabs use the same persisted preferences. Choose direct editing
+    // explicitly so this tab writes the competing version rather than a proposal.
+    await selectMode(second, "edit");
     await selectRichText(second, "Original");
     await second.keyboard.insertText("Saved by the second tab");
     await expect.poll(() => contents(file)).toBe("Saved by the second tab\n");

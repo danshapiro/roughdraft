@@ -76,7 +76,7 @@ test("chat reviews preserve unfinished comments, edits and choices without writi
       afterPath,
     );
     await expect(page.getByTestId("revision-details-autosave")).toContainText(
-      "No Markdown file writes",
+      "Not saved to a file",
     );
     await page.keyboard.press("Escape");
 
@@ -164,7 +164,7 @@ test("chat reviews preserve unfinished comments, edits and choices without writi
     );
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     await page.screenshot({
       path: info.outputPath("chat-review-desktop.png"),

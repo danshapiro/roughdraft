@@ -5,13 +5,18 @@ import {
   reviewDraftSignature,
   type SyncState,
 } from "@roughdraft/rfm";
+import { getSchema } from "@tiptap/core";
+import { EditorState } from "@tiptap/pm/state";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ComparisonStore } from "../../server/src/comparisons";
 import type { ComparisonReviewData } from "./comparison-types";
+import { createEditorExtensions } from "./editor-extensions";
+import { prepareRevisionDraft } from "./revision-prepare";
 import {
   type RevisionDraft,
   RevisionSessionController,
 } from "./revision-session";
+import { RevisionSource } from "./revision-source";
 import { RevisionUiDraftStore } from "./revision-ui-drafts";
 
 vi.mock("./revision-live-transport", () => ({
@@ -37,6 +42,7 @@ class MemoryStorage {
   }
 }
 const original = "First owner: stable.\n\nSecond owner: stable.\n";
+const schema = getSchema([...createEditorExtensions(""), RevisionSource]);
 let root: string;
 let store: ComparisonStore;
 const active: RevisionSessionController[] = [];
@@ -144,9 +150,18 @@ function fixture(autosave = false) {
       },
     );
     active.push(controller);
+    const projectionState = EditorState.create({ schema });
     controller.setAdapter({
-      ...(prepare ? { prepare: (draft: RevisionDraft) => draft } : {}),
-      apply: (draft) => (blockApply ? null : draft),
+      prepare: (draft, options) =>
+        prepare || options?.useSourceComments
+          ? prepareRevisionDraft(draft, projectionState, options)
+          : null,
+      apply: (draft) =>
+        blockApply
+          ? null
+          : draft.cleanMarkdown === undefined
+            ? prepareRevisionDraft(draft, projectionState)
+            : draft,
       adopt: () => null,
       readUiDrafts: ui.read,
       restoreUiDrafts: ui.restore,

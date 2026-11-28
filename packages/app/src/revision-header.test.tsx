@@ -188,6 +188,19 @@ test("button integrations retain their explicit feedback action", async () => {
   expect(byId("revision-send")?.textContent).toBe("Send feedback");
 });
 
+test("explicit comparison feedback still sends its snapshot without legacy document completion", async () => {
+  const run = vi.fn(async () => {});
+  liveSession.overrides = { run };
+  await render({ handoff: "button" });
+  await act(async () => byId("revision-send")?.click());
+  await act(async () => byId("revision-send-confirm")?.click());
+  expect(run).toHaveBeenCalledExactlyOnceWith(
+    "send",
+    expect.objectContaining({ markdown: "Revised text\n" }),
+    { comment: "" },
+  );
+});
+
 test("saved files use an accessible icon without another status line", async () => {
   await render();
   expect(byId("revision-file-status")?.getAttribute("aria-label")).toBe(
@@ -196,7 +209,7 @@ test("saved files use an accessible icon without another status line", async () 
   expect(byId("revision-file-status")?.textContent).toBe("");
 });
 
-test("an untouched no-file review with inline comments is already saved", async () => {
+test("an untouched no-file review identifies that its saved review has no file", async () => {
   await render({
     autosave: "none",
     destinationPath: null,
@@ -207,7 +220,7 @@ test("an untouched no-file review with inline comments is already saved", async 
     afterText: "Read {==this==}{>>Check wording<<}{#c1}\n",
   });
   expect(byId("revision-file-status")?.getAttribute("aria-label")).toBe(
-    "Review saved",
+    "Not saved to a file",
   );
 });
 

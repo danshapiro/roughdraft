@@ -31,7 +31,11 @@ import {
   reopenReviewedChange,
   reviewedChanges,
 } from "./revision-history";
-import { cleanRevisionSourceMarkdown } from "./revision-markdown";
+import {
+  cleanRevisionMarkdown,
+  cleanRevisionSourceMarkdown,
+  sameRevisionMarkup,
+} from "./revision-markdown";
 import {
   prepareRevisionDraft,
   prepareRevisionEditorDraft,
@@ -107,6 +111,9 @@ function draft(markdown: string): RevisionDraft {
   // Repeated immutable source setup must not share mutable review/UI state.
   return structuredClone(fixture);
 }
+// The simulated server starts every scenario from this immutable document.
+// Decode it once; mounted editors, new candidates and merges stay real.
+const originalDraft = draft(original);
 function state(
   value = draft(original),
   revision = 1,
@@ -167,6 +174,7 @@ let container: HTMLDivElement;
 let controller: RevisionSessionController | null;
 beforeEach(() => {
   draftFixtures.clear();
+  draftFixtures.set(original, originalDraft);
   controller = null;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal(
@@ -760,12 +768,21 @@ test("a native outside update still waits for a different proposal newly archive
       ).setMeta(explicitReviewEdit, true),
     );
   });
-  const incoming = draft(
-    original.replace(
+  // This simulated peer adds only a pending proposal. Its accepted prose and
+  // public comments are the unchanged baseline; private UI drafts stay local.
+  const incoming = {
+    ...draft(original),
+    markdown: original.replace(
       "Live owner A: unchanged.",
       `Live owner A: unchanged. {++Different peer proposal++}{#${change.changeId}}`,
     ),
-  );
+  };
+  expect(
+    sameRevisionMarkup(
+      incoming.cleanMarkdown ?? "",
+      cleanRevisionMarkdown(incoming.markdown),
+    ),
+  ).toBe(true);
   const before = live.state;
   let applied: RevisionDraft | null | undefined;
   await act(async () => {
@@ -776,14 +793,24 @@ test("a native outside update still waits for a different proposal newly archive
   expect(reviewedChanges(live.state.doc)).toHaveLength(1);
   const comments = criticMarkdownToEditorState(original).comments;
   const local = {
-    ...draft(
-      serializeRevisionNode(live.state.doc, comments, {
-        frontmatter: live.state.doc.attrs.sourceMetadata?.frontmatter,
-        endmatter: live.state.doc.attrs.sourceMetadata?.endmatter,
-      }).replace("**Changes**", "__Changes__"),
+    ...draft(original),
+    markdown: serializeRevisionNode(live.state.doc, comments, {
+      frontmatter: live.state.doc.attrs.sourceMetadata?.frontmatter,
+      endmatter: live.state.doc.attrs.sourceMetadata?.endmatter,
+    }).replace("**Changes**", "__Changes__"),
+    // The sole accepted edit is the plain phrase actually archived above.
+    cleanMarkdown: baseline.cleanMarkdown?.replace(
+      "Live owner B: unchanged.",
+      "Live owner B: unchanged. Local archived proposal",
     ),
     reviewed: reviewedChanges(live.state.doc),
   };
+  expect(
+    sameRevisionMarkup(
+      local.cleanMarkdown ?? "",
+      cleanRevisionMarkdown(local.markdown),
+    ),
+  ).toBe(true);
   const merged = merge(baseline, local, incoming);
   const localId = merged.idRemap?.[change.changeId];
   expect(localId).toBeDefined();

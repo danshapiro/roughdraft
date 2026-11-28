@@ -95,7 +95,7 @@ async function open(page: Page, request: APIRequestContext, project: string) {
   await expect(richTextEditor(page)).toBeVisible();
   await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
     "aria-label",
-    /^(Review saved|Saved to file)$/,
+    /^(Not saved to a file|Saved to file)$/,
   );
   expect(fs.readFileSync(target, "utf8")).toBe(original);
   return { id: id as string, target };

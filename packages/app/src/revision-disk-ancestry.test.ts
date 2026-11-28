@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { mergeReviewDrafts, reviewDraftSignature } from "@roughdraft/rfm";
 import { getSchema } from "@tiptap/core";
+import { EditorState } from "@tiptap/pm/state";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ComparisonStore } from "../../server/src/comparisons";
 import type { ComparisonReviewData } from "./comparison-types";
@@ -9,6 +10,7 @@ import { criticMarkdownToEditorState } from "./critic-markup";
 import { createEditorExtensions } from "./editor-extensions";
 import { adoptRevisionDisk } from "./revision-disk-adoption";
 import { cleanRevisionSourceMarkdown } from "./revision-markdown";
+import { prepareRevisionDraft } from "./revision-prepare";
 import {
   RevisionSessionController,
   type RevisionDraft,
@@ -132,7 +134,10 @@ function mount(
     },
   );
   controllers.push(controller);
+  const projectionState = EditorState.create({ schema });
   controller.setAdapter({
+    prepare: (value, options) =>
+      prepareRevisionDraft(value, projectionState, options),
     apply: (value, options) => {
       if (options?.idRemap) ui.remap(options.idRemap);
       return { ...value, cleanMarkdown: value.cleanMarkdown ?? value.markdown };

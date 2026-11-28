@@ -94,7 +94,7 @@ async function ready(page: Page) {
   await expect(richTextEditor(page)).toBeVisible();
   await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
     "aria-label",
-    /^(Review saved|Saved to file)$/,
+    /^(Not saved to a file|Saved to file)$/,
   );
 }
 function owner(page: Page, name: string) {

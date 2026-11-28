@@ -32,7 +32,7 @@ async function readReview(request: APIRequestContext, id: string) {
 async function saved(page: Page) {
   await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
     "aria-label",
-    /^(Saved to file|Review saved)$/,
+    /^(Saved to file|Not saved to a file)$/,
   );
 }
 
@@ -201,6 +201,23 @@ test.describe("complete unified review workflows", () => {
       await expect(page.getByTestId("revision-view")).toContainText(view);
       await expect(page.getByTestId("revision-accept-all")).toBeHidden();
       await expect(page.getByTestId("revision-reject-all")).toBeHidden();
+      const downloadButton = page.getByTestId("revision-download");
+      if (!(await downloadButton.isVisible()))
+        await page.getByTestId("revision-more").click();
+      await downloadButton.click();
+      const [artifact] = await Promise.all([
+        page.waitForEvent("download"),
+        page.getByTestId("revision-download-accepted").click(),
+      ]);
+      try {
+        const filename = await artifact.path();
+        if (!filename) throw new Error("The accepted outcome produced no file");
+        expect(fs.readFileSync(filename, "utf8")).toBe(
+          afterText.replace("original", "updated"),
+        );
+      } finally {
+        await artifact.delete();
+      }
       await page.setViewportSize({ width: 840, height: 900 });
     }
 
@@ -266,7 +283,18 @@ test.describe("complete unified review workflows", () => {
       await page.getByTestId(accepting ? keep : revert).click();
       await expect(page.getByTestId("revision-pending")).toBeEmpty();
       await saved(page);
+      await expect
+        .poll(async () =>
+          (await readReview(request, id)).draft?.reviewed?.map(
+            (change) => change.decision,
+          ),
+        )
+        .toContain(accepting ? "accept" : "reject");
       await page.reload();
+      await expect(richTextEditor(page)).toBeVisible();
+      await expect(page.getByTestId("revision-pending")).toBeEmpty();
+      if (decision === "Revert")
+        await page.getByTestId("revision-more").click();
       const history = await openReviewedChanges(page);
       await expect(history).toContainText(accepting ? "Accepted" : "Rejected");
       await history.getByTestId("revision-reopen-change").click();

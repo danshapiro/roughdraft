@@ -93,6 +93,9 @@ suggestions:
 # Fenced examples This page should not show a review rail just because examples appear inside code fences. ```text {==example==}{>>comment<<}{#c1} {++inserted++} {--deleted--} {~~old~>new~~} ```
 ```
 ## Capture Matrix
+
+Real Markdown file links open the unified editor described below. The Document selectors in this matrix belong to the shared in-memory preview or a controlled component harness; they no longer describe a separate local-file review workflow.
+
 | Area | State | How to reach it | Useful selectors | Notes |
 | --- | --- | --- | --- | --- |
 | App shell | Initial loading | Load any route and capture before backend initialization completes, usually with a route/mock delay | none | Transient; easiest in a mocked route or component harness. |
@@ -103,8 +106,8 @@ suggestions:
 | Homepage | Workflow stage 2 | Scroll to second scene | `homepage-workflow-agent-work` | Agent work becomes visible. |
 | Homepage | Workflow stage 3 | Scroll to third scene | `homepage-workflow-terminal-command`, `homepage-workflow-popup` | Roughdraft command and document popup are visible. |
 | Homepage | Workflow stage 4 | Scroll to fourth scene | `homepage-workflow-review-rail`, `homepage-workflow-comment-highlight` | User feedback appears in the document/review rail. |
-| Homepage | Workflow stage 5 | Scroll to fifth scene | `homepage-workflow-handoff-button` | Done handoff button is visible. |
-| Homepage | Workflow stage 6 | Scroll to final scene | `homepage-workflow-agent-resume` | Agent resume line and incorporated plan are visible; done button is hidden. |
+| Homepage | Workflow stage 5 | Scroll to fifth scene | `homepage-workflow-handoff-button` | Continue in chat reminder is visible. |
+| Homepage | Workflow stage 6 | Scroll to final scene | `homepage-workflow-agent-resume` | Agent resume line and incorporated plan are visible; chat reminder is hidden. |
 | Homepage | Update notice | Start app with backend status returning `updateStatus` | update notice component | Best captured with API mocking unless an update is actually available. |
 | RFM guide | Default page | `/roughdraft-flavored-markdown` | `rfm-source-editor` | Capture the source editor plus rendered output. |
 | RFM guide | Plan review example | Click `rfm-format-example-plan-review` | `rfm-format-example-plan-review` | Default example if already selected. |
@@ -123,14 +126,6 @@ suggestions:
 | Document | Disk changed | Open local file, modify file externally while browser content is clean | `file-conflict-notice`, `file-conflict-action-reload`, `file-conflict-action-overwrite` | Banner title: `File changed on disk`. |
 | Document | Save conflict | Edit in browser, then modify file externally before autosave resolves | `file-conflict-notice`, `file-conflict-action-keep-editing`, `document-save-status-corner` | Banner title: `Save conflict`; autosave pauses. Capture narrow and unfolded widths: the save icon moves to the bottom-left and must not overlap the banner. |
 | Document | Autosave paused | Keep editing after conflict | `file-conflict-notice`, `file-conflict-action-overwrite` | Banner title: `Autosave paused`; no keep-editing action. |
-| Document | Review handoff idle | Open a local file while a watcher is connected | `review-handoff-button` | Header text: `Agent watching`. |
-| Document | Review handoff comment popover | Open a local file while a watcher is connected, then click the handoff dropdown trigger | `review-handoff-comment-trigger`, `review-handoff-comment-popover`, `review-handoff-overall-comment` | Capture the split handoff control and textarea with `Overall comment` placeholder before submission. |
-| Document | Review handoff sending | Click handoff button while watcher is connected | `review-handoff-button` | Button label: `Sending`. |
-| Document | Review handoff sent | Successful handoff | `review-handoff-status`, `review-handoff-robots-toy`, `review-handoff-close-window`, `review-handoff-copy-message` | Capture the random completion title, robot toy, primary close button, and fallback copy hint below it. |
-| Document | Review handoff undelivered | Watcher disconnects before handoff | `review-handoff-status` | Popover title: `No agent is watching now`. |
-| Document | Review handoff error | Force handoff API error | `review-handoff-status` | Popover title: `Could not notify agent`. |
-| Remote | Connected banner | Open with `?session=<id>&token=<token>` and remote capability enabled | `remote-session-connected` | The session URL needs no local path parameter; capture the loaded document workspace. |
-| Remote | Disconnected banner | Close the source CLI while leaving the viewer open | `remote-session-disconnected` | The custom disconnect event must show the warning even while the viewer's event stream stays open. |
 | Editor | Selection menu | Select text in rich editor | `selection-menu` | Capture formatting buttons and comment/suggestion actions. |
 | Editor | Selection menu on suggestion | Select existing suggestion text | `selection-menu-action-accept-suggestion`, `selection-menu-action-reject-suggestion` | Requires review fixture. |
 | Editor | Link popover | Click a link or choose Link from selection menu | `link-popover`, `link-url-input`, `link-action-open`, `link-action-delete` | Use the plain fixture link. |
@@ -204,14 +199,12 @@ These are real product states, but they are awkward to capture deterministically
   
 - Disk conflict and autosave paused
   
-- Review handoff undelivered/error
   
-- Remote connected/disconnected banners
   
 - Update notice
   
 
-The most reliable long-term solution is a dedicated screenshot harness route or Playwright component harness that renders `DocumentWorkspace` with controlled backend, disk, remote, watcher, and save states. Keep the production-route screenshots for broad layout coverage and use the harness for rare operational states.
+The most reliable long-term solution is a dedicated screenshot harness route or Playwright component harness that renders `DocumentWorkspace` with controlled backend, disk and save states. Keep the production-route screenshots for broad layout coverage and use the harness for rare operational states.
 ## Maintenance Checklist
 
 The shared editor also needs desktop and narrow-screen captures of document
@@ -234,7 +227,7 @@ Before/Diff/After comparison views. Use only disposable fixture documents.
 
 ## Single editor
 
-Capture the rendered editor with no reference, a comparison with an unreviewed change, and a pending suggestion overlapping a reference change. In each state, include the compact header at a scrolled position. Capture the Markdown icon view at that same passage, the Read/Edit/Suggest dropdown, and file details with friendly version labels and full source paths. Capture an agent-selected destination, explicit-none review-only editing, the quiet saved icon and an external file conflict with unsaved text visible. Capture the unified conflict actions and Save separately path/success dialogs described below. Chat reviews have no Send feedback action; capture that action separately for explicit button handoff and legacy waiting reviews.
+Capture the rendered editor with no reference, a comparison with an unreviewed change, and a pending suggestion overlapping a reference change. In each state, include the compact header at a scrolled position. Capture the Markdown icon view at that same passage, the Read/Edit/Suggest dropdown, and file details with friendly version labels and full source paths. Capture an agent-selected destination, explicit-none review-only editing, the quiet saved icon and an external file conflict with unsaved text visible. Capture the unified conflict actions and Save separately path/success dialogs described below. Chat reviews have no Send feedback action; capture that action separately for explicit comparison button handoff.
 
 ## Unified live updates and recovery
 
@@ -295,7 +288,13 @@ contextual toolbar beside its selection. Include a narrow landscape viewport.
 
 ## Unified outcome and reviewed-change states
 
-Capture Changes, Original and Final with a mixture of earlier decisions and pending suggestions. Include the read-only preview label, disabled editing/decision controls, rendered and source previews, preserved YAML, and source-relative links/images from inputs in different folders. Verify Copy/Download match the visible outcome. Returning to Changes must restore the interaction mode and working source without adding preview text to Undo.
+Capture New document from the homepage before entering a name, with a valid Markdown filename, during creation and after an existing-file refusal. The default folder is visible; an absolute path works when folder lookup fails. Create stays unavailable for a blank name or a directory, creates the empty file only after confirmation, and opens its bound modern review after success. Include a filename entered while Android composition is active, a long path at 360px and a short keyboard viewport, preserving the field during folded-to-unfolded resize. Capture a retired `?session` link showing its explicit notice and New document action, and ordinary query/pathname Markdown links opening the unified editor. Homepage, format specification and preview pages remain available.
+
+Capture Changes, Original and Final with a mixture of earlier decisions and pending suggestions. Include the read-only preview label, disabled editing/decision controls, rendered and source previews, preserved YAML, and source-relative links/images from inputs in different folders. Verify Copy matches the visible outcome. Returning to Changes must restore the interaction mode and working source without adding preview text to Undo.
+
+Open Download from Changes, Original and Final. Each opens the same prompt with “Download with all revisions accepted” and “Download the file as it exists on disk.” The accepted download includes proposal/reference changes and pending native suggestions, without comments or review markup; it must not change review choices, History or the file. The disk choice reads fresh exact bytes, preserving line endings and any review markup already present on disk. Capture an unbound comparison with the disk action disabled and “No file is selected for this review,” plus a missing/unreadable file error with the accepted action still available. Include canceling a pending download and wrapping long paths/option labels at 360px, 840px and short landscape heights, with reachable 44px controls.
+
+Capture a saved review with autosave set to none. Its file status and details say “Not saved to a file,” while making clear that the review is saved for the agent.
 
 In Original and Final, verify sibling images actually load through the source file's folder, including when the two inputs contain different images with the same filename. Repeat after switching views and refreshing. Saved and exported Markdown must retain its original relative image paths.
 
@@ -319,3 +318,5 @@ Capture Suggest edits that split or join paragraphs, add a soft line break with 
 Capture the toolbar on a coarse-pointer device folded at 390px and unfolded at 840px. Fitting actions stay inline; More contains only the secondary actions that do not fit. Resize with More open and a comment draft active, preserving the draft and accessible touch targets. At 700px, accept the last suggestion and verify the newly available space exposes the secondary actions without another resize. With the complete fixture and History entries, verify that Markdown, Copy and Download remain inline even when History needs More. Include button handoff and long History counts when checking the fit.
 
 Capture pending and saved review status while typing in a small review after a substantial paragraph rewrite without reloading. Keep comments, a pending suggestion and History visible; verify that continued typing stays responsive. Exercise immediate Save, source/outcome switching and folding before the typing queue drains. Include deletion followed by saved Undo/Redo in a CRLF document with noncanonical list markers; exact untouched spelling must survive refresh.
+
+Homepage, format specification and live preview must not subscribe to the retired open-request, review-event or remote-session APIs. The shared preview has no Done Reviewing/Approve handoff controls, watcher polling, completion popover or remote-session banner. Explicit comparison --watch reviews retain the modern Send feedback action.
