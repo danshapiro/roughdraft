@@ -163,6 +163,43 @@ test("Download prompts before producing any file", async () => {
   );
 });
 
+test("accepted downloads preserve heading spacing from the proposed source", async () => {
+  const before = "# Rules\n\nUse red markers.\n";
+  const after = "# Rules\n\nUse blue markers.\n";
+  await render({ beforeText: before, afterText: after }, "rejected");
+  await act(async () => button("revision-download").click());
+  await act(async () => button("revision-download-accepted").click());
+  expect(downloads).toHaveLength(1);
+  expect(await blobText(downloads[0])).toBe(after);
+});
+
+test.each([
+  "\n",
+  "\r\n",
+])("accepted downloads preserve source spelling while applying suggestions (%j)", async (lineEnding) => {
+  const source = [
+    "# Rules",
+    "",
+    "__Keep this bold__.",
+    "",
+    "* Include {++the new wording++}{#s1}.",
+    "",
+    "[Details][r]",
+    "",
+    "[r]: ./details.md",
+    "",
+  ].join(lineEnding);
+  await render({ beforeText: source, afterText: source });
+  await act(async () => button("revision-download").click());
+  await act(async () => button("revision-download-accepted").click());
+  expect(downloads).toHaveLength(1);
+  expect(await blobText(downloads[0])).toBe(
+    source.replace("{++the new wording++}{#s1}", "the new wording"),
+  );
+  expect(sessionActions.run).not.toHaveBeenCalled();
+  expect(sessionActions.update).not.toHaveBeenCalled();
+});
+
 test.each([
   "changes",
   "rejected",

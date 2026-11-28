@@ -1,7 +1,17 @@
 import type { Node } from "@tiptap/pm/model";
 import { browserPath } from "./browser-base-path";
-import { editorStateToCriticMarkdown } from "./critic-markup";
-import { downloadRevisionBlob } from "./revision-markdown";
+import {
+  criticMarkdownToEditorState,
+  editorStateToCriticMarkdown,
+} from "./critic-markup";
+import {
+  acceptedDocument,
+  cleanRevisionSourceMarkdown,
+  createSourceSpellingPreserver,
+  downloadRevisionBlob,
+  editableMarkdownOptions,
+  sameRevisionMarkup,
+} from "./revision-markdown";
 import { outcomeDocument } from "./revision-outcomes";
 import type { BaseSide } from "./revision-reference";
 
@@ -13,10 +23,27 @@ export function acceptedRevisionDownload(
 ): string {
   const outcome = outcomeDocument(current, reference, base, "accept");
   const metadata = outcome.attrs.sourceMetadata;
-  return editorStateToCriticMarkdown(outcome.toJSON(), new Map(), {
+  const canonical = editorStateToCriticMarkdown(outcome.toJSON(), new Map(), {
     frontmatter: metadata?.frontmatter,
     endmatter: metadata?.endmatter,
   });
+  const source = (base === "old" && reference ? reference : current).attrs
+    .sourceMetadata?.markdown;
+  if (typeof source !== "string") return canonical;
+  const parsed = criticMarkdownToEditorState(source, editableMarkdownOptions);
+  const clean = cleanRevisionSourceMarkdown(source);
+  const before = editorStateToCriticMarkdown(
+    acceptedDocument(parsed.doc),
+    new Map(),
+    { frontmatter: parsed.frontmatter, endmatter: parsed.endmatter },
+  );
+  if (!sameRevisionMarkup(clean, before)) return canonical;
+  const preserved = createSourceSpellingPreserver(clean, before)(canonical);
+  // Retain the proposed source's spelling only when it still represents the
+  // complete accepted outcome, including buffered edits and suggestions.
+  return preserved !== null && sameRevisionMarkup(preserved, canonical)
+    ? preserved
+    : canonical;
 }
 
 export async function downloadRevisionDiskFile(
