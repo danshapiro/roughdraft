@@ -10,6 +10,7 @@ import {
   readProjectFile,
   removeMarkdownProject,
   richTextEditor,
+  setRevisionFormat,
   writeProjectFile,
 } from "./helpers";
 
@@ -49,10 +50,10 @@ test.describe("markdown round-trips", () => {
       "Round Trip",
     );
 
-    await page.getByTestId("document-editor-view-toggle").click();
+    await setRevisionFormat(page, "code");
     await expect(codeEditor(page)).toContainText("{>>not review feedback<<}");
 
-    await page.getByTestId("document-editor-view-toggle").click();
+    await setRevisionFormat(page, "rich-text");
     await expect(page.getByTestId("rich-text-editor")).toContainText(
       "Round Trip",
     );
@@ -102,7 +103,7 @@ test.describe("markdown round-trips", () => {
 
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
-      "Saved",
+      "Saved to file",
     );
 
     logE2eEvent("markdown-roundtrip.initial-saved", {
@@ -128,7 +129,7 @@ test.describe("markdown round-trips", () => {
       .toContain("Saved by shortcut.");
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
-      "Saved",
+      "Saved to file",
     );
 
     logE2eEvent("markdown-roundtrip.manual-save-shortcut", {
@@ -160,7 +161,7 @@ test.describe("markdown round-trips", () => {
       .toContain("Saved by shortcut.");
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
-      "Saved",
+      "Saved to file",
     );
 
     logE2eEvent("markdown-roundtrip.rich-manual-save", {
@@ -213,7 +214,7 @@ test.describe("markdown round-trips", () => {
       ]);
       await expect(documentSaveStatus(page)).toHaveAttribute(
         "aria-label",
-        "Saved",
+        "Saved to file",
       );
     }
 
