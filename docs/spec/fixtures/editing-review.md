@@ -205,7 +205,7 @@ Scroll to another section, open History and undo one of these decisions. The doc
 ## 15\. Phone, folding and saved review state
 Start editing the phone-draft comment above, leave the textarea open, then resize or unfold. The text, focus and draft should survive. Cancel should restore the original feedback. Try both a narrow screen and a short viewport with the keyboard open. When unfolded, toolbar actions should be visible whenever they fit; fold the screen to check that More appears only when needed.
 
-Switch between Changes, Original, Final and Markdown while reviewing. Copy and Download should match the visible clean outcome; the full Markdown view keeps the discussion and pending suggestions. Refresh should retain your review choices and comments.
+Switch between Changes, Original, Final and Markdown while reviewing. Copy should match the clean working text in Changes and the visible outcome in Original or Final. Download should ask for all revisions accepted or the file as it exists on disk, regardless of the selected view. The full Markdown view keeps the discussion and pending suggestions. Refresh should retain your review choices and comments.
 ## 16\. Live updates and conflict recovery
 Open this same review in a second tab. Edit the first practice paragraph in one tab and the second in the other. Both edits should appear together without interrupting your typing or resetting Undo.
 
