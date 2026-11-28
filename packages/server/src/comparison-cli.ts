@@ -80,7 +80,7 @@ export function printComparisonHelp(
   log: (message: string) => void,
 ): void {
   const usages: Record<ComparisonCommand, string> = {
-    edit: "roughdraft edit [FILE.md]",
+    edit: "roughdraft edit FILE.md",
     propose: "roughdraft propose TARGET.md --after CANDIDATE.md",
     review: "roughdraft review TARGET.md --before SNAPSHOT.md",
     compare: "roughdraft compare BEFORE.md AFTER.md",
@@ -115,7 +115,9 @@ export function printComparisonHelp(
     log(
       "  --copy-directory PATH  Suggested folder on the server for Save separately",
     );
-    log("edit FILE defaults autosave to FILE; other reviews default to none.");
+    log(
+      "edit, propose and review save to their target by default; compare defaults to none.",
+    );
   }
   log("  --watch               Wait for the user to press Send feedback");
   log("  --no-watch            Return immediately (default)");
@@ -237,6 +239,21 @@ function markdownPath(cwd: string, value: string): string {
   return absolute;
 }
 
+function editableMarkdownPath(cwd: string, value: string) {
+  const requested = path.resolve(cwd, value);
+  if (path.extname(requested).toLowerCase() !== ".md")
+    throw new Error("Choose a filename ending in .md.");
+  try {
+    return { path: markdownPath(cwd, value), create: false };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const parent = fs.realpathSync(path.dirname(requested));
+    if (!fs.statSync(parent).isDirectory())
+      throw new Error("Choose a filename in an existing directory.");
+    return { path: path.join(parent, path.basename(requested)), create: true };
+  }
+}
+
 class ComparisonHttpError extends Error {}
 
 async function request(
@@ -289,11 +306,7 @@ function validateUsage(
     options.positionals.some((value) => comparisonHandle(value))
   )
     throw new Error("A review URL is only valid with comparison.");
-  if (
-    command === "edit"
-      ? options.positionals.length > 1
-      : options.positionals.length !== expected
-  )
+  if (options.positionals.length !== expected)
     throw new Error(
       `Expected ${expected} argument(s) for ${command}. Use roughdraft help ${command}.`,
     );
@@ -417,9 +430,20 @@ export async function runComparisonCommand(
         "File comparisons require a local-files Roughdraft server with access to both source paths. Unset ROUGHDRAFT_HOST; remote document sessions do not support comparison writes.",
       );
     }
-    let payload: Record<string, string> | undefined;
-    if (command === "edit")
-      payload = input ? { targetPath: markdownPath(deps.cwd, input) } : {};
+    let payload: Record<string, string | boolean> | undefined;
+    if (command === "edit") {
+      const target = editableMarkdownPath(deps.cwd, input);
+      if (
+        target.create &&
+        options.autosave !== undefined &&
+        autosavePath(deps.cwd, options.autosave) !== target.path
+      )
+        throw new Error("A new document must autosave to its filename.");
+      payload = {
+        targetPath: target.path,
+        ...(target.create ? { create: true } : {}),
+      };
+    }
     if (command === "propose")
       payload = {
         editor: "unified",
@@ -446,7 +470,9 @@ export async function runComparisonCommand(
         autosave: autosavePath(
           deps.cwd,
           options.autosave ??
-            (command === "edit" ? (payload.targetPath ?? "none") : "none"),
+            (typeof payload.targetPath === "string"
+              ? payload.targetPath
+              : "none"),
         ),
         handoff: options.noWatch ? "chat" : "button",
         ...(options.title === undefined ? {} : { title: options.title }),

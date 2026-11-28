@@ -97,6 +97,7 @@ describe("comparison CLI", () => {
     "Documents/Agent reviews",
   ])("passes the agent's recovery folder to the selected server unchanged: %s", async (folder) => {
     const f = fixture();
+    const target = file("Notes.md", "Notes\n");
     f.fetchImpl.mockResolvedValueOnce(
       Response.json({ id: "copy-default", status: "open", completion: null }),
     );
@@ -104,6 +105,7 @@ describe("comparison CLI", () => {
       await runComparisonCommand(
         "edit",
         [
+          target,
           "--copy-directory",
           folder,
           "--autosave",
@@ -169,7 +171,7 @@ describe("comparison CLI", () => {
       mode: "proposal",
       targetPath: target,
       afterPath: candidate,
-      autosave: "none",
+      autosave: target,
       handoff: "button",
     });
     expect(JSON.parse(f.logs.at(-1) ?? "{}")).toMatchObject({
@@ -185,9 +187,10 @@ describe("comparison CLI", () => {
     "https://example.com/?other=1",
   ])("rejects an invalid public alias before creating a review: %s", async (alias) => {
     const f = fixture();
+    const target = file("Notes.md", "Notes\n");
     f.deps.env.ROUGHDRAFT_PUBLIC_URL = alias;
     expect(
-      await runComparisonCommand("edit", [], f.deps, true, f.connect),
+      await runComparisonCommand("edit", [target], f.deps, true, f.connect),
     ).toBe(1);
     expect(f.fetchImpl).not.toHaveBeenCalled();
     expect(f.logs).toEqual([]);
@@ -215,7 +218,7 @@ describe("comparison CLI", () => {
       mode: "applied",
       targetPath: target,
       beforePath: before,
-      autosave: "none",
+      autosave: target,
       handoff: "chat",
     });
     expect(
@@ -602,6 +605,80 @@ describe("comparison CLI", () => {
       await runComparisonCommand(command, [...args], f.deps, false, f.connect),
     ).toBe(2);
     expect(f.connect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "propose",
+    "review",
+  ] as const)("%s saves accepted edits to its named target by default", async (command) => {
+    const f = fixture();
+    const target = file("Target.md", "Current text\n");
+    const reference = file("Reference.md", "Other version\n");
+    f.fetchImpl.mockResolvedValueOnce(
+      Response.json({ id: "default-target", status: "open", completion: null }),
+    );
+    expect(
+      await runComparisonCommand(
+        command,
+        [
+          target,
+          command === "propose" ? "--after" : "--before",
+          reference,
+          "--no-open",
+          "--json",
+        ],
+        f.deps,
+        false,
+        f.connect,
+      ),
+    ).toBe(0);
+    expect(
+      JSON.parse(String(f.fetchImpl.mock.calls[0][1]?.body)),
+    ).toMatchObject({
+      targetPath: target,
+      autosave: target,
+    });
+    expect(fs.readFileSync(target, "utf8")).toBe("Current text\n");
+  });
+
+  it.each([
+    { args: [] },
+    { args: ["--autosave", "none"] },
+  ])("requires a document filename before connecting: %j", async ({ args }) => {
+    const f = fixture();
+    f.fetchImpl.mockResolvedValueOnce(
+      Response.json({ id: "unnamed", status: "open", completion: null }),
+    );
+    expect(
+      await runComparisonCommand("edit", args, f.deps, false, f.connect),
+    ).toBe(2);
+    expect(f.connect).not.toHaveBeenCalled();
+    expect(f.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("asks the selected server to create a named new document without writing a local substitute", async () => {
+    const f = fixture();
+    const target = path.join(directory, "A new document.md");
+    f.fetchImpl.mockResolvedValueOnce(
+      Response.json({ id: "named-new", status: "open", completion: null }),
+    );
+    expect(
+      await runComparisonCommand(
+        "edit",
+        [target, "--no-open", "--json"],
+        f.deps,
+        false,
+        f.connect,
+      ),
+    ).toBe(0);
+    expect(
+      JSON.parse(String(f.fetchImpl.mock.calls[0][1]?.body)),
+    ).toMatchObject({
+      targetPath: target,
+      create: true,
+      autosave: target,
+    });
+    expect(fs.existsSync(target)).toBe(false);
   });
 
   it.each([

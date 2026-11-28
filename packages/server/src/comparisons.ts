@@ -3565,17 +3565,30 @@ export class ComparisonStore {
   }
   openDocument(body: Record<string, unknown>): StoredComparison {
     const targetPath = stringField(body, "targetPath");
+    if (!targetPath)
+      throw new ComparisonError(400, "Choose a filename for the document.");
+    if (body.create !== undefined && typeof body.create !== "boolean")
+      throw new ComparisonError(400, "create must be true or false");
     const policy = launchPolicy(body);
     const title = stringField(body, "title");
     const beforeLabel = stringField(body, "beforeLabel");
     const afterLabel = stringField(body, "afterLabel");
     const input = { ...body, mode: "document", editor: "unified", targetPath };
-    if (targetPath === undefined) return this.create(input);
     const { path: filename, current: disk } =
       this.inspectDestination(targetPath);
+    if (body.create === true && disk)
+      throw new ComparisonError(
+        409,
+        "A file already exists at that path. Choose another filename.",
+      );
     this.recoverDocumentMove(filename);
     const index = this.documentIndex(filename);
     const current = this.loadIndexedReview(this.indexOwner(index));
+    if (body.create === true && current)
+      throw new ComparisonError(
+        409,
+        "A saved review already belongs to this filename. Open that review to recreate its missing file, or choose another filename.",
+      );
     if (
       current?.mode === "document" &&
       (current.destinationPath === filename ||
@@ -3684,6 +3697,10 @@ export class ComparisonStore {
         "mode must be proposal, applied, compare, or document",
       );
     const targetInput = stringField(body, "targetPath");
+    if (mode === "document" && !targetInput)
+      throw new ComparisonError(400, "Choose a filename for the document.");
+    if (body.create !== undefined && typeof body.create !== "boolean")
+      throw new ComparisonError(400, "create must be true or false");
     if (mode === "compare" && targetInput !== undefined)
       throw new ComparisonError(
         400,
@@ -3696,12 +3713,44 @@ export class ComparisonStore {
         400,
         "Document sessions require the unified editor",
       );
+    const selectedTarget =
+      targetInput && mode === "document"
+        ? this.inspectDestination(targetInput)
+        : null;
     const target = targetInput
-      ? mode === "document"
-        ? this.inspectDestination(targetInput).current
+      ? selectedTarget
+        ? selectedTarget.current
         : this.sourceSnapshot(targetInput)
       : null;
-    if (targetInput && !target)
+    const creatingDocument = mode === "document" && body.create === true;
+    const newDocumentPath = creatingDocument ? selectedTarget?.path : undefined;
+    if (creatingDocument && target)
+      throw new ComparisonError(
+        409,
+        "A file already exists at that path. Choose another filename.",
+      );
+    if (newDocumentPath) {
+      if (
+        this.loadIndexedReview(
+          this.indexOwner(this.documentIndex(newDocumentPath)),
+        )
+      )
+        throw new ComparisonError(
+          409,
+          "A saved review already belongs to this filename. Open that review to recreate its missing file, or choose another filename.",
+        );
+      if (
+        policy.autosave !== undefined &&
+        (policy.autosave === "none" ||
+          this.inspectDestination(policy.autosave).path !== newDocumentPath)
+      )
+        throw new ComparisonError(
+          400,
+          "A new document must autosave to its filename.",
+        );
+      policy.autosave = newDocumentPath;
+    }
+    if (targetInput && !target && !creatingDocument)
       throw new ComparisonError(404, "Markdown file not found");
     const beforePath = stringField(body, "beforePath");
     const afterPath = stringField(body, "afterPath");
@@ -3768,8 +3817,8 @@ export class ComparisonStore {
       mode,
       title:
         stringField(body, "title") ??
-        (target
-          ? path.basename(target.path)
+        (target || newDocumentPath
+          ? path.basename(target?.path ?? newDocumentPath ?? "")
           : mode === "document"
             ? "Untitled"
             : "Compare versions"),
@@ -3781,13 +3830,13 @@ export class ComparisonStore {
       afterLabel:
         stringField(body, "afterLabel") ??
         afterPath ??
-        (mode === "applied" ? target?.path : undefined) ??
+        (mode === "applied" ? target?.path : newDocumentPath) ??
         "After",
       beforePath:
         (mode === "proposal" ? target?.path : beforeFile?.path) ?? null,
       afterPath:
         (mode === "applied" || mode === "document"
-          ? target?.path
+          ? (target?.path ?? newDocumentPath)
           : afterFile?.path) ?? null,
       targetPath: target?.path ?? null,
       targetVersion: target?.version ?? null,
@@ -3822,8 +3871,19 @@ export class ComparisonStore {
           }
         : {}),
     };
-    if (editor === "unified" && policy.autosave !== undefined)
-      this.configureAutosave(review, policy.autosave, policy.autosaveBase);
+    if (editor === "unified") {
+      const autosave =
+        policy.autosave ??
+        (mode === "proposal" || mode === "applied" ? target?.path : undefined);
+      if (autosave !== undefined)
+        this.configureAutosave(review, autosave, policy.autosaveBase);
+    }
+    if (newDocumentPath) {
+      review.targetPath = newDocumentPath;
+      review.targetVersion = review.destinationVersion ?? null;
+      review.liveSourcePath = newDocumentPath;
+      review.liveSourceVersion = review.destinationVersion ?? null;
+    }
     const copyDirectory = stringField(body, "copyDirectory");
     if (copyDirectory !== undefined) {
       const directory = fs.realpathSync(this.requestedCopyPath(copyDirectory));
@@ -3843,6 +3903,32 @@ export class ComparisonStore {
         .length,
     });
     return review;
+  }
+  currentFile(id: string): { path: string; content: Buffer } {
+    const review = this.readReview(id);
+    const filename =
+      review.destinationPath ??
+      review.targetPath ??
+      review.liveSourcePath ??
+      review.savedPath;
+    if (!filename)
+      throw new ComparisonError(409, "No file is selected for this review.");
+    const selected = this.inspectDestination(filename);
+    if (!selected.current)
+      throw new ComparisonError(
+        404,
+        "The file is no longer available on disk.",
+      );
+    try {
+      return { path: selected.path, content: fs.readFileSync(selected.path) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        throw new ComparisonError(
+          404,
+          "The file is no longer available on disk.",
+        );
+      throw error;
+    }
   }
   private seedDraft(
     review: StoredComparison,
@@ -5128,6 +5214,17 @@ export function comparisonRouter(
       if (filename !== undefined && typeof filename !== "string")
         throw new ComparisonError(400, "path must be a string");
       res.json(store.inspect(load(req), filename));
+    }),
+  );
+  router.get(
+    "/:id/file",
+    handle((req, res) => {
+      const file = store.currentFile(String(req.params.id));
+      res
+        .attachment(path.basename(file.path))
+        .type("text/markdown")
+        .set("Cache-Control", "no-store")
+        .send(file.content);
     }),
   );
   router.post(
