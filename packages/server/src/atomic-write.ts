@@ -43,8 +43,13 @@ function existingFile(filename: string) {
   }
 }
 
+function openForSync(filename: string): number {
+  // Windows FlushFileBuffers needs write access, including for directories.
+  return fs.openSync(filename, process.platform === "win32" ? "r+" : "r");
+}
+
 export function syncDirectory(directory: string): void {
-  const descriptor = fs.openSync(directory, "r");
+  const descriptor = openForSync(directory);
   try {
     fs.fsyncSync(descriptor);
   } finally {
@@ -56,7 +61,7 @@ export function syncDirectory(directory: string): void {
 // their directory entry before a durable completion record can acknowledge it.
 export function syncExistingFile(filename: string): void {
   const resolved = fs.realpathSync(filename);
-  const descriptor = fs.openSync(resolved, "r");
+  const descriptor = openForSync(resolved);
   try {
     fs.fsyncSync(descriptor);
   } finally {
