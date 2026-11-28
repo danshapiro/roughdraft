@@ -2432,7 +2432,7 @@ test("opening an annotated review preserves its saved clean file until an actual
   expect(server.disk?.text).toBe(pendingClean);
 });
 
-test("a fresh maintained review normalizes through a merge reservation without writing its annotated file", async () => {
+const maintainedReviewInputs = (() => {
   const markdown = readFileSync(
     resolve(process.cwd(), "../../docs/spec/fixtures/editing-review.md"),
     "utf8",
@@ -2450,6 +2450,24 @@ test("a fresh maintained review normalizes through a merge reservation without w
     },
   });
   const clean = cleanSourceFromNode(markdown, model, parsed.comments);
+  return Object.freeze({
+    markdown,
+    clean,
+    seedClean: cleanRevisionMarkdown(markdown),
+    // The fixture declares its dates; only immutable expected data is shared.
+    comments: Object.freeze(
+      [...parsed.comments].map(([id, comment]) =>
+        Object.freeze([id, Object.freeze(comment)] as const),
+      ),
+    ),
+  });
+})();
+
+test("a fresh maintained review normalizes through a merge reservation without writing its annotated file", async () => {
+  const { markdown, clean, seedClean } = maintainedReviewInputs;
+  const parsed = {
+    comments: new Map(structuredClone(maintainedReviewInputs.comments)),
+  };
   let server = state(markdown);
   server.draft = { markdown, decisions: {}, reviewComments: [] };
   server.review = {
@@ -2494,7 +2512,7 @@ test("a fresh maintained review normalizes through a merge reservation without w
   };
   const seed = {
     markdown,
-    cleanMarkdown: cleanRevisionMarkdown(markdown),
+    cleanMarkdown: seedClean,
     decisions: {},
     reviewComments: [...parsed.comments.values()].map((comment) => ({
       ...comment,
