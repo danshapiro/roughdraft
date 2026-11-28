@@ -11,6 +11,7 @@ import {
   openMarkdownFile,
   removeMarkdownProject,
   richTextEditor,
+  setRevisionMode,
   writeProjectFile,
 } from "./helpers";
 
@@ -92,7 +93,8 @@ test.describe("comment anchors through document editing", () => {
   test.beforeEach(() => {
     project = createMarkdownProject("anchor-audit");
   });
-  test.afterEach(() => {
+  test.afterEach(async ({ page }) => {
+    await page.goto("about:blank");
     removeMarkdownProject(project);
   });
 
@@ -131,8 +133,7 @@ test.describe("comment anchors through document editing", () => {
           else {
             const filename = writeProjectFile(project, "native.md", markdown);
             await openMarkdownFile(page, filename);
-            await page.getByTestId("document-mode-trigger").click();
-            await page.getByTestId("document-mode-editing").click();
+            await setRevisionMode(page, "Edit");
           }
           const footer = richTextEditor(page).getByText(
             "Footer stays unchanged.",

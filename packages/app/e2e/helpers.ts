@@ -1,8 +1,9 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Page } from "@playwright/test";
 import { expect } from "@playwright/test";
+import type { ComparisonReviewData } from "../src/comparison-types";
 
 /** Newly opened drafts have private identities, independent of saved ID order. */
 export async function activeCommentDraft(page: Page) {
@@ -15,7 +16,11 @@ export async function activeCommentDraft(page: Page) {
 }
 
 export function createMarkdownProject(label: string) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `roughdraft-${label}-`));
+  const temporaryRoot = fileURLToPath(
+    new URL("../../../.test-tmp/", import.meta.url),
+  );
+  fs.mkdirSync(temporaryRoot, { recursive: true });
+  return fs.mkdtempSync(path.join(temporaryRoot, `roughdraft-${label}-`));
 }
 
 export function removeMarkdownProject(projectDir: string) {
@@ -43,13 +48,64 @@ export async function openMarkdownFile(
   editor?: "rich-text" | "code",
 ) {
   const params = new URLSearchParams({ path: absolutePath });
-  if (editor) params.set("editor", editor);
-
   await page.goto(`/?${params.toString()}`);
+  await expect(page.getByTestId("revision-mode")).toBeVisible();
+  await expect(page).toHaveURL(/[?&]comparison=/);
+  if (editor === "code") {
+    await setRevisionMode(page, "Edit");
+    await setRevisionFormat(page, "code");
+  } else if (editor === "rich-text") {
+    await setRevisionFormat(page, "rich-text");
+  }
+}
+
+export async function setRevisionMode(
+  page: Page,
+  mode: "Read" | "Edit" | "Suggest",
+) {
+  const trigger = page.getByTestId("revision-mode");
+  await expect(trigger).toBeVisible();
+  if ((await trigger.textContent())?.trim() !== mode) {
+    await trigger.click();
+    await page.getByTestId(`revision-mode-${mode.toLowerCase()}`).click();
+  }
+  await expect(trigger).toHaveText(mode);
+}
+
+export async function setRevisionFormat(
+  page: Page,
+  format: "rich-text" | "code",
+) {
+  const toggle = page.getByTestId("revision-format");
+  const inOverflow = !(await toggle.isVisible());
+  if (inOverflow) await page.getByTestId("revision-more").click();
+  const sourceShown = (await toggle.getAttribute("aria-pressed")) === "true";
+  if (sourceShown !== (format === "code")) await toggle.click();
+  else if (inOverflow) await page.getByTestId("revision-more").click();
+  await expect(
+    format === "code" ? codeEditor(page) : richTextEditor(page),
+  ).toBeVisible();
+}
+
+/** Linked file routes replace their path with the actual persisted review ID. */
+export async function readCurrentReview(
+  page: Page,
+): Promise<ComparisonReviewData> {
+  await expect(page).toHaveURL(/[?&]comparison=/);
+  const current = new URL(page.url());
+  const id = current.searchParams.get("comparison");
+  if (!id) throw new Error("The editor has no saved review identity");
+  const response = await page.request.get(
+    new URL(`api/comparisons/${encodeURIComponent(id)}`, current).toString(),
+  );
+  await expect(response).toBeOK();
+  return response.json();
 }
 
 export function codeEditor(page: Page) {
-  return page.getByTestId("markdown-code-editor").locator(".cm-content");
+  return page
+    .getByTestId(/^(revision-markdown|markdown-code-editor)$/)
+    .locator(".cm-content");
 }
 
 export function richTextEditor(page: Page) {
@@ -57,11 +113,11 @@ export function richTextEditor(page: Page) {
 }
 
 export function documentSaveStatus(page: Page) {
-  return page.getByTestId("document-save-status");
+  return page.getByTestId(/^(revision-file-status|document-save-status)$/);
 }
 
 export function fileConflictNotice(page: Page) {
-  return page.getByTestId("file-conflict-notice");
+  return page.getByTestId(/^(revision-conflict|file-conflict-notice)$/);
 }
 
 export async function appendInCodeEditor(page: Page, text: string) {

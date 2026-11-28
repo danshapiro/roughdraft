@@ -1,11 +1,16 @@
 import { expect, test, type Page } from "@playwright/test";
 import {
+  activeCommentDraft,
+  codeEditor,
   createMarkdownProject,
   documentSaveStatus,
+  fileConflictNotice,
   logE2eEvent,
   openMarkdownFile,
+  readCurrentReview,
   readProjectFile,
   removeMarkdownProject,
+  richTextEditor,
   selectRichText,
   writeProjectFile,
 } from "./helpers";
@@ -17,137 +22,158 @@ test.describe("CriticMarkup review flows", () => {
     projectDir = createMarkdownProject("criticmarkup");
   });
 
-  test.afterEach(() => {
+  test.afterEach(async ({ page }) => {
+    await page.goto("about:blank");
     removeMarkdownProject(projectDir);
   });
 
-  test("renders a comment thread and saves a reply @smoke", async ({
+  test("renders an inline comment and keeps its reply in the saved review through reload @smoke", async ({
     page,
   }) => {
-    const filePath = writeProjectFile(
-      projectDir,
-      "comment.md",
-      [
-        "# Comment Review",
-        "",
-        'This paragraph has {==target text==}{>>Needs detail<<}{id="c1" by="user" at="2026-04-23T18:00:00.000Z"}.',
-        "",
-      ].join("\n"),
-    );
+    const original = [
+      "# Comment Review",
+      "",
+      'This paragraph has {==target text==}{>>Needs detail<<}{id="c1" by="user" at="2026-04-23T18:00:00.000Z"}.',
+      "",
+    ].join("\n");
+    const filePath = writeProjectFile(projectDir, "comment.md", original);
 
     await openMarkdownFile(page, filePath);
     await expect(page.getByTestId("document-review-rail")).toContainText(
       "Needs detail",
     );
-
-    await page
-      .getByTestId("comment-rail-c1-action-reply")
-      .evaluate((element) => {
-        (element as HTMLButtonElement).click();
-      });
-    await page
-      .getByTestId("comment-rail-c2-editor")
-      .fill("Added context looks good.");
-    await page
-      .getByTestId("comment-rail-c2-action-save")
-      .evaluate((element) => {
-        (element as HTMLButtonElement).click();
-      });
+    await page.getByTestId("comment-rail-c1-action-reply").click();
+    const { editor, id } = await activeCommentDraft(page);
+    await editor.fill("Added context looks good.");
+    await page.getByTestId(`comment-rail-${id}-action-save`).click();
 
     await expect
-      .poll(() => readProjectFile(projectDir, "comment.md"))
-      .toContain("Added context looks good.");
-    expect(readProjectFile(projectDir, "comment.md")).toContain('re="c1"');
-
-    logE2eEvent("criticmarkup.reply-saved", {
-      file: "comment.md",
-    });
+      .poll(async () => (await readCurrentReview(page)).reviewComments)
+      .toContainEqual(
+        expect.objectContaining({
+          content: "Added context looks good.",
+          parentCommentId: "c1",
+        }),
+      );
+    expect(readProjectFile(projectDir, "comment.md")).toBe(original);
+    await page.reload();
+    await expect(page.getByTestId("comment-thread-c1")).toContainText(
+      "Needs detail",
+    );
+    await expect(page.getByTestId("comment-thread-c1")).toContainText(
+      "Added context looks good.",
+    );
+    expect(await commentAnchor(page, "c1")).toBe("target text");
+    expect(readProjectFile(projectDir, "comment.md")).toBe(original);
+    logE2eEvent("criticmarkup.reply-saved", { file: "comment.md" });
   });
 
-  test("creates a new root comment and saves it to disk @smoke", async ({
+  test("creates a root comment in the saved review without rewriting Markdown @smoke", async ({
     page,
   }) => {
-    const filePath = writeProjectFile(
-      projectDir,
-      "new-comment.md",
-      [
-        "# New Comment",
-        "",
-        "This paragraph has target text to review.",
-        "",
-      ].join("\n"),
-    );
-
+    const original =
+      "# New Comment\n\nThis paragraph has target text to review.\n";
+    const filePath = writeProjectFile(projectDir, "new-comment.md", original);
     await openMarkdownFile(page, filePath);
     await selectRichText(page, "target text");
     await page.getByTestId("selection-menu-action-comment").click();
-    await page
-      .getByTestId("comment-rail-c1-editor")
-      .fill("Clarify this phrase.");
-    await page.getByTestId("comment-rail-c1-action-save").click();
-
+    const { editor, id } = await activeCommentDraft(page);
+    await editor.fill("Clarify this phrase.");
+    await page.getByTestId(`comment-rail-${id}-action-save`).click();
     await expect
-      .poll(() => readProjectFile(projectDir, "new-comment.md"))
-      .toMatch(
-        /\{==target text==\}\{>>Clarify this phrase\.<<\}\{id="c1" by="user" at="[^"]+"\}/,
+      .poll(async () => (await readCurrentReview(page)).reviewComments)
+      .toContainEqual(
+        expect.objectContaining({ content: "Clarify this phrase." }),
       );
+    const saved = (await readCurrentReview(page)).reviewComments?.find(
+      (comment) => comment.content === "Clarify this phrase.",
+    );
+    if (!saved) throw new Error("The new comment was not saved in the review");
+    expect(saved.authorType).toBe("user");
+    expect(Number.isFinite(Date.parse(saved.createdAt))).toBe(true);
+    expect(readProjectFile(projectDir, "new-comment.md")).toBe(original);
+    await page.reload();
+    await expect(page.getByTestId(`comment-thread-${saved.id}`)).toContainText(
+      "Clarify this phrase.",
+    );
+    expect(await commentAnchor(page, saved.id)).toBe("target text");
+    expect(readProjectFile(projectDir, "new-comment.md")).toBe(original);
 
+    await page
+      .getByTestId(`comment-rail-${saved.id}-action-delete-thread`)
+      .click();
+    await expect
+      .poll(async () => (await readCurrentReview(page)).reviewComments)
+      .toEqual([]);
+    await expect(documentSaveStatus(page)).toHaveAttribute(
+      "aria-label",
+      "Saved to file",
+    );
+    expect(readProjectFile(projectDir, "new-comment.md")).toBe(original);
+    await expect(fileConflictNotice(page)).toHaveCount(0);
     logE2eEvent("criticmarkup.root-comment-saved", {
       file: "new-comment.md",
+      commentId: saved.id,
     });
   });
 
-  test("animates the document layout when the review rail appears and disappears @smoke", async ({
+  test("animates the in-memory preview layout when its review rail appears and disappears @smoke", async ({
     page,
   }) => {
-    const filePath = writeProjectFile(
-      projectDir,
-      "layout-animation.md",
-      [
-        "# Layout Animation",
-        "",
-        "This paragraph has target text to review.",
-        "",
-      ].join("\n"),
+    // The modern editor reserves its review column. The in-memory preview
+    // retains the document/header animation when its first comment appears.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/preview?editor=code");
+    const source = codeEditor(page);
+    await expect(source).toContainText("Live Preview");
+    await source.click();
+    await page.keyboard.press(
+      process.platform === "darwin" ? "Meta+A" : "Control+A",
     );
-
-    await openMarkdownFile(page, filePath);
-    await selectRichText(page, "target text");
-    await page.getByTestId("selection-menu-action-comment").waitFor();
-
-    const addSamplesPromise = sampleReviewLayoutAnimation(page);
-    await page.getByTestId("selection-menu-action-comment").click();
-    const addSamples = await addSamplesPromise;
-
-    expect(hasAnimatedReviewLayout(addSamples)).toBe(true);
-    await page
-      .getByTestId("comment-rail-c1-editor")
-      .fill("Clarify this phrase.");
-    await page.getByTestId("comment-rail-c1-action-save").click();
-
-    await page.getByTestId("comment-rail-c1-action-delete-thread").waitFor();
-    const removeSamplesPromise = sampleReviewLayoutAnimation(page);
-    await page.getByTestId("comment-rail-c1-action-delete-thread").click();
-    const removeSamples = await removeSamplesPromise;
-
-    expect(hasAnimatedReviewLayout(removeSamples)).toBe(true);
+    await page.keyboard.insertText(
+      "# Layout Animation\n\nThis paragraph has target text to review.\n",
+    );
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
       "Saved",
     );
-    await expect
-      .poll(() => readProjectFile(projectDir, "layout-animation.md"))
-      .not.toContain("Clarify this phrase.");
-    const savedMarkdown = readProjectFile(projectDir, "layout-animation.md");
-    expect(savedMarkdown).not.toContain("{>>");
-    expect(savedMarkdown).toContain(
+    await page.getByTestId("document-editor-view-toggle").click();
+    await expect(richTextEditor(page)).toContainText(
       "This paragraph has target text to review.",
     );
-    await expect(page.getByTestId("file-conflict-notice")).toHaveCount(0);
-
-    logE2eEvent("criticmarkup.layout-animation", {
-      file: "layout-animation.md",
-    });
+    await expect(page.getByTestId("document-review-rail")).toHaveCount(0);
+    await selectRichText(page, "target text");
+    await page.getByTestId("selection-menu-action-comment").waitFor();
+    const addSamplesPromise = sampleReviewLayoutAnimation(page);
+    await page.getByTestId("selection-menu-action-comment").click();
+    expect(hasAnimatedReviewLayout(await addSamplesPromise)).toBe(true);
+    const { editor, id } = await activeCommentDraft(page);
+    await editor.fill("Clarify this phrase.");
+    await page.getByTestId(`comment-rail-${id}-action-save`).click();
+    await page.getByTestId(`comment-rail-${id}-action-delete-thread`).waitFor();
+    const removeSamplesPromise = sampleReviewLayoutAnimation(page);
+    await page.getByTestId(`comment-rail-${id}-action-delete-thread`).click();
+    expect(hasAnimatedReviewLayout(await removeSamplesPromise)).toBe(true);
+    await expect(documentSaveStatus(page)).toHaveAttribute(
+      "aria-label",
+      "Saved",
+    );
+    await expect(page.getByTestId("document-review-rail")).toHaveCount(0);
+    await expect(fileConflictNotice(page)).toHaveCount(0);
+    await page.getByTestId("document-editor-view-toggle").click();
+    await expect(codeEditor(page)).toContainText(
+      "This paragraph has target text to review.",
+    );
+    await expect(codeEditor(page)).not.toContainText("Clarify this phrase.");
+    await expect(codeEditor(page)).not.toContainText("{>>");
+    expect(
+      await page.evaluate(() =>
+        Object.keys(localStorage).filter((key) =>
+          key.startsWith("roughdraft:"),
+        ),
+      ),
+    ).toEqual([]);
+    logE2eEvent("criticmarkup.layout-animation", { route: "/preview" });
   });
 
   test("shows tooltips for selection menu formatting actions", async ({
@@ -224,6 +250,23 @@ test.describe("CriticMarkup review flows", () => {
     });
   });
 });
+
+async function commentAnchor(page: Page, id: string) {
+  return richTextEditor(page)
+    .locator(".comment-anchor[data-comment-ids]")
+    .evaluateAll(
+      (spans, commentId) =>
+        spans
+          .filter((span) =>
+            JSON.parse(span.getAttribute("data-comment-ids") ?? "[]").includes(
+              commentId,
+            ),
+          )
+          .map((span) => span.textContent)
+          .join(""),
+      id,
+    );
+}
 
 type ReviewLayoutAnimationSample = {
   shellAnimating: boolean;

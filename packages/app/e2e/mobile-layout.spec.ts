@@ -229,16 +229,23 @@ test.describe("mobile and foldable review", () => {
         "The plain-file editor should use the phone's available width",
       )
       .toBeGreaterThanOrEqual(296);
-    await touchControls(page.getByTestId("document-page-header"));
+    await touchControls(page.getByTestId("revision-header"));
     await noPageOverflow(page);
-    await page.getByTestId("document-file-menu-trigger").tap();
-    await expect(page.getByTestId("document-file-menu")).toBeVisible();
-    await touchControls(page.getByTestId("document-file-menu"));
+    await page.getByTestId("revision-details").tap();
+    const details = page.getByTestId("revision-details-content");
+    await expect(details).toBeVisible();
+    await expect(page.getByTestId("revision-details-autosave")).toHaveText(
+      targetPath,
+    );
+    await touchControls(details);
     await page.keyboard.press("Escape");
-    await page.getByTestId("document-mode-trigger").tap();
-    await expect(page.getByTestId("document-mode-options")).toBeVisible();
-    await touchControls(page.getByTestId("document-mode-options"));
-    await page.getByTestId("document-mode-viewing").tap();
+    await page.getByTestId("revision-mode").tap();
+    const modes = page
+      .locator('[data-slot="select-content"]') // selector-check-ignore: audit the shared Select popup containing these mode options.
+      .filter({ has: page.getByTestId("revision-mode-read") });
+    await expect(modes).toBeVisible();
+    await touchControls(modes);
+    await page.getByTestId("revision-mode-read").tap();
     await expect(richTextEditor(page)).toHaveAttribute(
       "contenteditable",
       "false",
@@ -336,7 +343,7 @@ test.describe("mobile and foldable review", () => {
       afterPath,
     );
     await expect(page.getByTestId("revision-details-autosave")).toContainText(
-      "No Markdown file writes",
+      "Not saved to a file",
     );
     await page.keyboard.press("Escape");
     await expect(richTextEditor(page)).toContainText("edited wording");

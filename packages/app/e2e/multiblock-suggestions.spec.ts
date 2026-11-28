@@ -1,14 +1,17 @@
 import { expect, test } from "@playwright/test";
 import { extractRoughdraftReviewIndex } from "@roughdraft/rfm";
 import {
+  activeCommentDraft,
   createMarkdownProject,
   documentSaveStatus,
   fileConflictNotice,
   openMarkdownFile,
+  readCurrentReview,
   readProjectFile,
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
+  setRevisionMode,
   writeProjectFile,
 } from "./helpers";
 
@@ -124,7 +127,7 @@ for (const decision of ["accept", "reject"] as const) {
       await expect(page.getByTestId("suggestion-thread-s24")).toHaveCount(0);
       await expect(documentSaveStatus(page)).toHaveAttribute(
         "aria-label",
-        "Saved",
+        "Saved to file",
       );
       await expect(fileConflictNotice(page)).toHaveCount(0);
 
@@ -160,29 +163,31 @@ test("editing and replying before resolving a block suggestion preserves both ed
     );
     await expect(page.getByTestId("suggestion-thread-s24")).toBeVisible();
     await page.getByTestId("comment-rail-s24-action-reply").click();
-    await page
-      .getByTestId("comment-rail-c1-editor")
-      .fill("This keeps all the setup instructions together.");
-    await page.getByTestId("comment-rail-c1-action-save").click();
+    const reply = await activeCommentDraft(page);
+    const note = "This keeps all the setup instructions together.";
+    await reply.editor.fill(note);
+    await reply.editor.press("Control+Enter");
     await expect
-      .poll(() => readProjectFile(projectDir, "laser.md"))
-      .toContain("This keeps all the setup instructions together.");
-    await page.getByTestId("document-mode-trigger").click();
-    await page.getByRole("option", { name: "Editing", exact: true }).click(); // selector-check-ignore: the mode's accessible label is the control contract.
+      .poll(async () =>
+        (await readCurrentReview(page)).reviewComments?.map(
+          (item) => item.content,
+        ),
+      )
+      .toContain(note);
+    expect(readProjectFile(projectDir, "laser.md")).toBe(input);
+    await setRevisionMode(page, "Edit");
     await selectRichText(page, "Keep this final paragraph unchanged.");
     await page.keyboard.insertText("Keep this edited final paragraph.");
     await expect
       .poll(() => readProjectFile(projectDir, "laser.md"))
       .toContain("Keep this edited final paragraph.");
     await page.reload();
-    await expect(page.getByTestId("suggestion-thread-s24")).toContainText(
-      "This keeps all the setup instructions together.",
-    );
+    await expect(page.getByTestId("suggestion-thread-s24")).toContainText(note);
     await expect(richTextEditor(page)).not.toContainText("{~~");
     await page.getByTestId("comment-rail-s24-action-accept").click();
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
-      "Saved",
+      "Saved to file",
     );
     await expect
       .poll(() => readProjectFile(projectDir, "laser.md"))
@@ -190,9 +195,10 @@ test("editing and replying before resolving a block suggestion preserves both ed
     const saved = readProjectFile(projectDir, "laser.md");
     expect(saved).toContain("Keep this edited final paragraph.");
     expect(saved).toContain("The proposed setup supports the LONGER laser.");
-    expect(saved).toContain("another suggestion");
+    expect(saved).not.toContain("another suggestion");
+    const stored = await readCurrentReview(page);
     expect(
-      extractRoughdraftReviewIndex(saved).items.find(
+      extractRoughdraftReviewIndex(stored.draft?.markdown ?? "").items.find(
         (item) => item.id === "s25",
       ),
     ).toMatchObject({
@@ -200,13 +206,13 @@ test("editing and replying before resolving a block suggestion preserves both ed
       suggestionKind: "addition",
       text: "another suggestion",
     });
-    expect(saved).not.toContain(
-      "This keeps all the setup instructions together.",
-    );
+    expect(saved).not.toContain(note);
+    expect(stored.reviewComments?.map((item) => item.content)).toContain(note);
     await expect(fileConflictNotice(page)).toHaveCount(0);
     await page.reload();
     await expect(page.getByTestId("suggestion-thread-s25")).toHaveCount(1);
     await expect(page.getByTestId("suggestion-thread-s24")).toHaveCount(0);
+    await expect(page.getByTestId("document-review-rail")).toContainText(note);
     await expect(richTextEditor(page)).toContainText(
       "Keep this edited final paragraph.",
     );
@@ -234,7 +240,7 @@ test("a suggestion starting and ending partway through paragraphs retains those 
     await page.getByTestId("comment-rail-s24-action-accept").click();
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
-      "Saved",
+      "Saved to file",
     );
     const expected = `${lead}${after}${tail}`;
     await expect
@@ -304,7 +310,7 @@ for (const decision of ["accept", "reject"] as const) {
       );
       await openMarkdownFile(page, filePath);
       await expect(page.getByTestId("suggestion-thread-s24")).toBeVisible();
-      await page.getByTestId(`document-${decision}-all`).click();
+      await page.getByTestId(`revision-${decision}-all`).click();
       await expect
         .poll(() => readProjectFile(projectDir, "laser.md"))
         .toBe(
@@ -317,7 +323,8 @@ for (const decision of ["accept", "reject"] as const) {
       await expect(richTextEditor(page)).toContainText(
         accept ? "Updated features" : "Original features",
       );
-      await expect(page.getByTestId("document-accept-all")).toBeHidden();
+      await expect(page.getByTestId("revision-pending")).toBeEmpty();
+      await expect(page.getByTestId("revision-accept-all")).toBeDisabled();
     } finally {
       removeMarkdownProject(projectDir);
     }
@@ -336,16 +343,22 @@ test("review shortcuts stay out of reply inputs and decide the focused card", as
       writeProjectFile(projectDir, filename, source),
     );
     await page.getByTestId("comment-rail-s24-action-reply").click();
-    const reply = page.getByTestId("comment-rail-c1-editor");
-    await reply.fill("Leave the suggestion pending while I am writing.");
+    const { editor: reply } = await activeCommentDraft(page);
+    const note = "Leave the suggestion pending while I am writing.";
+    await reply.fill(note);
     const modifier = process.platform === "darwin" ? "Meta" : "Control";
     await page.keyboard.press(`${modifier}+Alt+A`);
     await expect(reply).toBeFocused();
     await expect(page.getByTestId("suggestion-thread-s24")).toBeVisible();
-    await page.getByTestId("comment-rail-c1-action-save").click();
+    await reply.press("Control+Enter");
     await expect
-      .poll(() => readProjectFile(projectDir, filename))
-      .toContain("Leave the suggestion pending");
+      .poll(async () =>
+        (await readCurrentReview(page)).reviewComments?.map(
+          (item) => item.content,
+        ),
+      )
+      .toContain(note);
+    expect(readProjectFile(projectDir, filename)).toBe(source);
     await page.getByTestId("comment-rail-s24-action-reject").focus();
     await page.keyboard.press(`${modifier}+Alt+R`);
     await expect
