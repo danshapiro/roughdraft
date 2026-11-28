@@ -74,3 +74,24 @@ test("detached preparation recomputes the candidate projection and retains metad
   );
   expect(prepared?.cleanMarkdown).not.toContain("{~~");
 });
+
+test("disk-only preparation derives code-comment metadata from its immutable source", () => {
+  const markdown =
+    '# Comment Review\n\nThis paragraph has {==target text==}{>>Needs detail<<}{#c1}.\n\n```js\n{==  const value = 1;\n\n==}{>><<}{#c3}\n```\n\n---\ncomments:\n  c1:\n    by: user\n    at: "2026-04-23T18:00:00.000Z"\n  c3:\n    by: user\n    at: "2026-04-23T18:00:00.000Z"\n    codeAnchorEncoding: backslash\n    body: Keep the blank line.\n';
+  const state = EditorState.create({ schema });
+  const candidate: RevisionDraft = {
+    markdown,
+    decisions: {},
+    reviewComments: [],
+  };
+  const before = structuredClone(candidate);
+  const prepared = prepareRevisionDraft(candidate, state, {
+    useSourceComments: true,
+  });
+  expect(prepared?.cleanMarkdown).toBe(cleanRevisionSourceMarkdown(markdown));
+  expect(prepared?.cleanMarkdown).toContain("  const value = 1;\n\n");
+  expect(prepared?.cleanMarkdown).not.toContain("Keep the blank line.");
+  expect(prepared?.reviewComments).toEqual([]);
+  expect(candidate).toEqual(before);
+  expect(state.doc.textContent).toBe("");
+});

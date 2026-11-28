@@ -8,7 +8,7 @@ import type { RevisionDraft } from "./revision-session";
 export function prepareRevisionEditorDraft(
   draft: RevisionDraft,
   editor: Editor,
-  options?: { beforeReflection?: boolean },
+  options?: { beforeReflection?: boolean; useSourceComments?: boolean },
 ): RevisionDraft | null {
   if (options?.beforeReflection) {
     if (editor.isDestroyed || editor.view.composing) return null;
@@ -24,13 +24,14 @@ export function prepareRevisionEditorDraft(
     // Private reply composition does not change the public document candidate.
     if (source?.composing || source?.compositionStarted) return null;
   }
-  return prepareRevisionDraft(draft, editor.state);
+  return prepareRevisionDraft(draft, editor.state, options);
 }
 
 /** Project one immutable candidate without reflecting it into the live editor. */
 export function prepareRevisionDraft(
   draft: RevisionDraft,
   state: EditorState,
+  options?: { useSourceComments?: boolean },
 ): RevisionDraft | null {
   try {
     const parsed = parseRemoteRevision(draft.markdown, state);
@@ -48,7 +49,9 @@ export function prepareRevisionDraft(
     const clean = cleanSourceFromNode(
       draft.markdown,
       doc,
-      new Map(draft.reviewComments.map((comment) => [comment.id, comment])),
+      options?.useSourceComments
+        ? parsed.comments
+        : new Map(draft.reviewComments.map((comment) => [comment.id, comment])),
     );
     const crlf =
       draft.markdown.includes("\r\n") &&

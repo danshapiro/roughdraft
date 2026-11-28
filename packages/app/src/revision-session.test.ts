@@ -19,6 +19,7 @@ import { createEditorExtensions } from "./editor-extensions";
 import { cleanSourceFromNode } from "./revision-clean-cache";
 import {
   cleanRevisionMarkdown,
+  cleanRevisionSourceMarkdown,
   editableMarkdownOptions,
 } from "./revision-markdown";
 import {
@@ -26,9 +27,11 @@ import {
   containsReviewIdentity,
   resolvePrivateCommentAnchor,
 } from "./revision-private-anchors";
+import { prepareRevisionDraft } from "./revision-prepare";
 import { rebaseRemoteTransaction } from "./revision-remote-steps";
 import {
   type RevisionDraft,
+  type RevisionRemoteAdapter,
   RevisionSessionController,
 } from "./revision-session";
 import { RevisionSource } from "./revision-source";
@@ -867,14 +870,16 @@ function install(
     storage?: MemoryStorage;
     tab?: MemoryStorage;
     id?: string;
+    seed?: RevisionDraft;
     projection?: (value: RevisionDraft) => RevisionDraft;
+    prepare?: RevisionRemoteAdapter["prepare"];
     flush?: () => void;
     adopt?: (base: RevisionDraft, markdown: string) => RevisionDraft | null;
   } = {},
 ) {
   const controller = new RevisionSessionController(
     initial.review,
-    initial.draft as RevisionDraft,
+    options.seed ?? (initial.draft as RevisionDraft),
     {
       request: api,
       storage: options.storage ?? new MemoryStorage(),
@@ -884,6 +889,7 @@ function install(
   );
   controllers.push(controller);
   controller.setAdapter({
+    prepare: options.prepare,
     apply: (value) =>
       options.projection?.(value) ?? {
         ...value,
@@ -1917,6 +1923,293 @@ test("normalizing the browser projection never writes an untouched annotated sou
   expect(server.review.savedText).toBe(markdown);
 });
 
+function savedReplyReview(pendingProse = false) {
+  const source =
+    '# Comment Review\n\nThis paragraph has {==target text==}{>>Needs detail<<}{id="c1" by="user" at="2026-04-23T18:00:00.000Z"}.\n';
+  const clean = "# Comment Review\n\nThis paragraph has target text.\n";
+  const reply =
+    '{>>Added context looks good.<<}{id="c2" by="user" at="2026-11-26T12:00:00.000Z" re="c1"}';
+  const saved: RevisionDraft = {
+    ...draft(source.replace("}.\n", `}${reply}.\n`)),
+    cleanMarkdown: clean,
+    reviewComments: [
+      {
+        id: "c1",
+        changeId: "document",
+        content: "Needs detail",
+        createdAt: "2026-04-23T18:00:00.000Z",
+        parentCommentId: null,
+      },
+      {
+        id: "c2",
+        changeId: "c1",
+        content: "Added context looks good.",
+        createdAt: "2026-11-26T12:00:00.000Z",
+        parentCommentId: "c1",
+      },
+    ],
+  };
+  if (pendingProse) {
+    saved.markdown = saved.markdown.replace(
+      "This paragraph",
+      "An edited paragraph",
+    );
+    saved.cleanMarkdown = clean.replace(
+      "This paragraph",
+      "An edited paragraph",
+    );
+  }
+  let server = state(source);
+  server.draft = saved;
+  server.signature = reviewDraftSignature(saved);
+  server.review = {
+    ...server.review,
+    draft: saved,
+    reviewComments: saved.reviewComments,
+    destinationPath: "/comment.md",
+    savedPath: "/comment.md",
+    savedText: source,
+    autosave: "/comment.md",
+  };
+  server.disk = {
+    path: "/comment.md",
+    version: "v1",
+    hash: "original-hash",
+    availability: "available",
+    text: source,
+  };
+  const requests: ReconcileRequest[] = [];
+  const checkpoints: object[] = [];
+  const api = async <T>(path: string, body?: object): Promise<T | null> => {
+    if (!body) return structuredClone(server) as T;
+    if (path.endsWith("/checkpoint")) {
+      checkpoints.push(structuredClone(body));
+      return { checkpointId: "preserved" } as T;
+    }
+    if (!path.endsWith("/reconcile")) throw new Error(`Unexpected ${path}`);
+    const sent = body as ReconcileRequest;
+    requests.push(structuredClone(sent));
+    server = commit(server, sent);
+    if (sent.writeFile) {
+      const text = sent.draft.cleanMarkdown ?? sent.draft.markdown;
+      server.disk = {
+        ...required(server.disk),
+        text,
+        version: `written-${server.revision}`,
+      };
+      server.review = { ...server.review, savedText: text };
+    }
+    return { status: "committed", state: structuredClone(server) } as T;
+  };
+  const schema = getSchema([...createEditorExtensions(""), RevisionSource]);
+  const model = EditorState.create({ schema });
+  const prepare = vi.fn(
+    (
+      value: RevisionDraft,
+      options?: Parameters<NonNullable<RevisionRemoteAdapter["prepare"]>>[1],
+    ) => prepareRevisionDraft(value, model, options),
+  );
+  return {
+    source,
+    clean,
+    saved,
+    seed: { ...draft(source), cleanMarkdown: cleanRevisionMarkdown(source) },
+    prepare,
+    api,
+    requests,
+    checkpoints,
+    server: () => server,
+  };
+}
+
+test("disk projection on reply reload preserves source spacing instead of the canonical seed spelling", async () => {
+  const fixture = savedReplyReview();
+  expect(fixture.seed.cleanMarkdown).toBe(
+    "# Comment Review\nThis paragraph has target text.\n",
+  );
+  const projection = vi.fn((value: RevisionDraft) => value);
+  const controller = install(fixture.server(), fixture.api, {
+    seed: fixture.seed,
+    prepare: fixture.prepare,
+    projection,
+  });
+  await vi.advanceTimersByTimeAsync(700);
+  expect(fixture.requests.every((sent) => !sent.writeFile)).toBe(true);
+  expect(fixture.server().disk?.text).toBe(fixture.source);
+  expect(controller.readDraft()).toEqual(fixture.saved);
+  expect(controller.getSnapshot().fileWritePending).toBe(false);
+  expect(
+    projection.mock.calls.every(([value]) => value.markdown !== fixture.source),
+  ).toBe(true);
+});
+
+test("disk projection on reply reload still publishes genuine pending prose", async () => {
+  const fixture = savedReplyReview(true);
+  const controller = install(fixture.server(), fixture.api, {
+    seed: fixture.seed,
+    prepare: fixture.prepare,
+  });
+  await vi.advanceTimersByTimeAsync(700);
+  expect(fixture.requests.some((sent) => sent.writeFile)).toBe(true);
+  expect(fixture.server().disk?.text).toBe(fixture.saved.cleanMarkdown);
+  expect(controller.readDraft().reviewComments).toEqual(
+    fixture.saved.reviewComments,
+  );
+  expect(controller.getSnapshot().writePaused).toBe(false);
+});
+
+test.each([
+  "seed source",
+  "new file version",
+])("disk projection uses actual code-comment metadata without importing newer replies (%s)", async (scenario) => {
+  const fixture = savedReplyReview();
+  const code =
+    '\n```js\n{==  const value = 1;\n\n==}{>><<}{#c3}\n```\n\n---\ncomments:\n  c3:\n    by: user\n    at: "2026-04-23T18:00:00.000Z"\n    codeAnchorEncoding: backslash\n    body: Keep the blank line.\n';
+  const source = fixture.source + code;
+  const parsed = criticMarkdownToEditorState(source, editableMarkdownOptions);
+  const comments = [...parsed.comments.values()].map((comment) => ({
+    ...comment,
+    changeId: comment.parentCommentId ?? "document",
+  }));
+  const clean = cleanRevisionSourceMarkdown(source);
+  const saved: RevisionDraft = {
+    ...fixture.saved,
+    markdown: fixture.saved.markdown + code,
+    cleanMarkdown: clean,
+    reviewComments: [...comments, fixture.saved.reviewComments[1]],
+  };
+  const server = fixture.server();
+  server.draft = saved;
+  server.signature = reviewDraftSignature(saved);
+  server.review = {
+    ...server.review,
+    afterText: source,
+    savedText: source,
+    draft: saved,
+    reviewComments: saved.reviewComments,
+  };
+  required(server.disk).text = source;
+  if (scenario === "new file version") required(server.disk).version = "v2";
+  const controller = install(server, fixture.api, {
+    seed:
+      scenario === "seed source"
+        ? {
+            markdown: source,
+            cleanMarkdown: cleanRevisionMarkdown(source),
+            decisions: {},
+            reviewComments: comments,
+          }
+        : fixture.seed,
+    prepare: fixture.prepare,
+  });
+  await vi.advanceTimersByTimeAsync(700);
+  expect(fixture.requests.every((sent) => !sent.writeFile)).toBe(true);
+  expect(fixture.server().disk?.text).toBe(source);
+  expect(controller.readDraft()).toEqual(saved);
+  expect(fixture.prepare.mock.calls[0]).toEqual([
+    { markdown: source, decisions: {}, reviewComments: [] },
+    { useSourceComments: true },
+  ]);
+});
+
+test("disk projection is reused through reply updates and recomputed for a different file version or path", async () => {
+  const fixture = savedReplyReview();
+  const controller = install(fixture.server(), fixture.api, {
+    seed: fixture.seed,
+    prepare: fixture.prepare,
+  });
+  await vi.advanceTimersByTimeAsync(700);
+  expect(fixture.prepare).toHaveBeenCalledTimes(1);
+  for (const content of ["More context.", "Final context."]) {
+    controller.updateDraft((current) => ({
+      ...current,
+      markdown: current.markdown.replace(
+        current.reviewComments[1].content,
+        content,
+      ),
+      reviewComments: current.reviewComments.map((comment) =>
+        comment.id === "c2" ? { ...comment, content } : comment,
+      ),
+    }));
+    await controller.flush();
+    await controller.refresh(true);
+  }
+  expect(fixture.prepare).toHaveBeenCalledTimes(1);
+  expect(fixture.requests).toHaveLength(2);
+  expect(fixture.requests.every((sent) => !sent.writeFile)).toBe(true);
+
+  const disk = required(fixture.server().disk);
+  disk.version = "same-text-new-version";
+  await controller.refresh(true);
+  expect(fixture.prepare).toHaveBeenCalledTimes(2);
+  disk.path = "/moved-comment.md";
+  fixture.server().review.destinationPath = disk.path;
+  fixture.server().review.savedPath = disk.path;
+  await controller.refresh(true);
+  expect(fixture.prepare).toHaveBeenCalledTimes(3);
+  expect(fixture.server().disk?.text).toBe(fixture.source);
+  expect(controller.getSnapshot().fileWritePending).toBe(false);
+});
+
+test.each([
+  "unsupported",
+  "missing clean text",
+  "throws",
+])("disk projection that %s cannot authorize a write and can recover through Retry", async (failure) => {
+  const fixture = savedReplyReview(true);
+  let available = false;
+  const prepare = vi.fn((value: RevisionDraft) => {
+    if (available) return fixture.prepare(value);
+    if (failure === "throws") throw new Error("Projection unavailable");
+    if (failure === "missing clean text")
+      return { ...value, cleanMarkdown: undefined };
+    return null;
+  });
+  const controller = install(fixture.server(), fixture.api, {
+    seed: fixture.seed,
+    prepare,
+  });
+  await vi.advanceTimersByTimeAsync(700);
+  expect(fixture.requests.some((sent) => sent.writeFile)).toBe(false);
+  expect(fixture.server().disk?.text).toBe(fixture.source);
+  expect(controller.readDraft()).toEqual(fixture.saved);
+  expect(controller.getSnapshot().writePaused).toBe(true);
+  expect(controller.getSnapshot().conflict?.kind).toBe("waiting");
+  expect(fixture.checkpoints.length).toBeGreaterThan(0);
+  await controller.refresh(true);
+  expect(prepare).toHaveBeenCalledTimes(1);
+
+  available = true;
+  expect(await controller.retry()).toBe(true);
+  expect(prepare).toHaveBeenCalledTimes(2);
+  expect(fixture.server().disk?.text).toBe(fixture.saved.cleanMarkdown);
+  expect(controller.getSnapshot().writePaused).toBe(false);
+  expect(controller.getSnapshot().conflict).toBeNull();
+});
+
+test("disk projection can resume after an unavailable adapter is replaced", async () => {
+  const fixture = savedReplyReview(true);
+  const controller = install(fixture.server(), fixture.api, {
+    seed: fixture.seed,
+  });
+  await vi.advanceTimersByTimeAsync(700);
+  expect(fixture.requests.some((sent) => sent.writeFile)).toBe(false);
+  expect(controller.getSnapshot().writePaused).toBe(true);
+  expect(controller.readDraft()).toEqual(fixture.saved);
+
+  controller.setAdapter({
+    prepare: fixture.prepare,
+    apply: (value) => value,
+    adopt: () => null,
+    readUiDrafts: () => ({}),
+    restoreUiDrafts: () => {},
+  });
+  await vi.advanceTimersByTimeAsync(700);
+  expect(fixture.prepare).toHaveBeenCalledTimes(1);
+  expect(fixture.server().disk?.text).toBe(fixture.saved.cleanMarkdown);
+  expect(controller.getSnapshot().writePaused).toBe(false);
+});
+
 test("opening an annotated review preserves its saved clean file until an actual source edit", async () => {
   const markdown = "The {++new ++}{#s1}draft.\n## Footer\nFooter stays.\n";
   const savedClean = "The draft.\n## Footer\nFooter stays.\n";
@@ -2028,6 +2321,13 @@ test("opening an annotated review preserves its saved clean file until an actual
   server.review = { ...server.review, draft: server.draft };
   server.signature = reviewDraftSignature(server.draft);
   install(server, api, {
+    prepare: (value) =>
+      prepareRevisionDraft(
+        value,
+        EditorState.create({
+          schema: getSchema([...createEditorExtensions(""), RevisionSource]),
+        }),
+      ),
     projection: (value) => ({
       ...value,
       cleanMarkdown: value.cleanMarkdown ?? pendingClean,
