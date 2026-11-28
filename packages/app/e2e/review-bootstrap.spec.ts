@@ -65,7 +65,7 @@ for (const fallback of [false, true]) {
       await expect(richTextEditor(page)).toContainText("before subscription.");
       await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        "Review saved",
+        "Not saved to a file",
       );
       expect(fs.readFileSync(target, "utf8")).toBe(incoming);
       expect(

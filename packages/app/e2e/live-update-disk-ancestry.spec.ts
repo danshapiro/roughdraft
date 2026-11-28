@@ -43,7 +43,7 @@ async function open(
   await expect(richTextEditor(page)).toBeVisible();
   await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
     "aria-label",
-    "Review saved",
+    "Not saved to a file",
   );
   return async () => {
     const response = await request.get(`${api}/${id}`, { headers });
@@ -67,7 +67,7 @@ test("saved browser prose survives an independent watched disk edit with autosav
       .toContain("orchard schedule");
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     expect(fs.readFileSync(target, "utf8")).toBe(original);
 
@@ -117,7 +117,7 @@ test("deleted imported feedback and a kept proposal stay resolved after later wa
     await expect(richTextEditor(page)).toContainText("Use blue markers.");
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     expect(fs.readFileSync(target, "utf8")).toBe(annotated);
 
@@ -184,7 +184,7 @@ for (const feedback of ["comment", "suggestion"] as const) {
       }
       await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        "Review saved",
+        "Not saved to a file",
       );
       expect(fs.readFileSync(target, "utf8")).toBe(original);
       const disk = original.replace(

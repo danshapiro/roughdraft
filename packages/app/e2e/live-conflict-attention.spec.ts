@@ -60,7 +60,7 @@ test("a conflict at the footer stays reachable across folded, short keyboard-siz
     await expect(richTextEditor(page)).toBeVisible();
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      /^(Saved to file|Review saved)$/,
+      /^(Saved to file|Not saved to a file)$/,
     );
     await page.getByTestId("comment-thread-c13").click();
     await page.getByTestId("comment-rail-c13-action-edit").click();
@@ -174,7 +174,7 @@ test("a deleted autosave file is recreated only after confirmation while pending
     await expect(richTextEditor(page)).toBeVisible();
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      /^(Saved to file|Review saved)$/,
+      /^(Saved to file|Not saved to a file)$/,
     );
     await page.getByTestId("comment-thread-c13").click();
     await page.getByTestId("comment-rail-c13-action-edit").click();

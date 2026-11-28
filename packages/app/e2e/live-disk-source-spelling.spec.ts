@@ -62,7 +62,7 @@ for (const bound of [true, false]) {
       const saved = () =>
         expect(page.getByTestId("revision-file-status")).toHaveAttribute(
           "aria-label",
-          /^(Review saved|Saved to file)$/,
+          /^(Not saved to a file|Saved to file)$/,
         );
       await page.goto(`/?comparison=${id}`);
       await expect(richTextEditor(page)).toBeVisible();
@@ -192,7 +192,7 @@ test("explicit Reload from file completes when exact mixed metadata prevents aut
     const saved = () =>
       expect(page.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        /^(Review saved|Saved to file)$/,
+        /^(Not saved to a file|Saved to file)$/,
       );
     await page.goto(`/?comparison=${id}`);
     await expect(richTextEditor(page)).toBeVisible();

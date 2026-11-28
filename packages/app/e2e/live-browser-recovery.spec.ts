@@ -54,7 +54,7 @@ for (const action of ["restore", "dismiss"] as const) {
       await expect(richTextEditor(page)).toBeVisible();
       await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        /^(Saved to file|Review saved)$/,
+        /^(Saved to file|Not saved to a file)$/,
       );
       const initial = await (
         await request.get(`${api}/${id}`, { headers })

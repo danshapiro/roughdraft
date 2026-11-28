@@ -36,16 +36,19 @@ Roughdraft edits one Markdown document at a time, with optional comments, sugges
 
 ```bash
 roughdraft edit ./draft.md
-roughdraft edit --autosave none  # start a draft without writing a file
+roughdraft edit ./new-note.md  # create this file if it does not exist
+roughdraft edit ./draft.md --autosave none  # not saved to a file
 ```
 
 Roughdraft starts its local server if needed, checks that the complete review link reaches the saved review, prints it, and returns immediately. Use `--no-open` on a headless machine. Tell your agent in chat when you are ready for it to read your feedback.
 
+New documents require a filename. **New document** asks for it before creating an empty file and opening the editor; edits then autosave to that file. An existing file is never replaced by this action. The CLI also requires a filename. An existing review whose file was deleted keeps its recovery options instead of silently creating an empty replacement.
+
 - **Read** prevents accidental document edits. **Edit** puts your typing in the document. **Suggest** records proposed wording, formatting, paragraph and list edits for review. The selected mode survives refresh. **Keep** adds a suggestion to the document; **Revert** discards it.
 - YAML frontmatter appears in a distinct text block at the top of the formatted document. Click its fields to edit, suggest or comment using the same controls as the rest of the document. Undo, History, autosave and outcome previews include those fields. YAML punctuation stays literal, and temporary incomplete values are allowed while you type. Use Markdown source to change its opening or closing fence.
-- The **Changes** dropdown also offers **Original** and **Final**. These are read-only previews of the complete outcomes, including YAML fields, earlier decisions and pending suggestions. Switching views never changes your decisions or writes the preview to a file. Copy and Download export the visible preview while you are in a preview.
-- Your agent chooses the autosave file before opening a review, or chooses `none` to keep edits in the review without writing a Markdown file. **Review details** shows the full source paths and save destination. A quiet check indicates saved work; saving failures remain visible. The document follows changes made on disk or in another saved review. Independent edits are combined automatically; overlapping edits show the recovery actions below.
-- In **Changes**, **Copy Markdown** and **Download Markdown** use the same clean Markdown as autosave. Pending suggestions and comments stay in the review. The **Markdown** icon opens the full document source, including inline review markup. Source is editable in Edit; Read, Suggest and outcome previews keep it read-only. Toggle the icon again to return to the formatted document.
+- The **Changes** dropdown also offers **Original** and **Final**. These are read-only previews of the complete outcomes, including YAML fields, earlier decisions and pending suggestions. Switching views never changes your decisions or writes the preview to a file. Copy exports the visible preview while you are in a preview; Download always asks which version you want.
+- The file named by `edit`, `propose` or `review` is the default autosave destination. An agent can choose another destination or explicitly choose `none`. **Not saved to a file** means work is preserved in the review without changing a Markdown file. **Review details** shows the source paths and destination; saving failures remain visible. The document follows changes made on disk or in another saved review. Independent edits are combined automatically; overlapping edits show the recovery actions below.
+- **Download Markdown** asks whether to download with all revisions accepted or download the file as it currently exists on disk. This choice is independent of the selected preview. The first option produces clean Markdown; the second preserves the actual file bytes, including any markup already in that file. A review with no selected source or destination cannot download a disk file. In **Changes**, **Copy Markdown** uses the clean working text without pending suggestions or comments. The **Markdown** icon opens the full document source, including inline review markup. Source is editable in Edit; Read, Suggest and outcome previews keep it read-only. Toggle the icon again to return to the formatted document.
 - **Undo** and **Redo** cover document edits and Keep/Revert choices while the editor stays open, including after a save. **History** (inside **More** on smaller screens) lets you inspect and reopen decisions after refreshing. Reopening scrolls to the restored passage. Related overlapping changes are reviewed together. Reopening preserves unrelated later edits; a passage rewritten after its decision cannot be reopened over that newer text. Earlier suggestions may be unavailable in outcome previews after a passage is rewritten. Comment history is separate. Document edits save as you type. Unfinished comment drafts are preserved; Save or Ctrl/Cmd+Enter publishes the comment. Cancel keeps the previously saved comment.
 
 ## When the document changes elsewhere
@@ -76,6 +79,8 @@ While a connection is unavailable, your work stays in the open tab as Roughdraft
 
 A comparison shows inline highlights and **Keep**/**Revert** cards in the same editor. **Keep** chooses the revised wording for that passage; **Revert** chooses the original wording. The agent selects the save destination, so reading, commenting, suggesting, editing, and decisions need no file-selection step. With `--autosave none`, all of that stays in the saved review and neither input file changes.
 
+For a proposal, opening the review leaves the original file untouched; Keep and direct edits save the accepted text to the target. For changes already made, Keep retains the current text and Revert saves the restored passage. Comparing two files defaults to **Not saved to a file**, because neither input is implicitly selected for writing.
+
 Nearby wording changes within a paragraph share one **Keep**/**Revert** card when only a short unchanged phrase separates them. Clearly separated edits, code and separate paragraphs remain separate. Existing decisions and comment anchors stay attached to their passages.
 
 | What you want to review | Command |
@@ -94,7 +99,7 @@ Keep the complete returned URL unchanged. When the user returns to chat, read th
 
 Integrations that need a button can explicitly pass `--watch`. Those reviews show **Send feedback**, which freezes a snapshot and returns `comparison.completed` with `comparison.feedback`. Sending does not itself write a Markdown file. Use `--timeout SECONDS` to change the 30-minute wait; a timeout is not approval. `roughdraft comparison "FULL_REVIEW_URL" --watch` reopens the original review for this button flow. Older saved waiting sessions retain their button.
 
-Older comparison links still open their original review. `roughdraft open` and `roughdraft mcp` continue to support the original inline CriticMarkup workflow for tools that use it.
+Older comparison links still open their saved review. The old `open`, standalone `watch`, and Done Reviewing workflow has been removed. Use `edit FILE` and retrieve feedback with `comparison "FULL_REVIEW_URL" --read --json`. MCP helpers still support reading and editing inline CriticMarkup; saved review feedback is retrieved through the comparison command.
 
 ## Open a review on an existing server
 
@@ -113,12 +118,10 @@ Roughdraft checks the saved review and the application route through the final b
 
 ## Local development
 
-For a server reached from another machine, set `ROUGHDRAFT_BIND_HOST` and
-`ROUGHDRAFT_TOKEN`, then open files from their source machine with
-`ROUGHDRAFT_HOST=https://your-roughdraft-server roughdraft open ./draft.md` using the same
-token. Keep that CLI running while you edit. Network-bound servers support
-remote document sessions; they do not browse, edit, or compare files on the
-server itself. Use a loopback-only server for those local-file workflows.
+Use `--server URL` for an existing server that has access to the document paths.
+Installation wrappers translate workspace paths where needed. The old workflow
+that kept a CLI running to mirror a remote file has been removed. Follow the
+installation's deployment instructions for its file access and proxy settings.
 
 ```bash
 ./scripts/setup.sh
@@ -133,7 +136,7 @@ If you prefer package scripts, the same commands are available as `pnpm setup` a
 
 Running `pnpm setup` also installs a per-worktree dev CLI wrapper into `~/.local/bin` by default, using the current worktree directory name. For example, this checkout might install `roughdraft-dev-lyon-v2`, which points at this worktree's local code while leaving the published global `roughdraft` command untouched.
 
-Each dev wrapper keeps its own server state under `~/.roughdraft/dev/<wrapper-name>` by default, so opening a file from one worktree will not accidentally reuse a backend started from another worktree. `roughdraft-dev-<worktree> open ...` can start its own background server as needed; you do not need to run `pnpm dev` first just to open files in Roughdraft.
+Each dev wrapper keeps its own server state under `~/.roughdraft/dev/<wrapper-name>` by default, so opening a file from one worktree will not accidentally reuse a backend started from another worktree. `roughdraft-dev-<worktree> edit FILE.md` can start its own background server as needed; you do not need to run `pnpm dev` first just to open files in Roughdraft.
 
 You can refresh that wrapper manually with:
 
@@ -214,16 +217,15 @@ roughdraft <path>
 Commands:
 
 ```text
-edit [path]        Open the editor; return the review URL and ID
+edit <path>        Open or create a named file; return the review URL and ID
 review <path>      Review edits against --before SNAPSHOT
 propose <path>     Review proposed text from --after PROPOSED
 compare <a> <b>    Compare two versions
 comparison <url|id> Reopen a review; --read --json retrieves feedback
-open <path>        Open an inline CriticMarkup session; wait for Done Reviewing
+snapshot <path>    Copy exact file bytes to --out before making edits
 start              Start or reuse the background server
 status             Show server status
 stop               Stop the managed background server
-watch <path>       Wait for a Done Reviewing event
 mcp                Start the experimental stdio MCP server
 doctor [path]      Diagnose setup or validate Markdown
 help agent         Print the agent setup prompt
@@ -244,14 +246,13 @@ Global flags:
 Useful command flags:
 
 ```text
-roughdraft open <path> --no-open
-roughdraft open <path> --print-url
-roughdraft open <path> --json
-roughdraft open <path> --no-watch
+roughdraft edit <path> --no-open --json
+roughdraft edit <path> --autosave none
+roughdraft comparison "FULL_REVIEW_URL" --read --json
+roughdraft comparison "FULL_REVIEW_URL" --watch
 roughdraft start --port <port>
 roughdraft status --json
 roughdraft stop --all
-roughdraft watch ./draft.md --json
 roughdraft doctor --json
 roughdraft doctor ./draft.md
 roughdraft doctor ./draft.md --json

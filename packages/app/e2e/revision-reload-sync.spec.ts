@@ -37,7 +37,7 @@ test("reloading during the last draft save acknowledges that same saved snapshot
     await page.goto(`/?comparison=${id}`);
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
 
     const oldSnapshot = await request.get(`${api}/${id}`, { headers });
@@ -95,7 +95,7 @@ test("reloading during the last draft save acknowledges that same saved snapshot
     await expect(richTextEditor(page)).toHaveText("Reviewed wording");
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     await expect(page.getByTestId("revision-conflict")).toHaveCount(0);
     expect(servedOldSnapshot).toBe(true);

@@ -88,7 +88,7 @@ async function readReview(request: APIRequestContext, id: string) {
 async function saved(page: Page) {
   await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
     "aria-label",
-    /^(Review saved|Saved to file)$/,
+    /^(Not saved to a file|Saved to file)$/,
   );
 }
 async function suggest(page: Page) {

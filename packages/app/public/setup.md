@@ -2,7 +2,7 @@
 
 You are setting yourself up to use Roughdraft, a local Markdown review tool.
 
-Roughdraft lets you open one Markdown file from disk in a local browser editor so the user can read, edit, comment, and suggest changes. It edits one Markdown document at a time, with optional before/after comparison and saved feedback.
+Roughdraft lets you open one named Markdown file from disk in a local browser editor so the user can read, edit, comment, and suggest changes. It edits one Markdown document at a time, with optional before/after comparison and saved feedback. Choose a filename and create the file before opening a new document from the CLI.
 
 ## Check Installation
 
@@ -32,7 +32,15 @@ roughdraft edit "$example_file" --title "Try editing and commenting in Roughdraf
 
 If `curl` is unavailable, create a short Markdown file yourself with a heading, one or two sentences, and an invitation for the user to leave a comment or question.
 
-The command returns the review URL and ID immediately. Give the user the URL and invite them to edit, comment, or suggest changes, then tell you in chat when ready. Keep the complete returned URL unchanged and retrieve the latest feedback with `roughdraft comparison "FULL_REVIEW_URL" --read --json`. If an integration has already supplied a server, use `--server URL`; a preferred `--port` does not bind an existing destination. No Send feedback button or file-selection step is needed.
+The command returns the review URL and ID immediately. Give the user the URL and invite them to edit, comment, or suggest changes, then tell you in chat when ready. Keep the complete returned URL unchanged and retrieve the latest feedback:
+
+```bash
+roughdraft comparison "FULL_REVIEW_URL" --read --json
+```
+
+Read its saved `draft`, `reviewComments`, decisions, save status, and any `recoveredReviews`. Also read the selected autosave file from disk before making separately authorized changes. Use an explicit `--autosave` path to write the document there, or `--autosave none` to keep edits and feedback in the saved review. Comments and suggestions stay in the review while autosave writes the selected document text.
+
+If an integration has already supplied a server, use `--server URL`; a preferred `--port` does not bind an existing destination. Ordinary reviews return immediately and continue when the user returns to chat. Reserve `roughdraft comparison "FULL_REVIEW_URL" --watch` for integrations that explicitly require a Send feedback button and a blocking result.
 
 ## Update Your Persistent Instructions
 
@@ -99,13 +107,13 @@ curl -fsSL https://roughdraft.md/prompt.md >> "$agent_instructions_file"
 
 If the instruction file already has Roughdraft guidance, merge in any missing guidance from https://roughdraft.md/prompt.md instead of duplicating the section.
 
-If you cannot use `curl`, read the bundled prompt with `roughdraft help agent` and merge its guidance into the selected instruction file. Always include the human-readable title, explicit autosave path or `none`, nonblocking open, and read-by-full-review-URL workflow. Reserve `--watch` for integrations that explicitly request a button handoff.
+If you cannot use `curl`, read https://roughdraft.md/prompt.md with an available web tool and merge its guidance into the selected instruction file. Always include the named file, human-readable title, explicit autosave path or `none`, command that returns immediately, and feedback retrieval by the complete review URL. Reserve modern `--watch` for integrations that explicitly request a button handoff.
 
 After updating your instructions, briefly tell the user which file you changed.
 
 ## Roughdraft-flavored CriticMarkup Reference
 
-The original `roughdraft open` workflow uses CriticMarkup for inline feedback stored in the Markdown file. The unified editor keeps comments, suggestions, and decisions in its saved review; its autosave file contains the selected document text.
+Roughdraft reads and preserves CriticMarkup feedback already stored in Markdown files. The unified editor keeps comments, suggestions, and decisions in its saved review; its autosave file contains the selected document text. Read saved editor feedback with `roughdraft comparison "FULL_REVIEW_URL" --read --json`, and preserve any inline feedback that also exists in the source file.
 
 For exact syntax, metadata, and round-trip behavior, read the official Roughdraft Flavored Markdown spec at https://roughdraft.md/spec/roughdraft-flavored-markdown.md. The review-index JSON Schema is available at https://roughdraft.md/spec/roughdraft-flavored-markdown.schema.json.
 

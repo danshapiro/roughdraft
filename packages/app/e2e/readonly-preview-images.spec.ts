@@ -94,7 +94,7 @@ for (const mode of ["document", "comparison"] as const) {
       await expect(richTextEditor(page)).toBeVisible();
       await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        "Review saved",
+        "Not saved to a file",
       );
       const changesImage = richTextEditor(page).getByRole("img", {
         name: "Test image",
@@ -146,19 +146,18 @@ for (const mode of ["document", "comparison"] as const) {
         const downloadButton = page.getByTestId("revision-download");
         if (!(await downloadButton.isVisible()))
           await page.getByTestId("revision-more").click();
+        await downloadButton.click();
         const [download] = await Promise.all([
           page.waitForEvent("download"),
-          downloadButton.click(),
+          page.getByTestId("revision-download-accepted").click(),
         ]);
         try {
           const filename = await download.path();
           if (!filename) throw new Error("The preview download was not saved");
           const exported = fs.readFileSync(filename, "utf8");
           expect(exported).toContain("![Test image](./pixel.svg)");
-          expect(exported).toContain(wording);
-          expect(exported).not.toContain(
-            view === "Original" ? "New wording" : "Old wording",
-          );
+          expect(exported).toContain("New wording");
+          expect(exported).not.toContain("Old wording");
           expect(exported).not.toContain("/api/files?");
           expect(exported).not.toContain("{~~");
         } finally {

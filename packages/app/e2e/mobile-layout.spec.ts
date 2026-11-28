@@ -350,7 +350,7 @@ test.describe("mobile and foldable review", () => {
       .toContain("edited wording");
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     expect(fs.readFileSync(beforePath, "utf8")).toBe(before);
     expect(fs.readFileSync(afterPath, "utf8")).toBe(after);

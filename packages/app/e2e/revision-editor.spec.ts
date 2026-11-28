@@ -78,7 +78,7 @@ function contents(filename: string) {
 function saved(page: Page) {
   return expect(page.getByTestId("revision-file-status")).toHaveAttribute(
     "aria-label",
-    /^(Saved to file|Review saved)$/,
+    /^(Saved to file|Not saved to a file)$/,
   );
 }
 
@@ -148,9 +148,11 @@ test.describe("the single revision editor", () => {
       .toBe(initial);
     const download = page.waitForEvent("download");
     await page.getByTestId("revision-download").click();
+    await page.getByTestId("revision-download-disk").click();
     const artifact = await download;
     expect(artifact.suggestedFilename()).toBe("notes.md");
     expect(contents(await artifact.path())).toBe(initial);
+    await artifact.delete();
 
     const accepted = "# Notes\n\nUse new wording.\n";
     await page.getByTestId(keep).click();

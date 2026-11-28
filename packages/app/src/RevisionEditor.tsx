@@ -61,16 +61,17 @@ import {
   criticMarkdownToEditorState,
   editorStateToCriticMarkdown,
 } from "./critic-markup";
+import { MarkdownCodeEditor } from "./DeferredMarkdownCodeEditor";
 import {
   criticChangeHighlightPluginKey,
   explicitReviewEdit,
 } from "./editor-extensions";
-import { MarkdownCodeEditor } from "./DeferredMarkdownCodeEditor";
 import {
   type DocumentInteractionMode,
   RichTextEditorSurface,
 } from "./PageCard";
 import { RevisionConflictBanner } from "./RevisionConflictBanner";
+import { RevisionDownloadDialog } from "./RevisionDownloadDialog";
 import { RevisionOutdatedFeedback } from "./RevisionOutdatedFeedback";
 import { RevisionRecoveryDialog } from "./RevisionRecoveryDialog";
 import { RevisionSaveCopyDialog } from "./RevisionSaveCopyDialog";
@@ -95,6 +96,10 @@ import {
   adoptRevisionDisk,
   adoptRevisionDiskAsync,
 } from "./revision-disk-adoption";
+import {
+  acceptedRevisionDownload,
+  downloadRevisionDiskFile,
+} from "./revision-download";
 import { equalRevisionDraft } from "./revision-draft";
 import {
   recordReviewedChange,
@@ -442,6 +447,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const [source] = useState(draft);
   const [uiDraftStore] = useState(() => new RevisionUiDraftStore());
   const [copyOpen, setCopyOpen] = useState(false);
+  const [downloadOpen, setDownloadOpen] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [attentionOpen, setAttentionOpen] = useState(false);
@@ -593,6 +599,12 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const captures = useRef(camera);
   captures.current = camera;
   const destination = session.destinationPath ?? null;
+  const downloadFilePath =
+    destination ??
+    session.targetPath ??
+    session.liveSourcePath ??
+    session.savedPath ??
+    null;
   const baseSide = session.baseVersion ?? "new";
   const reference =
     initial.mode === "document"
@@ -1340,7 +1352,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     : saved
       ? destination
         ? "Saved to file"
-        : "Review saved"
+        : "Not saved to a file"
       : session.targetChanged
         ? "File changed"
         : writePaused
@@ -1411,24 +1423,15 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             )}
             {show(2) && (
               <TipButton
-                tip={
-                  previewing
-                    ? "Download the visible outcome preview as Markdown."
-                    : "Download Markdown without pending suggestions or comments."
-                }
+                tip="Choose an accepted version or the current file on disk to download."
                 aria-label="Download Markdown"
                 data-testid={measuring ? undefined : "revision-download"}
                 data-toolbar-secondary={measuring ? "download" : undefined}
                 variant="ghost"
                 size="icon"
                 onClick={() => {
-                  const draft = previewing ? null : currentDraft();
-                  downloadRevisionMarkdown(
-                    previewing
-                      ? (preview?.markdown ?? "")
-                      : (draft?.cleanMarkdown ?? draft?.markdown ?? ""),
-                    filename,
-                  );
+                  setMoreOpen(false);
+                  setDownloadOpen(true);
                 }}
               >
                 <Download />
@@ -1578,7 +1581,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                     <dt>Autosave</dt>
                     <dd data-testid="revision-details-autosave">
                       {destination ??
-                        "No Markdown file writes. Your review is saved for the agent."}
+                        "Not saved to a file. Your review is saved for the agent."}
                     </dd>
                   </dl>
                   <Button
@@ -1624,7 +1627,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                     saved
                       ? destination
                         ? `Saved to ${destination}`
-                        : "Review saved for the agent. No Markdown file writes."
+                        : "Not saved to a file. Your review is saved for the agent."
                       : fileState
                   }
                 >
@@ -2353,6 +2356,32 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
               ? "Feedback sent."
               : ""}
         </div>
+        <RevisionDownloadDialog
+          open={downloadOpen}
+          onOpenChange={setDownloadOpen}
+          filePath={downloadFilePath}
+          onAccepted={() => {
+            currentDraft();
+            const current = ownEditor.current?.state.doc;
+            if (!current)
+              throw new Error("The document is still loading. Try again.");
+            const other =
+              reference === null
+                ? null
+                : referenceDocument(current.type.schema, reference);
+            downloadRevisionMarkdown(
+              acceptedRevisionDownload(current, other, baseSide),
+              filename,
+            );
+          }}
+          onDisk={(signal) =>
+            downloadRevisionDiskFile(
+              session.id,
+              downloadFilePath ? pathLeaf(downloadFilePath) : filename,
+              signal,
+            )
+          }
+        />
         <RevisionSaveCopyDialog
           open={copyOpen}
           onOpenChange={setCopyOpen}

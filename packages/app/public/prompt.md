@@ -6,7 +6,7 @@ The user may refer to Roughdraft as `rd` in natural language. Treat `rd` as shor
 
 When the user asks for a plan, write the plan as a Markdown file on disk before asking them to review it.
 
-For ordinary editing or review, use the unified editor with a clear title and an explicit autosave choice:
+Choose a filename and create the Markdown file on disk before opening a new document for review. For ordinary editing or review, use the unified editor with that named file, a clear title, and an explicit autosave choice:
 
 ```bash
 roughdraft edit "/absolute/path/to/file.md" --title "Review the customer onboarding plan" --autosave "/absolute/path/to/file.md" --json
@@ -29,7 +29,9 @@ roughdraft comparison "FULL_REVIEW_URL" --read --json
 
 The full URL returns to the original server even when your working directory changes. Read the `comparison` object’s `draft` and `reviewComments`, along with decisions and save status. Also read `recoveredReviews`: these contain complete feedback preserved from conflicting browsers, including later recoveries. Read any selected destination from disk before making separately authorized changes. Pending suggestions are feedback; retrieval is not permission to apply them. If saving failed or another browser changed the review, preserve the user's work and address the visible error before assuming all feedback reached the server. The user can use Preserve this review to save conflicting feedback separately without selecting a file.
 
-Use `--watch` only when an integration explicitly needs a Send feedback button and a blocking completion result. Existing inline CriticMarkup workflows remain available through `roughdraft open FILE.md`; that command keeps its original Done Reviewing wait. For that workflow, read the Markdown from disk after review and reply inline using the format below.
+Use `--watch` on a modern editor command or `roughdraft comparison "FULL_REVIEW_URL" --watch` only when an integration explicitly needs a Send feedback button and a blocking completion result. For ordinary reviews, return immediately and read saved feedback by its full URL when the user returns to chat.
+
+Existing Markdown files may contain inline CriticMarkup feedback. Preserve that feedback when reading or editing the file. The editor's saved draft, comments, suggestions, and decisions are available through `roughdraft comparison "FULL_REVIEW_URL" --read --json`; read that saved review even when the source also contains inline feedback.
 
 Use Roughdraft-flavored CriticMarkup when reading or writing inline review feedback in Markdown. The base markers are:
 

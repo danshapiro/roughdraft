@@ -227,7 +227,7 @@ Preferred flow:
 4. Read current drafts, comments, suggestions and decisions with `comparison "FULL_REVIEW_URL" --read --json`, then read any autosave file before making separately authorized edits.
 5. For changes to Roughdraft itself, use `pnpm --silent preview --json` for the preserved real-document review and execute its emitted `readCommand` to read feedback, rather than assembling servers, links or connection settings manually.
 
-The original inline CriticMarkup workflow remains available through `open FILE.md` when specifically needed. That command retains its Done Reviewing wait and file-based feedback. `start`, `status` and `stop` remain available for process management; connecting with `--server` does not authorize stopping a server owned by another task.
+The old `open FILE.md`, standalone file `watch`, and Done Reviewing workflow have been removed. Use named `edit FILE.md` sessions and retrieve saved sidecar feedback with `comparison "FULL_REVIEW_URL" --read --json` before reading the file. New documents require a filename and autosave to that file; proposals and reviews of applied changes default to their named target. Explicit autosave `none` means not saved to a file. CriticMarkup remains supported as a file format. `start`, `status` and `stop` remain available for process management; connecting with `--server` does not authorize stopping a server owned by another task.
 
 ## CriticMarkup
 

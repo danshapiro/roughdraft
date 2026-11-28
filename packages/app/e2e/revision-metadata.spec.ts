@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import {
-  expect,
-  test,
-  type Page,
   type APIRequestContext,
+  expect,
+  type Page,
+  test,
 } from "@playwright/test";
 import {
   createMarkdownProject,
@@ -122,12 +122,14 @@ test("bulk outcomes and exports include YAML while undo preserves exact unrelate
     }
     const download = page.waitForEvent("download");
     await page.getByTestId("revision-download").click();
+    await page.getByTestId("revision-download-accepted").click();
     const exported = await download;
     const filename = await exported.path();
     if (!filename) throw new Error("No downloaded preview");
     const text = fs.readFileSync(filename, "utf8");
     expect(text).toContain("title: New");
     expect(text).toContain("Use blue.");
+    await exported.delete();
     expect(fs.readFileSync(newPath, "utf8")).toBe(before);
     expect(await (await request.get(`${api}/${id}`)).json()).toEqual(initial);
   } finally {

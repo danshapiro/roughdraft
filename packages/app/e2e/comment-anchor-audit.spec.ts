@@ -182,7 +182,7 @@ test.describe("comment anchors through document editing", () => {
     expect(await anchorText(page, overlappingId)).toBe("charlie delta");
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     await page.reload();
     await expect(richTextEditor(page)).toBeVisible();
@@ -206,7 +206,7 @@ test.describe("comment anchors through document editing", () => {
     expect(await anchorText(page, nestedId)).toBe("charlie");
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     await page.reload();
     await expect(richTextEditor(page)).toBeVisible();
@@ -252,7 +252,7 @@ test.describe("comment anchors through document editing", () => {
     );
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     await page.reload();
     await expect(richTextEditor(page)).toBeVisible();

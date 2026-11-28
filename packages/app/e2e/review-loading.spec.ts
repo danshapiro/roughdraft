@@ -96,7 +96,7 @@ for (const profile of [
       await expect(richTextEditor(page)).toBeVisible({ timeout: 45_000 });
       await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        "Review saved",
+        "Not saved to a file",
       );
       metrics.coldReadyMs = Date.now() - start;
       const cold = await readResources();

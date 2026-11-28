@@ -66,7 +66,7 @@ async function open(
   await expect(richTextEditor(page)).toBeVisible();
   await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
     "aria-label",
-    /^(Review saved|Saved to file)$/,
+    /^(Not saved to a file|Saved to file)$/,
   );
   const state = async () =>
     (await request.get(`${api}/${id}/state`, { headers })).json() as Promise<{
@@ -133,7 +133,7 @@ test("a peer Undo that removes the overlap resumes the paused tab and saves its 
     await expect(richTextEditor(peer)).toBeVisible();
     await expect(peer.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     const baselineSignature = (await review.state()).signature;
     let captured = false;

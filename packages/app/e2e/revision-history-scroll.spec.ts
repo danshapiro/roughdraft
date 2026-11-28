@@ -86,7 +86,7 @@ for (const { decision, width } of [
       await expect(page.getByTestId("revision-pending")).toBeEmpty();
       await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
         "aria-label",
-        "Review saved",
+        "Not saved to a file",
       );
       await page.reload();
       await expect(page.getByTestId("revision-pending")).toBeEmpty();
@@ -152,7 +152,7 @@ test("History reveals a reopened native suggestion after unfolding @smoke", asyn
     await expect(page.getByTestId("revision-pending")).toBeEmpty();
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     await page.setViewportSize({ width: 840, height: 900 });
     await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
@@ -214,7 +214,7 @@ test("History reveals reopened YAML fields from the bottom of a long document @s
     await expect(page.getByTestId("revision-pending")).toBeEmpty();
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
-      "Review saved",
+      "Not saved to a file",
     );
     await page.evaluate(() =>
       window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" }),

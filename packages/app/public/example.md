@@ -4,13 +4,13 @@ This is a quick test document to confirm Roughdraft is working with your AI agen
 
 Try one of these:
 
-- Highlight a sentence and leave a comment or question.
-- Suggest a small edit.
-- Add a note below about a document you want to review next.
+1. Highlight a sentence and leave a comment or question.
+2. Suggest a small edit.
+3. Add a note below about a document you want to review next.
 
-When you click **Done Reviewing**, your agent should read this file, reply inline to any comments or questions, and open it in Roughdraft again so you can keep the conversation going in the document.
+Tell your agent in chat when you are ready. Your edits, comments, and suggestions stay in the saved review. Your agent reads them with `roughdraft comparison "FULL_REVIEW_URL" --read --json`, using the complete review URL it gave you. When autosave is enabled, your agent also reads the Markdown file before making further changes.
 
-{==Ask a question here, or tell your agent what you want to try next.==}{>>Hi, I am your AI agent. You can leave comments or questions like this, and I will reply inline in the document.<<}{#c1}
+{==Ask a question here, or tell your agent what you want to try next.==}{>>Hi, I am your AI agent. Leave a comment or question here, then tell me in chat when you are ready to discuss it.<<}{#c1}
 
 ---
 comments:
