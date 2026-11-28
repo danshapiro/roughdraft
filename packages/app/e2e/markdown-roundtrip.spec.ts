@@ -181,15 +181,16 @@ test.describe("markdown round-trips", () => {
 
     for (const editorMode of ["rich-text", "code"] as const) {
       await openMarkdownFile(page, filePath, editorMode);
+      const editor =
+        editorMode === "code" ? codeEditor(page) : richTextEditor(page);
+      await editor.click();
+      await expect(editor).toBeFocused();
 
-      if (editorMode === "code") {
-        await codeEditor(page).click();
-      } else {
-        await richTextEditor(page).click();
-      }
-
-      const events = await page.evaluate(() =>
-        [
+      const events = await page.evaluate(() => {
+        const target = document.activeElement;
+        if (!(target instanceof HTMLElement))
+          throw new Error("The active editor is missing");
+        return [
           { metaKey: true, ctrlKey: false },
           { metaKey: false, ctrlKey: true },
         ].map((init) => {
@@ -199,14 +200,16 @@ test.describe("markdown round-trips", () => {
             bubbles: true,
             cancelable: true,
           });
-          window.dispatchEvent(event);
+          // Native keys start at the focused editor, then bubble through the
+          // document and window. Dispatching at window skips document handlers.
+          target.dispatchEvent(event);
           return {
             defaultPrevented: event.defaultPrevented,
             metaKey: event.metaKey,
             ctrlKey: event.ctrlKey,
           };
-        }),
-      );
+        });
+      });
 
       expect(events).toEqual([
         { defaultPrevented: true, metaKey: true, ctrlKey: false },
