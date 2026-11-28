@@ -5,7 +5,7 @@ import {
   undoDepth,
 } from "@tiptap/pm/history";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
-import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
 import { DecorationSet } from "@tiptap/pm/view";
 import type { Editor } from "@tiptap/react";
 import {
@@ -62,6 +62,7 @@ import {
   editorStateToCriticMarkdown,
 } from "./critic-markup";
 import { MarkdownCodeEditor } from "./DeferredMarkdownCodeEditor";
+import { splitYamlDocumentMetadata } from "./markdown";
 import {
   criticChangeHighlightPluginKey,
   explicitReviewEdit,
@@ -92,6 +93,10 @@ import {
   remapCommentHistory,
   restoreCommentHistory,
 } from "./revision-comment-history";
+import {
+  type NativeDecisionSpelling,
+  RevisionDecisionSpelling,
+} from "./revision-decision-spelling";
 import {
   adoptRevisionDisk,
   adoptRevisionDiskAsync,
@@ -549,6 +554,8 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const acceptedSpellingProof = useRef(new RevisionSpellingProof());
   const canonicalSpellingProof = useRef(new RevisionCanonicalSpellingProof());
   const reviewSpellingProof = useRef(new RevisionSpellingProof());
+  const decisionSpelling = useRef(new RevisionDecisionSpelling());
+  const serializedSourceMetadata = useRef<unknown>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [preferences, setPreferences] = useRevisionPreferences(session.id);
   const { interaction, formatted, view } = preferences;
@@ -859,7 +866,51 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           ),
         );
         const publicCurrent = publicRevisionNode(current, privateIds);
-        const metadata = documentMetadata(markdown);
+        const sourceMetadata = current.attrs.sourceMetadata;
+        const metadataRestored =
+          sourceMetadata !== serializedSourceMetadata.current;
+        serializedSourceMetadata.current = sourceMetadata;
+        const exactSpelling =
+          metadataRestored &&
+          sourceMetadata?.decisionSpelling === true &&
+          typeof sourceMetadata?.sourceSpelling === "string"
+            ? sourceMetadata.sourceSpelling
+            : undefined;
+        const decisionSource =
+          typeof exactSpelling === "string"
+            ? decisionSpelling.current.restore(
+                exactSpelling,
+                editorState,
+                new Map(
+                  previous.reviewComments.map((comment) => [
+                    comment.id,
+                    comment,
+                  ]),
+                ),
+                privateIds,
+                sourceMetadata?.decisionCleanSpelling,
+              )
+            : null;
+        const nextMarkdown =
+          decisionSource?.markdown ??
+          (exactSpelling !== undefined
+            ? serializeRevisionNode(
+                current,
+                new Map(
+                  previous.reviewComments.map((comment) => [
+                    comment.id,
+                    comment,
+                  ]),
+                ),
+                {
+                  frontmatter: sourceMetadata?.frontmatter,
+                  endmatter: sourceMetadata?.endmatter,
+                },
+                privateIds,
+              )
+            : markdown);
+        const sourceBacked = origin === "source" || decisionSource !== null;
+        const metadata = documentMetadata(nextMarkdown);
         const previousMetadata = documentMetadata(exactClean.current);
         const metadataChanged = current.attrs.frontmatterInContent
           ? metadata.endmatter !== previousMetadata.endmatter
@@ -868,14 +919,15 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           cleanRevisionNode(current),
         );
         const result =
-          origin === "source"
+          decisionSource?.cleanMarkdown ??
+          (sourceBacked
             ? cleanSourceFromNode(
-                markdown,
+                nextMarkdown,
                 current,
                 new Map(previous.reviewComments.map((item) => [item.id, item])),
                 privateIds,
               )
-            : canonicalClean;
+            : canonicalClean);
         preserveSource.current ??= measureRevision(
           "accepted-spelling-align",
           () =>
@@ -886,13 +938,13 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         );
         let cleanMarkdown = result;
         const unchangedAccepted =
-          origin !== "source" &&
+          !sourceBacked &&
           !metadataChanged &&
           lastCleanProjection.current?.canonical === canonicalClean;
         if (unchangedAccepted && lastCleanProjection.current)
           cleanMarkdown = lastCleanProjection.current.source;
         const preserved =
-          origin === "source" || unchangedAccepted
+          sourceBacked || unchangedAccepted
             ? null
             : measureRevision(
                 "accepted-spelling",
@@ -919,7 +971,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           )
             cleanMarkdown = preserved;
         }
-        if (metadataChanged && origin !== "source")
+        if (metadataChanged && !sourceBacked)
           cleanMarkdown = withDocumentMetadata(cleanMarkdown, {
             ...metadata,
             // Editable YAML is already projected from the accepted model.
@@ -928,7 +980,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
               ? documentMetadata(cleanMarkdown).frontmatter
               : metadata.frontmatter,
           });
-        if (origin === "source" || metadataChanged) {
+        if (sourceBacked || metadataChanged) {
           exactClean.current = cleanMarkdown;
           canonicalCleanBaseline.current = canonicalClean;
           preserveSource.current = null;
@@ -937,14 +989,14 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           canonical: canonicalClean,
           source: cleanMarkdown,
         };
-        let reviewMarkdown = markdown;
-        if (origin !== "source") {
+        let reviewMarkdown = nextMarkdown;
+        if (!sourceBacked) {
           const retained = measureRevision("review-spelling", () =>
-            reviewSpelling.current?.(markdown),
+            reviewSpelling.current?.(nextMarkdown),
           );
           if (
             retained != null &&
-            (retained === markdown ||
+            (retained === nextMarkdown ||
               measureRevision("review-parse", () =>
                 reviewSpellingProof.current.matches(
                   retained,
@@ -955,7 +1007,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           )
             reviewMarkdown = retained;
         } else {
-          exactReview.current = markdown;
+          exactReview.current = nextMarkdown;
           const sourceMetadata = current.attrs.sourceMetadata;
           const canonicalReview = serializeRevisionNode(
             current,
@@ -972,7 +1024,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             privateIds,
           );
           reviewSpelling.current = createSourceSpellingPreserver(
-            markdown,
+            nextMarkdown,
             canonicalReview,
           );
         }
@@ -993,10 +1045,87 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     [updateDraft, readDraft, uiDraftStore],
   );
 
+  const beginNativeDecision = useCallback(
+    (ids: string[], decision: ReviewDecision) => {
+      const live = ownEditor.current;
+      if (!live) return null;
+      const previous = readDraft();
+      const comments = new Map(
+        previous.reviewComments.map((comment) => [comment.id, comment]),
+      );
+      const prepared = measureRevision("decision-source-prepare", () =>
+        decisionSpelling.current.begin(
+          previous.markdown,
+          live.state,
+          ids,
+          decision,
+          comments,
+          uiDraftStore.privateCommentIds(comments),
+          previous.cleanMarkdown,
+        ),
+      );
+      if (!prepared) return null;
+      // Source history needs the exact pre-decision spelling, including edits
+      // just flushed from the native buffer. This baseline is not a save/edit.
+      const metadata = splitYamlDocumentMetadata(prepared.before.markdown);
+      live.view.dispatch(
+        closeHistory(
+          live.state.tr.setDocAttribute("sourceMetadata", {
+            ...live.state.doc.attrs.sourceMetadata,
+            markdown: prepared.before.markdown,
+            sourceSpelling: prepared.before.markdown,
+            decisionSpelling: true,
+            decisionCleanSpelling: prepared.before.cleanMarkdown,
+            sourceComments: [...comments.values()],
+            frontmatter: metadata.frontmatter,
+            endmatter: metadata.endmatter,
+          }),
+        )
+          .setMeta("addToHistory", false)
+          .setMeta("roughdraftProjection", true),
+      );
+      return prepared;
+    },
+    [readDraft, uiDraftStore],
+  );
+
+  const finishNativeDecision = useCallback(
+    (prepared: NativeDecisionSpelling | null, transaction: Transaction) => {
+      const live = ownEditor.current;
+      if (!prepared || !live) return;
+      const comments = new Map(
+        readDraft().reviewComments.map((comment) => [comment.id, comment]),
+      );
+      const completed = measureRevision("decision-source-complete", () =>
+        decisionSpelling.current.complete(
+          prepared,
+          transaction.doc,
+          live.state,
+          comments,
+          uiDraftStore.privateCommentIds(comments),
+        ),
+      );
+      if (!completed) return;
+      const metadata = splitYamlDocumentMetadata(completed.markdown);
+      transaction.setDocAttribute("sourceMetadata", {
+        ...transaction.doc.attrs.sourceMetadata,
+        markdown: completed.markdown,
+        sourceSpelling: completed.markdown,
+        decisionSpelling: true,
+        decisionCleanSpelling: completed.cleanMarkdown,
+        sourceComments: [...comments.values()],
+        frontmatter: metadata.frontmatter,
+        endmatter: metadata.endmatter,
+      });
+    },
+    [readDraft, uiDraftStore],
+  );
+
   const deciding = useCallback(
     (changeId: string, keep: boolean) => {
       const live = ownEditor.current;
       if (!live) return false;
+      markdownFlushRef.current?.();
       if (changeId === "document-metadata" && reference !== null) {
         const transaction = decideReviewChanges(
           live.state,
@@ -1022,6 +1151,9 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         : suggestionDetail(live.state.doc, changeId);
       if (!change && !suggestionPositions(live.state.doc).has(changeId))
         return false;
+      const spelling = !change
+        ? beginNativeDecision([changeId], keep ? "accept" : "reject")
+        : null;
       const leaveAsIs = keep === (baseSide === "new");
       const transaction = !change
         ? live.state.tr
@@ -1054,6 +1186,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           },
           detail,
         );
+        finishNativeDecision(spelling, transaction);
         live.view.dispatch(
           closeHistory(transaction)
             .setMeta(referenceDecision, Boolean(change))
@@ -1063,7 +1196,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       }
       return true;
     },
-    [baseSide, reference],
+    [baseSide, reference, beginNativeDecision, finishNativeDecision],
   );
 
   const decideAll = useCallback(
@@ -1071,6 +1204,11 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       const live = ownEditor.current;
       if (!live) return;
       try {
+        markdownFlushRef.current?.();
+        const spelling = beginNativeDecision(
+          [...suggestionPositions(live.state.doc).keys()],
+          decision,
+        );
         const other =
           reference === null ? null : referenceDocument(live.schema, reference);
         const transaction = decideReviewChanges(
@@ -1081,6 +1219,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           true,
         );
         if (!transaction.docChanged) return;
+        finishNativeDecision(spelling, transaction);
         live.view.dispatch(
           closeHistory(transaction).setMeta(explicitReviewEdit, true),
         );
@@ -1091,7 +1230,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         setActionError(error instanceof Error ? error.message : String(error));
       }
     },
-    [baseSide, reference],
+    [baseSide, reference, beginNativeDecision, finishNativeDecision],
   );
 
   const renderedChanges = editor
