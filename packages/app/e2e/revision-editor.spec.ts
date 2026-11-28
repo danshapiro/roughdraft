@@ -598,6 +598,8 @@ test.describe("the single revision editor", () => {
     await expect(richTextEditor(page)).toHaveText("Original");
     const second = await context.newPage();
     await second.goto(`/?comparison=${id}`);
+    await expect(richTextEditor(second)).toHaveText("Original");
+    await saved(second);
     let releaseSave = () => {};
     const delayedSave = new Promise<void>((resolve) => {
       releaseSave = resolve;
@@ -624,6 +626,9 @@ test.describe("the single revision editor", () => {
     await reply.press("Control+Enter");
     const rail = page.getByTestId("document-review-rail");
     await expect(rail).toContainText(comment);
+    // Both tabs use the same persisted preferences. Choose direct editing
+    // explicitly so this tab writes the competing version rather than a proposal.
+    await selectMode(second, "edit");
     await selectRichText(second, "Original");
     await second.keyboard.insertText("Saved by the second tab");
     await expect.poll(() => contents(file)).toBe("Saved by the second tab\n");

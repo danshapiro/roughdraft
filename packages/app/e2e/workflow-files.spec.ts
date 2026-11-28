@@ -207,7 +207,18 @@ test.describe("named files and explicit downloads", () => {
       autosave: "none",
     });
     await page.goto(`/?comparison=${opened.id}`);
-    await expect(richTextEditor(page)).toContainText("Palette: blue.");
+    await expect(page.getByTestId("revision-view")).toContainText("Changes");
+    const editor = richTextEditor(page);
+    await expect(
+      editor
+        .locator(".critic-change-substitution-old")
+        .filter({ hasText: /^red$/ }),
+    ).toHaveText("red");
+    await expect(
+      editor
+        .locator(".critic-change-substitution-new")
+        .filter({ hasText: /^blue$/ }),
+    ).toHaveText("blue");
     await expect(page.getByTestId("revision-file-status")).toHaveAttribute(
       "aria-label",
       "Not saved to a file",
@@ -217,7 +228,11 @@ test.describe("named files and explicit downloads", () => {
       raw.toString("utf8").replace("Disk version 1", "Disk version 2"),
     );
     fs.writeFileSync(filename, fresh);
-    const initial = durableReview(await state(request, opened.id));
+    const beforeDownloads = await state(request, opened.id);
+    // This proposal has no live file binding: the saved review stays frozen
+    // while the disk download must reread its source after the outside edit.
+    expect(beforeDownloads.disk).toBeNull();
+    const initial = durableReview(beforeDownloads);
     const artifacts: Download[] = [];
     const mutations: string[] = [];
     page.on("download", (artifact) => artifacts.push(artifact));

@@ -60,9 +60,13 @@ test("YAML-only changes remain reviewable and reopenable after refresh", async (
     const revised = before.replace("Old", "New");
     const { newPath } = await open(page, request, project, original, revised);
     await expect(page.getByTestId("revision-pending")).toHaveText("1");
-    await expect(
-      richTextEditor(page).getByTestId("yaml-frontmatter"),
-    ).toContainText("title: New");
+    const yaml = richTextEditor(page).getByTestId("yaml-frontmatter");
+    await expect(yaml.locator(".critic-change-substitution-old")).toHaveText(
+      "Old",
+    );
+    await expect(yaml.locator(".critic-change-substitution-new")).toHaveText(
+      "New",
+    );
     await page.getByTestId(/^comment-rail-.*-action-reject$/).click();
     await saved(page);
     expect(fs.readFileSync(newPath, "utf8")).toBe(original);

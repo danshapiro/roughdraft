@@ -283,7 +283,18 @@ test.describe("complete unified review workflows", () => {
       await page.getByTestId(accepting ? keep : revert).click();
       await expect(page.getByTestId("revision-pending")).toBeEmpty();
       await saved(page);
+      await expect
+        .poll(async () =>
+          (await readReview(request, id)).draft?.reviewed?.map(
+            (change) => change.decision,
+          ),
+        )
+        .toContain(accepting ? "accept" : "reject");
       await page.reload();
+      await expect(richTextEditor(page)).toBeVisible();
+      await expect(page.getByTestId("revision-pending")).toBeEmpty();
+      if (decision === "Revert")
+        await page.getByTestId("revision-more").click();
       const history = await openReviewedChanges(page);
       await expect(history).toContainText(accepting ? "Accepted" : "Rejected");
       await history.getByTestId("revision-reopen-change").click();

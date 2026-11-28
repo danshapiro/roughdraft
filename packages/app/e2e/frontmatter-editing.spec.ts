@@ -145,7 +145,17 @@ test("Enter and multiline typing in a YAML suggestion remain a pending proposal 
     const { id, filename } = await open(page, request, project);
     await mode(page, "suggest");
     await selectRichText(page, "Original");
-    await page.keyboard.press("ArrowRight");
+    await richTextEditor(page).evaluate((editor) => {
+      const selection = window.getSelection();
+      if (!selection?.rangeCount)
+        throw new Error("Expected the selected YAML value");
+      selection.collapseToEnd();
+      document.dispatchEvent(new Event("selectionchange", { bubbles: true }));
+      if (!selection.isCollapsed || !editor.contains(selection.anchorNode))
+        throw new Error("Expected a caret after the YAML value");
+    });
+    await expect(page.getByTestId("selection-menu")).toBeHidden();
+    await expect(richTextEditor(page)).toBeFocused();
     await page.keyboard.press("Enter");
     await page.keyboard.type("release: next");
     await expect
