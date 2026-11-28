@@ -1,7 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
 import { createServer, type Server } from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -23,15 +22,19 @@ const cliModule = new URL("./cli.ts", import.meta.url).href;
 describe("comparison CLI actual subprocess and filesystem", () => {
   let directory: string;
   let server: Server;
+  let dispose: () => void;
   let port: number;
   const children = new Set<ChildProcess>();
   beforeEach(async () => {
-    directory = fs.mkdtempSync(path.join(os.tmpdir(), "comparison-command-"));
-    const { app } = createApp({
+    const temporaryRoot = path.join(root, ".test-tmp");
+    fs.mkdirSync(temporaryRoot, { recursive: true });
+    directory = fs.mkdtempSync(path.join(temporaryRoot, "comparison-command-"));
+    const host = createApp({
       homeDir: directory,
       comparisonsDir: path.join(directory, "reviews"),
     });
-    server = createServer(app);
+    dispose = host.dispose;
+    server = createServer(host.app);
     await new Promise<void>((resolve) =>
       server.listen(0, "127.0.0.1", resolve),
     );
@@ -42,6 +45,7 @@ describe("comparison CLI actual subprocess and filesystem", () => {
     children.clear();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    dispose();
     fs.rmSync(directory, { recursive: true, force: true });
   });
   async function api(endpoint: string, body: unknown) {
@@ -205,16 +209,18 @@ describe("comparison CLI actual subprocess and filesystem", () => {
       async (event) => {
         expect(fs.readFileSync(target, "utf8")).toBe("# Rules\r\nOriginal");
         const review = event.comparison;
+        expect(review).toMatchObject({
+          autosave: target,
+          destinationPath: target,
+          baseVersion: "old",
+          savedText: "# Rules\r\nOriginal",
+        });
         const draft = {
           markdown: review.afterText,
           decisions: { wording: "kept" },
         };
-        const base = await api(`/${review.id}/base`, {
-          revision: review.revision,
-          choice: "old",
-        });
         const saved = await api(`/${review.id}/save`, {
-          revision: base.revision,
+          revision: review.revision,
           ...draft,
         });
         expect(fs.readFileSync(target, "utf8")).toBe("# Rules\r\nNew rule");
@@ -228,6 +234,7 @@ describe("comparison CLI actual subprocess and filesystem", () => {
       comparison: { feedback: { saved: true, destinationPath: target } },
     });
     expect(fs.readFileSync(target, "utf8")).toBe("# Rules\r\nNew rule");
+    expect(fs.readFileSync(candidate, "utf8")).toBe("# Rules\r\nNew rule");
     const resumed = await command([
       "comparison",
       result.events[0].comparisonId,
@@ -279,7 +286,7 @@ describe("comparison CLI actual subprocess and filesystem", () => {
     );
   });
 
-  it("keeps the target unchanged until a base is selected and a change is reverted", async () => {
+  it("binds an applied review to its target and writes only when a change is reverted", async () => {
     const target = path.join(directory, "AGENTS.md");
     const before = path.join(directory, "AGENTS.before.md");
     fs.writeFileSync(target, "Already changed\n");
@@ -298,6 +305,12 @@ describe("comparison CLI actual subprocess and filesystem", () => {
       timedOut: true,
       completion: null,
     });
+    expect(timedOut.events[0].comparison).toMatchObject({
+      autosave: target,
+      destinationPath: target,
+      baseVersion: "new",
+      savedText: "Already changed\n",
+    });
     expect(fs.readFileSync(target, "utf8")).toBe("Already changed\n");
     const result = await command(
       [
@@ -315,13 +328,8 @@ describe("comparison CLI actual subprocess and filesystem", () => {
           ...draft,
         });
         expect(fs.readFileSync(target, "utf8")).toBe("Already changed\n");
-        const base = await api(`/${review.id}/base`, {
-          revision: recovered.revision,
-          choice: "new",
-        });
-        expect(fs.readFileSync(target, "utf8")).toBe("Already changed\n");
         const saved = await api(`/${review.id}/save`, {
-          revision: base.revision,
+          revision: recovered.revision,
           ...draft,
         });
         await api(`/${review.id}/send`, { revision: saved.revision, ...draft });
@@ -333,6 +341,7 @@ describe("comparison CLI actual subprocess and filesystem", () => {
       targetPath: target,
     });
     expect(fs.readFileSync(target, "utf8")).toBe("Original\n");
+    expect(fs.readFileSync(before, "utf8")).toBe("Original\n");
   }, 15000);
 
   it("delivers complete large JSON events through a pipe before exiting, including completed resume", async () => {
@@ -358,14 +367,15 @@ describe("comparison CLI actual subprocess and filesystem", () => {
     const review = opened.events[0].comparison;
     expect(review.beforeText).toBe(before);
     expect(review.afterText).toBe(after);
+    expect(review).toMatchObject({
+      autosave: target,
+      destinationPath: target,
+      baseVersion: "old",
+    });
     expect(fs.readFileSync(target, "utf8")).toBe(before);
     const draft = { markdown: after, decisions: { ending: "kept" } };
-    const base = await api(`/${review.id}/base`, {
-      revision: review.revision,
-      choice: "old",
-    });
     const saved = await api(`/${review.id}/save`, {
-      revision: base.revision,
+      revision: review.revision,
       ...draft,
     });
     await api(`/${review.id}/send`, { revision: saved.revision, ...draft });
@@ -391,6 +401,7 @@ describe("comparison CLI actual subprocess and filesystem", () => {
       comparison: { feedback: { saved: true } },
     });
     expect(fs.readFileSync(target, "utf8")).toBe(after);
+    expect(fs.readFileSync(candidate, "utf8")).toBe(after);
   }, 15000);
 
   it("finishes a two-version comparison without a destination or source writes", async () => {

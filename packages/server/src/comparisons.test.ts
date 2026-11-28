@@ -30,6 +30,7 @@ describe("file comparison reviews", () => {
         targetPath: target,
         beforeText: before,
         afterText: after,
+        autosave: "none",
         ...extra,
       });
   const explicitlyRecover = async (route: string) => {
@@ -313,10 +314,12 @@ describe("file comparison reviews", () => {
   it.each([
     false,
     true,
-  ])("creates an empty base preserving review work (prior interruption: %s)", async (interrupted) => {
+  ])("creates an empty copy preserving review work (prior interruption: %s)", async (interrupted) => {
+    const source = path.join(root, "Empty source.md");
+    fs.writeFileSync(source, "");
     const opened = await request(api())
       .post("/api/comparisons/document")
-      .send({});
+      .send({ targetPath: source, autosave: "none" });
     expect(opened.status).toBe(201);
     const route = `/api/comparisons/${opened.body.id}`;
     const output = path.join(root, "Untitled.md");
@@ -395,6 +398,7 @@ describe("file comparison reviews", () => {
       draft: { markdown: "", cleanMarkdown: "" },
       reviewComments: [comment],
     });
+    expect(fs.readFileSync(source, "utf8")).toBe("");
   });
 
   it("confines hosted sidecar sources and destinations to the document root", async () => {
@@ -605,9 +609,11 @@ describe("file comparison reviews", () => {
     expect(fs.readFileSync(target, "utf8")).toBe("external work");
   });
 
-  it("reopens ordinary drafts by source path and creates independent untitled documents", async () => {
-    const createDocument = (targetPath?: string) =>
-      request(api()).post("/api/comparisons/document").send({ targetPath });
+  it("reopens ordinary drafts by source path and creates independent named documents", async () => {
+    const createDocument = (targetPath?: string, extra = {}) =>
+      request(api())
+        .post("/api/comparisons/document")
+        .send({ targetPath, ...extra });
     const opened = await createDocument(target);
     expect(opened.status).toBe(201);
     expect(opened.body).toMatchObject({
@@ -627,13 +633,33 @@ describe("file comparison reviews", () => {
       id: opened.body.id,
       draft: { markdown: "working document" },
     });
-    const blank = await createDocument();
+    const files = fs.readdirSync(root);
+    expect((await createDocument()).status).toBe(400);
+    expect(fs.readdirSync(root)).toEqual(files);
+    const first = path.join(root, "First new document.md");
+    const second = path.join(root, "Second new document.md");
+    const blank = await createDocument(first, {
+      create: true,
+      autosave: first,
+    });
+    expect(blank.status).toBe(201);
     expect(blank.body).toMatchObject({
       mode: "document",
-      destinationPath: null,
+      targetPath: first,
+      destinationPath: first,
       afterText: "",
     });
-    expect((await createDocument()).body.id).not.toBe(blank.body.id);
+    const other = await createDocument(second, {
+      create: true,
+      autosave: second,
+    });
+    expect(other.status).toBe(201);
+    expect(other.body.id).not.toBe(blank.body.id);
+    expect((await createDocument(first)).body.id).toBe(blank.body.id);
+    expect((await createDocument(second)).body.id).toBe(other.body.id);
+    expect(fs.readFileSync(first, "utf8")).toBe("");
+    expect(fs.readFileSync(second, "utf8")).toBe("");
+    expect(fs.readFileSync(target, "utf8")).toBe(before);
   });
 
   it.each([

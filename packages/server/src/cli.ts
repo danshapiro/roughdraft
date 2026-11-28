@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -101,12 +100,7 @@ export interface CliDependencies {
   error: (message: string) => void;
 }
 
-type OpenMode =
-  | "browser"
-  | "chrome-app"
-  | "disabled"
-  | "existing-window"
-  | "none";
+type OpenMode = "browser" | "chrome-app" | "disabled" | "none";
 
 interface EnsureRunningResult {
   server: {
@@ -118,11 +112,6 @@ interface EnsureRunningResult {
   };
   reused: boolean;
   portChanged: boolean;
-}
-
-interface ResolvedTargetPath {
-  projectDir: string;
-  openPath: string;
 }
 
 interface ReusableServer {
@@ -150,31 +139,12 @@ interface ParsedCli {
 
 interface ParsedCommandOptions {
   all: boolean;
-  batchWindowSeconds: number;
   help: boolean;
   json: boolean;
-  noOpen: boolean;
-  noWatch: boolean;
-  printUrl: boolean;
   port?: string;
-  replay: boolean;
   stateDir?: string;
   stateFile?: string;
-  timeoutSeconds?: number;
-  watch: boolean;
   positionals: string[];
-}
-
-interface ParsedWatchOptions {
-  batchWindowSeconds: number;
-  help: boolean;
-  json: boolean;
-  positionals: string[];
-  replay: boolean;
-  serverUrl?: string;
-  stateDir?: string;
-  stateFile?: string;
-  timeoutSeconds?: number;
 }
 
 const currentServerRoot = path.resolve(
@@ -271,22 +241,14 @@ function parseCommandOptions(
   args: string[],
   options: {
     allowAll?: boolean;
-    allowOpen?: boolean;
     allowPort?: boolean;
-    allowWatch?: boolean;
   },
 ): ParsedCommandOptions {
   const parsed: ParsedCommandOptions = {
     all: false,
-    batchWindowSeconds: 0.25,
     help: false,
     json: false,
-    noOpen: false,
-    noWatch: false,
     positionals: [],
-    printUrl: false,
-    replay: false,
-    watch: false,
   };
 
   for (let index = 0; index < args.length; index += 1) {
@@ -310,71 +272,6 @@ function parseCommandOptions(
     if (arg === "--all") {
       if (!options.allowAll) throw new Error(`Unknown flag: ${arg}`);
       parsed.all = true;
-      continue;
-    }
-
-    if (arg === "--no-open") {
-      if (!options.allowOpen) throw new Error(`Unknown flag: ${arg}`);
-      parsed.noOpen = true;
-      continue;
-    }
-
-    if (arg === "--print-url") {
-      if (!options.allowOpen) throw new Error(`Unknown flag: ${arg}`);
-      parsed.printUrl = true;
-      parsed.noOpen = true;
-      continue;
-    }
-
-    if (arg === "--watch") {
-      if (!options.allowWatch) throw new Error(`Unknown flag: ${arg}`);
-      parsed.watch = true;
-      continue;
-    }
-
-    if (arg === "--no-watch") {
-      if (!options.allowWatch) throw new Error(`Unknown flag: ${arg}`);
-      parsed.noWatch = true;
-      continue;
-    }
-
-    if (arg === "--replay") {
-      if (!options.allowWatch) throw new Error(`Unknown flag: ${arg}`);
-      parsed.replay = true;
-      continue;
-    }
-
-    if (arg === "--timeout") {
-      if (!options.allowWatch) throw new Error(`Unknown flag: ${arg}`);
-      const next = takeFlagValue(args, index, arg);
-      parsed.timeoutSeconds = parsePositiveNumber(next.value, arg);
-      index = next.nextIndex;
-      continue;
-    }
-
-    if (arg.startsWith("--timeout=")) {
-      if (!options.allowWatch) throw new Error(`Unknown flag: --timeout`);
-      parsed.timeoutSeconds = parsePositiveNumber(
-        arg.slice("--timeout=".length),
-        "--timeout",
-      );
-      continue;
-    }
-
-    if (arg === "--batch-window") {
-      if (!options.allowWatch) throw new Error(`Unknown flag: ${arg}`);
-      const next = takeFlagValue(args, index, arg);
-      parsed.batchWindowSeconds = parsePositiveNumber(next.value, arg);
-      index = next.nextIndex;
-      continue;
-    }
-
-    if (arg.startsWith("--batch-window=")) {
-      if (!options.allowWatch) throw new Error(`Unknown flag: --batch-window`);
-      parsed.batchWindowSeconds = parsePositiveNumber(
-        arg.slice("--batch-window=".length),
-        "--batch-window",
-      );
       continue;
     }
 
@@ -435,126 +332,6 @@ function applyCliEnvOverrides(
     env: {
       ...deps.env,
       ...(options.port ? { ROUGHDRAFT_PORT: options.port } : {}),
-      ...(options.stateDir ? { ROUGHDRAFT_STATE_DIR: options.stateDir } : {}),
-      ...(options.stateFile
-        ? { ROUGHDRAFT_STATE_FILE: options.stateFile }
-        : {}),
-    },
-  };
-}
-
-function parseWatchOptions(args: string[]): ParsedWatchOptions {
-  const parsed: ParsedWatchOptions = {
-    batchWindowSeconds: 0.25,
-    help: false,
-    json: false,
-    positionals: [],
-    replay: false,
-  };
-
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-
-    if (arg === "--") {
-      parsed.positionals.push(...args.slice(index + 1));
-      break;
-    }
-
-    if (arg === "-h" || arg === "--help") {
-      parsed.help = true;
-      continue;
-    }
-
-    if (arg === "--json") {
-      parsed.json = true;
-      continue;
-    }
-
-    if (arg === "--replay") {
-      parsed.replay = true;
-      continue;
-    }
-
-    if (arg === "--timeout") {
-      const next = takeFlagValue(args, index, arg);
-      parsed.timeoutSeconds = parsePositiveNumber(next.value, arg);
-      index = next.nextIndex;
-      continue;
-    }
-
-    if (arg.startsWith("--timeout=")) {
-      parsed.timeoutSeconds = parsePositiveNumber(
-        arg.slice("--timeout=".length),
-        "--timeout",
-      );
-      continue;
-    }
-
-    if (arg === "--batch-window") {
-      const next = takeFlagValue(args, index, arg);
-      parsed.batchWindowSeconds = parsePositiveNumber(next.value, arg);
-      index = next.nextIndex;
-      continue;
-    }
-
-    if (arg.startsWith("--batch-window=")) {
-      parsed.batchWindowSeconds = parsePositiveNumber(
-        arg.slice("--batch-window=".length),
-        "--batch-window",
-      );
-      continue;
-    }
-
-    if (arg === "--state-file") {
-      const next = takeFlagValue(args, index, arg);
-      parsed.stateFile = next.value;
-      index = next.nextIndex;
-      continue;
-    }
-
-    if (arg.startsWith("--state-file=")) {
-      parsed.stateFile = arg.slice("--state-file=".length);
-      continue;
-    }
-
-    if (arg === "--state-dir") {
-      const next = takeFlagValue(args, index, arg);
-      parsed.stateDir = next.value;
-      index = next.nextIndex;
-      continue;
-    }
-
-    if (arg.startsWith("--state-dir=")) {
-      parsed.stateDir = arg.slice("--state-dir=".length);
-      continue;
-    }
-
-    if (arg.startsWith("-")) {
-      throw new Error(`Unknown flag: ${arg}`);
-    }
-
-    parsed.positionals.push(arg);
-  }
-
-  return parsed;
-}
-
-function parsePositiveNumber(value: string, flag: string): number {
-  const parsed = Number.parseFloat(value);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    throw new Error(`${flag} must be a positive number.`);
-  }
-  return parsed;
-}
-
-function applyWatchEnvOverrides(
-  deps: CliDependencies,
-  options: ParsedWatchOptions,
-): CliDependencies {
-  return {
-    ...deps,
-    env: {
-      ...deps.env,
       ...(options.stateDir ? { ROUGHDRAFT_STATE_DIR: options.stateDir } : {}),
       ...(options.stateFile
         ? { ROUGHDRAFT_STATE_FILE: options.stateFile }
@@ -851,12 +628,11 @@ function printHelp(log: (message: string) => void) {
   log("");
   log("Usage:");
   log("  roughdraft [flags] <command> [args]");
-  log("  roughdraft <path>");
+  log("  roughdraft <path>  (same as edit <path>)");
   log("");
   log("Commands:");
-  log("  edit [path]        Open the editor or start an untitled draft");
   log(
-    "  open <path>        Open an inline CriticMarkup session and wait for Done Reviewing",
+    "  edit FILE          Open or create a named Markdown file with autosave",
   );
   log(
     "  propose TARGET --after CANDIDATE  Review edits before writing the target",
@@ -870,7 +646,6 @@ function printHelp(log: (message: string) => void) {
   log("  start              Start or reuse the background server");
   log("  status             Show server status");
   log("  stop               Stop the managed background server");
-  log("  watch <path>       Wait for a Done Reviewing event");
   log("  mcp                Start the experimental stdio MCP server");
   log("  doctor [path]      Diagnose setup or validate Markdown");
   log("  help agent         Print the agent setup prompt");
@@ -885,15 +660,19 @@ function printHelp(log: (message: string) => void) {
   log("  --no-color         Disable color");
   log("");
   log("Examples:");
-  log("  roughdraft open ./draft.md");
-  log("  roughdraft open ./draft.md --print-url");
-  log("  roughdraft open ./draft.md --json");
-  log("  roughdraft open ./draft.md --no-watch");
-  log("  roughdraft watch ./draft.md --json");
+  log("  roughdraft edit ./draft.md --autosave none");
+  log("  roughdraft edit ./draft.md --json");
+  log('  roughdraft comparison "FULL_REVIEW_URL" --read --json');
   log("  roughdraft status --json");
   log("");
   log(`Agent setup: ${AGENT_SETUP_URL}`);
   log("Use `roughdraft help agent` for a copyable setup prompt.");
+}
+
+function retiredCommandMessage(command: "open" | "watch"): string {
+  return command === "open"
+    ? "The legacy `roughdraft open` workflow has been removed. Use `roughdraft edit FILE --autosave FILE` to edit a file, or `--autosave none` for a saved review without writing the source."
+    : 'The legacy `roughdraft watch` workflow has been removed. Read saved feedback with `roughdraft comparison "FULL_REVIEW_URL" --read --json`, or explicitly wait with `roughdraft comparison "FULL_REVIEW_URL" --watch`.';
 }
 
 function printCommandHelp(
@@ -904,51 +683,8 @@ function printCommandHelp(
     printComparisonHelp(command, log);
     return;
   }
-  if (command === "open") {
-    log("Usage:");
-    log(
-      "  roughdraft open <path> [--no-open] [--no-watch] [--print-url] [--port <port>]",
-    );
-    log("");
-    log(
-      "Opens one Markdown file and waits for Done Reviewing. Starts Roughdraft if needed.",
-    );
-    log("");
-    log("Flags:");
-    log(
-      "  --no-open            Start/reuse the server without opening a browser",
-    );
-    log(
-      "  --print-url          Print only the document URL and do not open it",
-    );
-    log("  --no-watch           Open the file without waiting");
-    log("  --timeout <seconds>  Maximum watch time; omitted means no timeout");
-    log("  --replay             Allow watch to return retained older events");
-    log("  --json               Print machine-readable output");
-    log("  --port <port>        Preferred server port");
-    log("  --state-file <path>  Server state file");
-    log("  --state-dir <dir>    Directory containing server.json");
-    log("");
-    log("Environment variables:");
-    log(
-      "  ROUGHDRAFT_HOST       Route open through a hosted Roughdraft instance",
-    );
-    log("                        (remote mode). The CLI registers a session,");
-    log("                        opens an SSE channel, and writes save events");
-    log("                        back to disk.");
-    log(
-      "  ROUGHDRAFT_TOKEN      Bearer token sent on remote-document requests.",
-    );
-    log("                        Required when the hosted server binds to a");
-    log("                        non-loopback host. Must match the value the");
-    log("                        hosted server was started with.");
-    log("  ROUGHDRAFT_NO_OPEN    Set to 1 to suppress browser launch.");
-    log("  ROUGHDRAFT_BIND_HOST  Comma-separated bind hosts for the hosted");
-    log(
-      "                        server (default: loopback). Set to 0.0.0.0 or",
-    );
-    log("                        a Tailscale interface to expose remotely.");
-    log("                        Requires ROUGHDRAFT_TOKEN.");
+  if (command === "open" || command === "watch") {
+    log(retiredCommandMessage(command));
     return;
   }
 
@@ -991,30 +727,6 @@ function printCommandHelp(
     );
     log("  --state-file <path>  Server state file");
     log("  --state-dir <dir>    Directory containing server.json");
-    return;
-  }
-
-  if (command === "watch") {
-    log("Usage:");
-    log("  roughdraft watch <path> [--json] [--timeout <seconds>]");
-    log("");
-    log(
-      "Waits until Roughdraft receives Done Reviewing for one Markdown file.",
-    );
-    log("");
-    log("Flags:");
-    log("  --json                    Print machine-readable output");
-    log(
-      "  --timeout <seconds>       Maximum wait time; omitted means no timeout",
-    );
-    log(
-      "  --batch-window <seconds>  Small event batching window, default 0.25",
-    );
-    log(
-      "  --replay                  Return retained older events if available",
-    );
-    log("  --state-file <path>       Server state file");
-    log("  --state-dir <dir>         Directory containing server.json");
     return;
   }
 
@@ -1162,347 +874,6 @@ function getDevFrontendStateFilePath(
 function buildLoopbackUrl(host: string, port: number, pathname = "/"): URL {
   const baseHost = host.includes(":") ? `[${host}]` : host;
   return new URL(`http://${baseHost}:${port}${pathname}`);
-}
-
-function buildTargetUrl(baseUrl: string, openPath: string): string {
-  const url = new URL(baseUrl);
-
-  url.pathname = "/";
-  url.searchParams.set("path", openPath);
-  return url.toString();
-}
-
-interface SseEvent {
-  event: string;
-  data: string;
-}
-
-interface ParsedSseChunk {
-  events: SseEvent[];
-  remainder: string;
-}
-
-function parseSseEvents(buffer: string): ParsedSseChunk {
-  // Normalize CRLF to LF up front so the rest of the parser can treat \n
-  // as the only line terminator. SSE allows \r\n; some proxies rewrite it.
-  const normalized = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const events: SseEvent[] = [];
-  let cursor = 0;
-  while (true) {
-    const blank = normalized.indexOf("\n\n", cursor);
-    if (blank === -1) break;
-    const block = normalized.slice(cursor, blank);
-    let eventName = "message";
-    const dataLines: string[] = [];
-    for (const line of block.split("\n")) {
-      if (line.startsWith("event: ")) {
-        eventName = line.slice(7).trim();
-      } else if (line.startsWith("data: ")) {
-        dataLines.push(line.slice(6));
-      }
-    }
-    if (dataLines.length > 0) {
-      events.push({ event: eventName, data: dataLines.join("\n") });
-    }
-    cursor = blank + 2;
-  }
-  return { events, remainder: normalized.slice(cursor) };
-}
-
-async function atomicWriteFile(
-  targetPath: string,
-  content: string,
-): Promise<void> {
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
-  await fs.promises.writeFile(tmpPath, content);
-  await fs.promises.rename(tmpPath, targetPath);
-}
-
-function appendTokenToViewerUrl(viewerUrl: string, token: string): string {
-  if (token.length === 0) return viewerUrl;
-  try {
-    const parsed = new URL(viewerUrl);
-    parsed.searchParams.set("token", token);
-    return parsed.toString();
-  } catch {
-    // Fall back to a simple suffix if the URL is malformed; the browser will
-    // reject it the same way it would have without the token.
-    const separator = viewerUrl.includes("?") ? "&" : "?";
-    return `${viewerUrl}${separator}token=${encodeURIComponent(token)}`;
-  }
-}
-
-interface RemoteOpenOptions {
-  host: string;
-  openPath: string;
-  noOpen: boolean;
-  printUrl: boolean;
-  json: boolean;
-}
-
-async function runRemoteOpen(
-  deps: CliDependencies,
-  options: RemoteOpenOptions,
-): Promise<number> {
-  const baseUrl = options.host.replace(/\/$/, "");
-  const remoteToken =
-    typeof deps.env.ROUGHDRAFT_TOKEN === "string"
-      ? deps.env.ROUGHDRAFT_TOKEN.trim()
-      : "";
-  const authHeaders: Record<string, string> =
-    remoteToken.length > 0 ? { Authorization: `Bearer ${remoteToken}` } : {};
-
-  let content: string;
-  try {
-    content = await fs.promises.readFile(options.openPath, "utf-8");
-  } catch (error) {
-    deps.error(
-      error instanceof Error
-        ? error.message
-        : `Could not read ${options.openPath}`,
-    );
-    return 1;
-  }
-
-  const sessionId = crypto.randomUUID();
-
-  const REGISTER_TIMEOUT_MS = 10_000;
-  let registerResponse: Response;
-  try {
-    registerResponse = await deps.fetchImpl(`${baseUrl}/api/remote-document`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders },
-      body: JSON.stringify({
-        sessionId,
-        originPath: options.openPath,
-        content,
-      }),
-      signal: AbortSignal.timeout(REGISTER_TIMEOUT_MS),
-    });
-  } catch (error) {
-    deps.error(
-      `Could not register remote session at ${baseUrl}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-    return 1;
-  }
-
-  if (!registerResponse.ok) {
-    if (registerResponse.status === 401) {
-      deps.error(
-        `Remote host rejected the session register (HTTP 401). Set ROUGHDRAFT_TOKEN to the token configured on the host before retrying.`,
-      );
-    } else {
-      deps.error(
-        `Remote host rejected the session register (HTTP ${registerResponse.status}).`,
-      );
-    }
-    return 1;
-  }
-
-  const registerPayload = (await registerResponse.json()) as {
-    id?: string;
-    version?: string;
-    viewerUrl?: string;
-  };
-
-  // The browser viewer must include the same token so its fetches and
-  // EventSource connection authenticate. The server's viewerUrl response field
-  // is unaware of the token (it doesn't see secrets in plaintext over the wire
-  // unless we add them); the CLI knows the token and can append it.
-  const baseViewer =
-    typeof registerPayload.viewerUrl === "string"
-      ? registerPayload.viewerUrl
-      : `${baseUrl}/?session=${encodeURIComponent(sessionId)}`;
-  const viewerUrl = appendTokenToViewerUrl(baseViewer, remoteToken);
-
-  if (options.printUrl) {
-    deps.log(viewerUrl);
-    return 0;
-  }
-
-  if (!options.noOpen && deps.env.ROUGHDRAFT_NO_OPEN !== "1") {
-    deps.openUrl(viewerUrl);
-  }
-
-  if (options.json) {
-    emitJson(deps.log, {
-      opened: true,
-      mode: "remote",
-      sessionId,
-      url: viewerUrl,
-      host: baseUrl,
-      path: options.openPath,
-    });
-  } else {
-    deps.log(`Opened remote Roughdraft session: ${viewerUrl}`);
-    deps.log(`Holding session open for ${options.openPath}. Ctrl-C to exit.`);
-  }
-
-  const SSE_CONNECT_TIMEOUT_MS = 10_000;
-  const eventsUrl = new URL(
-    `/api/remote-document/${encodeURIComponent(sessionId)}/events`,
-    baseUrl,
-  );
-  eventsUrl.searchParams.set("role", "cli");
-
-  let eventsResponse: Response;
-  const connectAbort = new AbortController();
-  const connectTimeout = setTimeout(
-    () =>
-      connectAbort.abort(new Error("Remote event stream connection timed out")),
-    SSE_CONNECT_TIMEOUT_MS,
-  );
-  try {
-    eventsResponse = await deps.fetchImpl(eventsUrl.toString(), {
-      headers: { Accept: "text/event-stream", ...authHeaders },
-      signal: connectAbort.signal,
-    });
-  } catch (error) {
-    deps.error(
-      `Lost connection to remote host: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-    return 1;
-  } finally {
-    // The deadline is for receiving response headers, not the lifetime of the
-    // save-back stream. An AbortSignal.timeout would also abort its body.
-    clearTimeout(connectTimeout);
-  }
-
-  if (!eventsResponse.ok || !eventsResponse.body) {
-    deps.error(
-      `Could not open remote event stream (HTTP ${eventsResponse.status}).`,
-    );
-    return 1;
-  }
-
-  const reader = eventsResponse.body.getReader();
-  logServerEvent("cli", "remote-stream.connected", { sessionId });
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  try {
-    while (true) {
-      let chunk: ReadableStreamReadResult<Uint8Array>;
-      try {
-        chunk = await reader.read();
-      } catch {
-        break;
-      }
-      if (chunk.done) break;
-      buffer += decoder.decode(chunk.value, { stream: true });
-      const parsed = parseSseEvents(buffer);
-      buffer = parsed.remainder;
-      for (const event of parsed.events) {
-        if (event.event === "save") {
-          let payload: { content?: unknown } = {};
-          try {
-            payload = JSON.parse(event.data) as { content?: unknown };
-          } catch {
-            continue;
-          }
-          if (typeof payload.content === "string") {
-            try {
-              await atomicWriteFile(options.openPath, payload.content);
-              logServerEvent("cli", "remote-save.written", {
-                sessionId,
-                characters: payload.content.length,
-              });
-              if (!options.json) {
-                deps.log(`Saved ${options.openPath} from remote.`);
-              }
-            } catch (error) {
-              deps.error(
-                `Failed to write ${options.openPath}: ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            }
-          }
-        }
-      }
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // The stream may already be in an errored state; ignore.
-    }
-  }
-
-  if (!options.json) {
-    deps.log("Remote session disconnected.");
-  }
-  logServerEvent("cli", "remote-stream.disconnected", { sessionId });
-  return 0;
-}
-
-async function sendOpenRequestToExistingWindow(
-  deps: CliDependencies,
-  baseUrl: string,
-  targetUrl: string,
-  openPath: string,
-): Promise<boolean> {
-  try {
-    const requestUrl = new URL("/api/open-request", baseUrl);
-    const response = await deps.fetchImpl(requestUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: openPath, url: targetUrl }),
-      signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
-    });
-
-    if (!response.ok) {
-      return false;
-    }
-
-    const payload = (await response.json()) as { delivered?: unknown };
-    return payload.delivered === true;
-  } catch {
-    return false;
-  }
-}
-
-function resolveTargetPath(inputPath: string): ResolvedTargetPath {
-  const resolvedPath = path.resolve(inputPath);
-  const looksLikeMarkdownFile = resolvedPath.toLowerCase().endsWith(".md");
-
-  try {
-    const stat = fs.statSync(resolvedPath);
-    if (stat.isDirectory()) {
-      throw new Error(`Roughdraft can only open .md files: ${resolvedPath}`);
-    }
-
-    if (stat.isFile()) {
-      if (!looksLikeMarkdownFile) {
-        throw new Error(`Roughdraft can only open .md files: ${resolvedPath}`);
-      }
-
-      return {
-        projectDir: path.dirname(resolvedPath),
-        openPath: resolvedPath,
-      };
-    }
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message.startsWith("Roughdraft can only open")
-    ) {
-      throw error;
-    }
-
-    const errorCode = (error as NodeJS.ErrnoException).code;
-    if (errorCode === "ENOENT") {
-      throw new Error(`Path not found: ${resolvedPath}`);
-    }
-
-    throw new Error(`Failed to read path: ${resolvedPath}`);
-  }
-
-  throw new Error(`Unsupported path: ${resolvedPath}`);
 }
 
 export function getServerStateFilePath(
@@ -2188,74 +1559,6 @@ async function runMarkdownDoctor(
   return validation.ok ? 0 : 1;
 }
 
-async function runWatch(
-  deps: CliDependencies,
-  targetPath: string,
-  options: ParsedWatchOptions,
-  json: boolean,
-): Promise<number> {
-  const target = resolveTargetPath(targetPath);
-  let serverUrl = options.serverUrl;
-  if (!serverUrl) {
-    const result = await ensureServerRunning(deps, {
-      projectDir: target.projectDir,
-    });
-    serverUrl = result.server.url;
-  }
-  const relativePath = path.relative(target.projectDir, target.openPath);
-  const body: {
-    projectPath: string;
-    path: string;
-    timeoutSeconds?: number;
-    batchWindowSeconds: number;
-    fromNow: boolean;
-  } = {
-    projectPath: target.projectDir,
-    path: relativePath,
-    batchWindowSeconds: options.batchWindowSeconds,
-    fromNow: !options.replay,
-  };
-  if (options.timeoutSeconds !== undefined) {
-    body.timeoutSeconds = options.timeoutSeconds;
-  }
-
-  const response = await deps.fetchImpl(
-    new URL("/api/review-events/watch", serverUrl),
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      ...(options.timeoutSeconds !== undefined
-        ? { signal: AbortSignal.timeout((options.timeoutSeconds + 5) * 1000) }
-        : {}),
-    },
-  );
-
-  if (!response.ok) {
-    throw new Error(`Failed to watch review events: ${response.status}`);
-  }
-
-  const payload = (await response.json()) as {
-    events?: unknown[];
-    timedOut?: boolean;
-    nextSequence?: number;
-  };
-
-  if (json) {
-    emitJson(deps.log, payload);
-    return payload.timedOut ? 1 : 0;
-  }
-
-  if (payload.timedOut) {
-    deps.log(`No review completed event received for ${target.openPath}.`);
-    return 1;
-  }
-
-  deps.log(`Review completed for ${target.openPath}.`);
-  deps.log(`Received ${(payload.events ?? []).length} event(s).`);
-  return 0;
-}
-
 function isMarkdownPath(targetPath: string): boolean {
   const extension = path.extname(targetPath).toLowerCase();
   return extension === ".md";
@@ -2351,7 +1654,7 @@ async function runCliInternal(
     if (!isKnownCommand(command)) {
       if (isPathLikeInput(command)) {
         rest = [command, ...rest];
-        command = "open";
+        command = "edit";
       } else {
         const suggestion = suggestCommand(command);
         deps.error(
@@ -2359,6 +1662,11 @@ async function runCliInternal(
         );
         return USAGE_ERROR;
       }
+    }
+
+    if (command === "open" || command === "watch") {
+      deps.error(retiredCommandMessage(command));
+      return USAGE_ERROR;
     }
 
     if (parsed.global.help) {
@@ -2389,7 +1697,7 @@ async function runCliInternal(
             );
           return {
             apiUrl: result.server.url,
-            frontendUrl: result.server.url,
+            frontendUrl: frontend?.frontendUrl ?? result.server.url,
             preferredPort,
             portChanged,
           };
@@ -2698,31 +2006,6 @@ async function runCliInternal(
       return 0;
     }
 
-    if (command === "watch") {
-      let options: ParsedWatchOptions;
-      try {
-        options = parseWatchOptions(rest);
-      } catch (error) {
-        deps.error(error instanceof Error ? error.message : "Invalid usage.");
-        return USAGE_ERROR;
-      }
-
-      if (options.help) {
-        printCommandHelp("watch", deps.log);
-        return 0;
-      }
-
-      if (options.positionals.length !== 1) {
-        deps.error("Usage: roughdraft watch <path> [--json]");
-        return USAGE_ERROR;
-      }
-
-      deps = applyWatchEnvOverrides(deps, options);
-      const json = parsed.global.json || options.json;
-      shouldPrintUpdateNotice = !json;
-      return runWatch(deps, options.positionals[0] ?? "", options, json);
-    }
-
     if (command === "mcp") {
       let options: ParsedCommandOptions;
       try {
@@ -2741,7 +2024,7 @@ async function runCliInternal(
       }
 
       const { startMcpServer } = await import("./mcp.js");
-      startMcpServer({ env: deps.env, fetchImpl: deps.fetchImpl });
+      startMcpServer();
       return new Promise<number>(() => {});
     }
 
@@ -2772,171 +2055,6 @@ async function runCliInternal(
 
       shouldPrintUpdateNotice = !json;
       return runDoctor(deps, json);
-    }
-
-    if (command === "open") {
-      let options: ParsedCommandOptions;
-      try {
-        options = parseCommandOptions(rest, {
-          allowOpen: true,
-          allowPort: true,
-          allowWatch: true,
-        });
-      } catch (error) {
-        deps.error(error instanceof Error ? error.message : "Invalid usage.");
-        return USAGE_ERROR;
-      }
-
-      if (options.help) {
-        printCommandHelp("open", deps.log);
-        return 0;
-      }
-
-      const target = options.positionals[0];
-      if (!target) {
-        deps.error("Usage: roughdraft open <path>");
-        return USAGE_ERROR;
-      }
-
-      if (options.positionals.length > 1) {
-        deps.error("Usage: roughdraft open <path>");
-        return USAGE_ERROR;
-      }
-
-      if (options.watch && options.noWatch) {
-        deps.error("Use either --watch or --no-watch, not both.");
-        return USAGE_ERROR;
-      }
-
-      if (options.watch && options.printUrl) {
-        deps.error("Use either --watch or --print-url, not both.");
-        return USAGE_ERROR;
-      }
-
-      deps = applyCliEnvOverrides(deps, options);
-      const json = parsed.global.json || options.json;
-      let resolvedTarget: ResolvedTargetPath;
-      try {
-        resolvedTarget = resolveTargetPath(target);
-      } catch (error) {
-        deps.error(error instanceof Error ? error.message : "Invalid path.");
-        return 1;
-      }
-
-      const { projectDir, openPath } = resolvedTarget;
-
-      const remoteHost =
-        typeof deps.env.ROUGHDRAFT_HOST === "string"
-          ? deps.env.ROUGHDRAFT_HOST.trim()
-          : "";
-      if (remoteHost.length > 0) {
-        return runRemoteOpen(deps, {
-          host: remoteHost,
-          openPath,
-          noOpen: options.noOpen,
-          printUrl: options.printUrl,
-          json,
-        });
-      }
-
-      const liveDevFrontend = await resolveLiveDevFrontendBaseUrl(deps);
-      let result: EnsureRunningResult | null = null;
-      let baseUrl: string;
-
-      if (liveDevFrontend) {
-        baseUrl = liveDevFrontend.frontendUrl;
-      } else {
-        result = await ensureServerRunning(deps, { projectDir });
-        baseUrl = buildPublicBaseUrl(result.server.port);
-      }
-
-      const targetUrl = buildTargetUrl(baseUrl, openPath);
-      let openMode: OpenMode = "disabled";
-      if (!options.noOpen && deps.env.ROUGHDRAFT_NO_OPEN !== "1") {
-        openMode = (await sendOpenRequestToExistingWindow(
-          deps,
-          baseUrl,
-          targetUrl,
-          openPath,
-        ))
-          ? "existing-window"
-          : deps.openUrl(targetUrl);
-      }
-
-      if (result?.portChanged) {
-        const message = `Preferred port ${getPreferredPort(deps.env)} is busy, using ${result.server.port}.`;
-        if (options.printUrl) {
-          deps.error(message);
-        } else if (!json) {
-          deps.log(message);
-        }
-      }
-
-      if (options.printUrl) {
-        deps.log(targetUrl);
-        return 0;
-      }
-
-      const shouldWatch = !options.noWatch && !options.printUrl;
-
-      if (shouldWatch) {
-        if (!json) {
-          if (openMode === "chrome-app") {
-            deps.log(`Opened Roughdraft in a Chrome app window: ${targetUrl}`);
-          } else if (openMode === "existing-window") {
-            deps.log(`Reused an existing Roughdraft window: ${targetUrl}`);
-          } else if (openMode === "browser") {
-            deps.log(`Opened Roughdraft in the default browser: ${targetUrl}`);
-          } else {
-            deps.log(`Roughdraft is running at ${targetUrl}`);
-          }
-          deps.log("Waiting for Done Reviewing...");
-        }
-
-        const watchOptions: ParsedWatchOptions = {
-          batchWindowSeconds: options.batchWindowSeconds,
-          help: false,
-          json,
-          positionals: [target],
-          replay: options.replay,
-          serverUrl: liveDevFrontend?.apiUrl ?? undefined,
-          stateDir: options.stateDir,
-          stateFile: options.stateFile,
-          timeoutSeconds: options.timeoutSeconds,
-        };
-        shouldPrintUpdateNotice = false;
-        return runWatch(deps, target, watchOptions, json);
-      }
-
-      if (json) {
-        emitJson(deps.log, {
-          opened: true,
-          url: targetUrl,
-          serverUrl: baseUrl,
-          path: openPath,
-          openMode,
-        });
-        return 0;
-      }
-
-      shouldPrintUpdateNotice = true;
-      if (openMode === "chrome-app") {
-        deps.log(`Opened Roughdraft in a Chrome app window: ${targetUrl}`);
-        return 0;
-      }
-
-      if (openMode === "existing-window") {
-        deps.log(`Reused an existing Roughdraft window: ${targetUrl}`);
-        return 0;
-      }
-
-      if (openMode === "browser") {
-        deps.log(`Opened Roughdraft in the default browser: ${targetUrl}`);
-        return 0;
-      }
-
-      deps.log(`Roughdraft is running at ${targetUrl}`);
-      return 0;
     }
 
     return USAGE_ERROR;
