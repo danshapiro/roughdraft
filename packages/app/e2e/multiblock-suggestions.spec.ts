@@ -329,14 +329,22 @@ for (const decision of ["accept", "reject"] as const) {
       const filePath = writeProjectFile(projectDir, "laser.md", initial);
       await openMarkdownFile(page, filePath);
       await expect(page.getByTestId("suggestion-thread-s24")).toBeVisible();
+      await expect
+        .poll(async () => (await readCurrentReview(page)).draft?.cleanMarkdown)
+        .toEqual(expect.any(String));
+      await expect(documentSaveStatus(page)).toHaveAttribute(
+        "aria-label",
+        "Saved to file",
+      );
+      const beforeDecision = await readCurrentReview(page);
+      const initialClean = beforeDecision.draft?.cleanMarkdown;
+      if (initialClean === undefined)
+        throw new Error("The initial accepted projection has not saved");
+      const acceptedFile = `${prefix}${newBlocks}${suffix}\nThree   spaces: new sign.\n`;
       await page.getByTestId(`revision-${decision}-all`).click();
       await expect
         .poll(() => readProjectFile(projectDir, "laser.md"))
-        .toBe(
-          accept
-            ? `${prefix}${newBlocks}${suffix}\nThree   spaces: new sign.\n`
-            : initial,
-        );
+        .toBe(accept ? acceptedFile : initial);
       await expect
         .poll(async () =>
           (await readCurrentReview(page)).draft?.reviewed
@@ -352,23 +360,19 @@ for (const decision of ["accept", "reject"] as const) {
           persisted.draft?.markdown ?? "",
         ).items.filter((item) => item.kind === "suggestion"),
       ).toEqual([]);
-      expect(
-        persisted.draft?.cleanMarkdown?.split("\n").filter(Boolean),
-      ).toEqual(
-        `${prefix}${accept ? newBlocks : oldBlocks}${suffix}\nThree   spaces: ${accept ? "new sign" : "old sign"}.\n`
-          .split("\n")
-          .filter(Boolean),
+      // Reject does not change the accepted model or its existing projection;
+      // only Keep authorizes writing the chosen source with its exact spacing.
+      expect(persisted.draft?.cleanMarkdown).toBe(
+        accept ? acceptedFile : initialClean,
       );
       await page.reload();
       await expect(richTextEditor(page)).toContainText(
         accept ? "Updated features" : "Original features",
       );
       await expect(page.getByTestId("revision-pending")).toBeEmpty();
-      await expect(page.getByTestId("revision-accept-all")).toBeDisabled();
+      await expect(page.getByTestId("revision-accept-all")).toBeHidden();
       expect(readProjectFile(projectDir, "laser.md")).toBe(
-        accept
-          ? `${prefix}${newBlocks}${suffix}\nThree   spaces: new sign.\n`
-          : initial,
+        accept ? acceptedFile : initial,
       );
     } finally {
       removeMarkdownProject(projectDir);
@@ -407,8 +411,26 @@ test("review shortcuts stay out of reply inputs and decide the focused card", as
     await page.getByTestId("comment-rail-s24-action-reject").focus();
     await page.keyboard.press(`${modifier}+Alt+R`);
     await expect
-      .poll(() => readProjectFile(projectDir, filename))
-      .toBe("Keep old settings.\n");
+      .poll(async () => (await readCurrentReview(page)).draft?.reviewed)
+      .toContainEqual(
+        expect.objectContaining({ decision: "reject", keptIds: ["s24"] }),
+      );
+    const rejected = await readCurrentReview(page);
+    expect(rejected.draft?.cleanMarkdown).toBe("Keep old settings.\n");
+    expect(
+      extractRoughdraftReviewIndex(rejected.draft?.markdown ?? "").items.filter(
+        (item) => item.kind === "suggestion",
+      ),
+    ).toEqual([]);
+    expect(rejected.reviewComments?.map((item) => item.content)).toContain(
+      note,
+    );
+    expect(readProjectFile(projectDir, filename)).toBe(source);
+    await page.reload();
+    await expect(richTextEditor(page)).toHaveText("Keep old settings.");
+    await expect(page.getByTestId("revision-pending")).toBeEmpty();
+    await expect(page.getByTestId("document-review-rail")).toContainText(note);
+    expect(readProjectFile(projectDir, filename)).toBe(source);
   } finally {
     removeMarkdownProject(projectDir);
   }

@@ -288,15 +288,22 @@ test.describe("stale writes", () => {
         ),
       ).toBeLessThanOrEqual(1);
 
+      await expect(fileConflictNotice(page)).toContainText(
+        "Your changes are saved in a recovery copy.",
+      );
       await attention.click();
       const dialog = page.getByTestId("revision-update-dialog");
+      await expect(dialog).toBeVisible();
       for (const name of [
         "revision-discard",
         "revision-save-separately",
         "revision-overwrite",
       ]) {
         const action = dialog.getByTestId(name);
-        await action.scrollIntoViewIfNeeded();
+        // A trial click performs the user's scroll/actionability checks and
+        // reacquires a button replaced while the conflict finishes updating.
+        await action.click({ trial: true });
+        await expect(action).toBeEnabled();
         await expect(action).toBeInViewport();
         const bounds = await action.boundingBox();
         if (!bounds) throw new Error("A conflict action has no visible bounds");

@@ -251,6 +251,118 @@ test.describe("CriticMarkup review flows", () => {
       file: "suggestions.md",
     });
   });
+
+  test("a later comment edit survives Keep, document Undo and Redo @smoke", async ({
+    page,
+  }) => {
+    const originalFeedback = "Original root feedback";
+    const latestFeedback = "Latest saved root feedback";
+    const proposal =
+      '{~~original~>updated~~}{id="s24" by="AI" at="2026-11-19T05:13:01.272Z"}';
+    const source = [
+      "# Comment decision history",
+      "",
+      `Use ${proposal} wording.`,
+      "",
+      `A {==source anchor==}{>>${originalFeedback}<<}{id="c1" by="AI" at="2026-11-19T05:14:01.272Z"}.`,
+      "",
+    ].join("\n");
+    const acceptedFile =
+      "# Comment decision history\n\nUse updated wording.\n\nA source anchor.\n";
+    const originalFile = acceptedFile.replace("updated", "original");
+    const acceptedReview = source
+      .replace(proposal, "updated")
+      .replace(originalFeedback, latestFeedback);
+    const pendingReview = source.replace(originalFeedback, latestFeedback);
+    const filePath = writeProjectFile(
+      projectDir,
+      "comment-decision-history.md",
+      source,
+    );
+    const thread = page.getByTestId("comment-thread-c1");
+
+    const expectLatestReview = async (markdown: string, kept: boolean) => {
+      await expect
+        .poll(async () => {
+          const review = await readCurrentReview(page);
+          return {
+            markdown: review.draft?.markdown,
+            comment: review.reviewComments?.find(
+              (comment) => comment.id === "c1",
+            ),
+            kept:
+              review.draft?.reviewed?.some(
+                (change) =>
+                  change.decision === "accept" &&
+                  change.keptIds?.includes("s24"),
+              ) ?? false,
+          };
+        })
+        .toMatchObject({
+          markdown,
+          comment: { content: latestFeedback, authorType: "ai" },
+          kept,
+        });
+      await expect(thread).toContainText(latestFeedback);
+      await expect(thread).not.toContainText(originalFeedback);
+    };
+
+    await openMarkdownFile(page, filePath);
+    await expect(page.getByTestId("suggestion-thread-s24")).toBeVisible();
+    expect(readProjectFile(projectDir, "comment-decision-history.md")).toBe(
+      source,
+    );
+    await page.getByTestId("comment-rail-s24-action-accept").click();
+    await expect(page.getByTestId("suggestion-thread-s24")).toHaveCount(0);
+    await expect
+      .poll(() => readProjectFile(projectDir, "comment-decision-history.md"))
+      .toBe(acceptedFile);
+    await thread.click();
+    await page.getByTestId("comment-rail-c1-action-edit").click();
+    await page.getByTestId("comment-rail-c1-editor").fill(latestFeedback);
+    await page.getByTestId("comment-rail-c1-action-save").click();
+    await expectLatestReview(acceptedReview, true);
+    expect(readProjectFile(projectDir, "comment-decision-history.md")).toBe(
+      acceptedFile,
+    );
+
+    await page.getByTestId("revision-undo").click();
+    await expect(page.getByTestId("suggestion-thread-s24")).toBeVisible();
+    await expect(
+      richTextEditor(page).locator(
+        '[data-critic-change-id="s24"][data-critic-change-kind="substitution-old"]',
+      ),
+    ).toHaveText("original");
+    await expect(
+      richTextEditor(page).locator(
+        '[data-critic-change-id="s24"][data-critic-change-kind="substitution-new"]',
+      ),
+    ).toHaveText("updated");
+    await expectLatestReview(pendingReview, false);
+    await expect
+      .poll(() => readProjectFile(projectDir, "comment-decision-history.md"))
+      .toBe(originalFile);
+
+    await page.getByTestId("revision-redo").click();
+    await expect(page.getByTestId("suggestion-thread-s24")).toHaveCount(0);
+    await expect(richTextEditor(page)).toContainText("Use updated wording.");
+    await expectLatestReview(acceptedReview, true);
+    await expect
+      .poll(() => readProjectFile(projectDir, "comment-decision-history.md"))
+      .toBe(acceptedFile);
+    await expect(fileConflictNotice(page)).toHaveCount(0);
+    await page.reload();
+    await expectLatestReview(acceptedReview, true);
+    await expect(page.getByTestId("suggestion-thread-s24")).toHaveCount(0);
+    expect(readProjectFile(projectDir, "comment-decision-history.md")).toBe(
+      acceptedFile,
+    );
+    logE2eEvent("criticmarkup.comment-kept-through-document-history", {
+      file: "comment-decision-history.md",
+      commentId: "c1",
+      changeId: "s24",
+    });
+  });
 });
 
 async function commentAnchor(page: Page, id: string) {
