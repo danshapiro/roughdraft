@@ -46,8 +46,13 @@ test.describe("stale writes", () => {
     if (options.timestamp)
       fs.utimesSync(filePath, options.timestamp, options.timestamp);
     await openMarkdownFile(page, filePath, "code");
-    await expect(codeEditor(page)).toContainText(initial.trimEnd());
-    const { id } = await readCurrentReview(page);
+    // CodeMirror renders separate, virtualized lines. Its DOM textContent is
+    // not the full source string; verify the loaded bytes through the review.
+    await expect(codeEditor(page)).toContainText(initial.split("\n")[0]);
+    const opened = await readCurrentReview(page);
+    expect(opened.afterText).toBe(initial);
+    expect(readProjectFile(projectDir, filename)).toBe(initial);
+    const { id } = opened;
     const saveRoute = `**/api/comparisons/${id}/reconcile`;
     let captured = false;
     let release = () => {};
@@ -87,7 +92,9 @@ test.describe("stale writes", () => {
         "Review update",
       );
       expect(readProjectFile(projectDir, filename)).toBe(incoming);
-      await expect(codeEditor(page)).toContainText(local.trimEnd());
+      await expect(codeEditor(page)).toContainText(
+        local.trimEnd().split("\n").at(-1) ?? "",
+      );
       return filePath;
     } finally {
       release();
@@ -137,8 +144,9 @@ test.describe("stale writes", () => {
     );
     await page.getByTestId("revision-overwrite").click();
     const confirmation = page.getByTestId("revision-resolve-dialog");
-    await expect(confirmation).toContainText("Local overwrite");
-    await expect(confirmation).toContainText("External");
+    await expect(
+      confirmation.getByTestId("revision-compare-source"),
+    ).toHaveText(["Local", "External"]);
     expect(readProjectFile(projectDir, "overwrite-conflict.md")).toBe(external);
     await confirmation.getByTestId("revision-resolve-confirm").click();
 
@@ -247,6 +255,9 @@ test.describe("stale writes", () => {
     ]) {
       await page.setViewportSize(viewport);
       const filename = `layout-conflict-${viewport.width}.md`;
+      // The viewport suffix is outside the overlapping word. Discard must
+      // retain that independent local insertion in the incoming version.
+      const resolved = `# Conflict\n\nExternal body ${viewport.width}.\n`;
       await conflictingWrite(
         page,
         filename,
@@ -297,8 +308,10 @@ test.describe("stale writes", () => {
       await page.getByTestId("revision-discard").click();
       await page.getByTestId("revision-resolve-confirm").click();
       await expect(fileConflictNotice(page)).toHaveCount(0);
-      await expect(codeEditor(page)).toContainText("External body.");
-      expect(readProjectFile(projectDir, filename)).toBe(external);
+      await expect(codeEditor(page)).toContainText(
+        `External body ${viewport.width}.`,
+      );
+      expect(readProjectFile(projectDir, filename)).toBe(resolved);
     }
   });
 });

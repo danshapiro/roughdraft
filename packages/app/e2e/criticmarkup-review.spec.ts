@@ -42,6 +42,7 @@ test.describe("CriticMarkup review flows", () => {
     await expect(page.getByTestId("document-review-rail")).toContainText(
       "Needs detail",
     );
+    await page.getByTestId("comment-thread-c1").click();
     await page.getByTestId("comment-rail-c1-action-reply").click();
     const { editor, id } = await activeCommentDraft(page);
     await editor.fill("Added context looks good.");
@@ -99,6 +100,7 @@ test.describe("CriticMarkup review flows", () => {
     expect(await commentAnchor(page, saved.id)).toBe("target text");
     expect(readProjectFile(projectDir, "new-comment.md")).toBe(original);
 
+    await page.getByTestId(`comment-thread-${saved.id}`).click();
     await page
       .getByTestId(`comment-rail-${saved.id}-action-delete-thread`)
       .click();

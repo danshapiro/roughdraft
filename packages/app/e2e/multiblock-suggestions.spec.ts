@@ -123,17 +123,39 @@ for (const decision of ["accept", "reject"] as const) {
       const chosenBlocks = decision === "accept" ? newBlocks : oldBlocks;
       await expect
         .poll(() => readProjectFile(projectDir, "laser.md"))
-        .toBe(`${prefix}${chosenBlocks}${suffix}`);
+        .toBe(
+          decision === "accept"
+            ? `${prefix}${chosenBlocks}${suffix}`
+            : suggestion,
+        );
       await expect(page.getByTestId("suggestion-thread-s24")).toHaveCount(0);
       await expect(documentSaveStatus(page)).toHaveAttribute(
         "aria-label",
         "Saved to file",
       );
       await expect(fileConflictNotice(page)).toHaveCount(0);
+      await expect
+        .poll(async () =>
+          (await readCurrentReview(page)).draft?.reviewed?.map((item) => ({
+            decision: item.decision,
+            keptIds: item.keptIds,
+          })),
+        )
+        .toContainEqual({ decision, keptIds: ["s24"] });
+      const persisted = await readCurrentReview(page);
+      expect(
+        extractRoughdraftReviewIndex(persisted.draft?.markdown ?? "").items,
+      ).toEqual([]);
+      expect(
+        persisted.draft?.cleanMarkdown?.split("\n").filter(Boolean),
+      ).toEqual(
+        `${prefix}${chosenBlocks}${suffix}`.split("\n").filter(Boolean),
+      );
 
-      // Reload the actual saved file: accepting/rejecting must keep its blocks,
-      // not just temporarily hide the other side in the current editor.
+      // Reload the persisted decision as well as the actual file. A rejection
+      // changes only the review when the accepted file text is already original.
       await page.reload();
+      await expect(page.getByTestId("revision-pending")).toBeEmpty();
       await expect(
         richTextEditor(page).getByRole("heading", { level: 2 }),
       ).toHaveText(
@@ -303,28 +325,51 @@ for (const decision of ["accept", "reject"] as const) {
     try {
       const accept = decision === "accept";
       const inline = '\nThree   spaces: {~~old sign~>new sign~~}{id="s25"}.\n';
-      const filePath = writeProjectFile(
-        projectDir,
-        "laser.md",
-        suggestion + inline,
-      );
+      const initial = suggestion + inline;
+      const filePath = writeProjectFile(projectDir, "laser.md", initial);
       await openMarkdownFile(page, filePath);
       await expect(page.getByTestId("suggestion-thread-s24")).toBeVisible();
       await page.getByTestId(`revision-${decision}-all`).click();
       await expect
         .poll(() => readProjectFile(projectDir, "laser.md"))
         .toBe(
-          prefix +
-            (accept ? newBlocks : oldBlocks) +
-            suffix +
-            `\nThree   spaces: ${accept ? "new sign" : "old sign"}.\n`,
+          accept
+            ? `${prefix}${newBlocks}${suffix}\nThree   spaces: new sign.\n`
+            : initial,
         );
+      await expect
+        .poll(async () =>
+          (await readCurrentReview(page)).draft?.reviewed
+            ?.flatMap((item) =>
+              item.decision === decision ? (item.keptIds ?? []) : [],
+            )
+            .sort(),
+        )
+        .toEqual(["s24", "s25"]);
+      const persisted = await readCurrentReview(page);
+      expect(
+        extractRoughdraftReviewIndex(
+          persisted.draft?.markdown ?? "",
+        ).items.filter((item) => item.kind === "suggestion"),
+      ).toEqual([]);
+      expect(
+        persisted.draft?.cleanMarkdown?.split("\n").filter(Boolean),
+      ).toEqual(
+        `${prefix}${accept ? newBlocks : oldBlocks}${suffix}\nThree   spaces: ${accept ? "new sign" : "old sign"}.\n`
+          .split("\n")
+          .filter(Boolean),
+      );
       await page.reload();
       await expect(richTextEditor(page)).toContainText(
         accept ? "Updated features" : "Original features",
       );
       await expect(page.getByTestId("revision-pending")).toBeEmpty();
       await expect(page.getByTestId("revision-accept-all")).toBeDisabled();
+      expect(readProjectFile(projectDir, "laser.md")).toBe(
+        accept
+          ? `${prefix}${newBlocks}${suffix}\nThree   spaces: new sign.\n`
+          : initial,
+      );
     } finally {
       removeMarkdownProject(projectDir);
     }
