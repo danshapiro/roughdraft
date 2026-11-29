@@ -64,6 +64,63 @@ test.describe("readable groups of nearby prose edits", () => {
     return { id, revision, afterPath };
   }
 
+  test("whole-block refactoring shows both full versions without saving the removed blocks @smoke", async ({
+    page,
+    request,
+  }) => {
+    const oldText =
+      "The original implementation gathers every project file, compares their contents together, and builds one response before returning it to the caller. The entire removed passage must remain readable through this final sentence.";
+    const newText =
+      "The refactored implementation discovers files separately, compares each file independently, and combines the results before returning them to the caller. The entire replacement must remain readable through this final sentence.";
+    const before = `# Refactoring\n\n${oldText}\n`;
+    const after = `# Refactoring\n\n- ${newText}\n`;
+    const beforePath = writeProjectFile(project, "blocks-before.md", before);
+    const afterPath = writeProjectFile(project, "blocks-after.md", after);
+    const response = await request.post(api, {
+      headers,
+      data: {
+        editor: "unified",
+        mode: "compare",
+        beforePath,
+        afterPath,
+        autosave: afterPath,
+        handoff: "chat",
+      },
+    });
+    await expect(response).toBeOK();
+    const { id } = (await response.json()) as ComparisonReviewData;
+    await page.goto(`/?comparison=${id}`);
+    const editor = richTextEditor(page);
+    for (const viewport of [
+      { width: 390, height: 844 },
+      { width: 840, height: 900 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await expect(
+        editor.locator('[data-critic-change-kind="substitution-old"]'), // selector-check-ignore: actual highlight kind is the behavior under test.
+      ).toHaveText(oldText);
+      await expect(
+        editor.locator('[data-critic-change-kind="substitution-new"]'), // selector-check-ignore: actual highlight kind is the behavior under test.
+      ).toHaveText(newText);
+    }
+    await saved(page);
+    expect(fs.readFileSync(beforePath, "utf8")).toBe(before);
+    expect(fs.readFileSync(afterPath, "utf8")).toBe(after);
+
+    await page.getByTestId("revision-accept-all").click();
+    await expect(editor).not.toContainText(oldText);
+    await saved(page);
+    expect(fs.readFileSync(afterPath, "utf8")).toBe(after);
+    await page.getByTestId("revision-undo").click();
+    await expect(editor).toContainText(oldText);
+    await page.getByTestId("revision-reject-all").click();
+    await expect(editor).toHaveText(`Refactoring${oldText}`);
+    await saved(page);
+    await expect.poll(() => fs.readFileSync(afterPath, "utf8")).toBe(before);
+    await page.reload();
+    await expect(richTextEditor(page)).toHaveText(`Refactoring${oldText}`);
+  });
+
   test("one Revert restores a complete dense passage, and Undo survives unfolding @smoke", async ({
     page,
     request,

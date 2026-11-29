@@ -1,11 +1,13 @@
 import { getSchema } from "@tiptap/core";
 import { EditorState } from "@tiptap/pm/state";
+import { EditorView } from "@tiptap/pm/view";
 import { describe, expect, it } from "vitest";
 import { criticMarkdownToEditorState } from "./critic-markup";
 import { createEditorExtensions } from "./editor-extensions";
 import {
   createReferenceComparison,
   referenceChanges,
+  referenceDecorations,
   revertReferenceChange,
 } from "./revision-reference";
 
@@ -15,6 +17,64 @@ const doc = (markdown: string) =>
 const state = (markdown: string) => EditorState.create({ doc: doc(markdown) });
 
 describe("reference review in the editable document", () => {
+  it.each([
+    "new",
+    "old",
+  ] as const)("renders both complete sides of a whole-block replacement on the %s file", (baseSide) => {
+    const oldText =
+      "The original implementation gathers all of the project files in a single pass, compares their full contents, and prepares one combined response before returning it to the caller. This final sentence must remain visible in red.";
+    const newText =
+      "The refactored implementation separates file discovery from content comparison, builds each result independently, and combines the completed results before returning them to the caller. This final sentence must remain visible in green.";
+    const before = doc(oldText);
+    const after = doc(`- ${newText}`);
+    const [reference, current] =
+      baseSide === "new" ? [before, after] : [after, before];
+    const changes = referenceChanges(reference, current, baseSide);
+    expect(
+      changes.some(({ structural, from, to }) => structural && from < to),
+    ).toBe(true);
+
+    const view = new EditorView(document.createElement("div"), {
+      state: EditorState.create({ doc: current }),
+      decorations: ({ doc }) => referenceDecorations(doc, changes),
+    });
+    try {
+      const renderedText = (kinds: string[]) =>
+        Array.from(
+          view.dom.querySelectorAll(
+            kinds
+              .map((kind) => `[data-critic-change-kind="${kind}"]`)
+              .join(","),
+          ),
+          (element) => element.textContent,
+        ).join("");
+      expect(renderedText(["deletion", "substitution-old"])).toContain(oldText);
+      expect(renderedText(["addition", "substitution-new"])).toContain(newText);
+      const paragraphs = view.dom.querySelectorAll("p"); // selector-check-ignore: actual paragraph structure is under test.
+      const oldParagraph = Array.from(paragraphs).find(
+        (element) => element.textContent === oldText,
+      );
+      const listItems = view.dom.querySelectorAll("ul li"); // selector-check-ignore: actual list structure is under test.
+      const newListItem = Array.from(listItems).find(
+        (element) => element.textContent === newText,
+      );
+      expect(
+        oldParagraph?.closest('[data-critic-change-kind="substitution-old"]'),
+      ).toBeTruthy();
+      expect(
+        newListItem?.closest('[data-critic-change-kind="substitution-new"]'),
+      ).toBeTruthy();
+      expect(
+        view.dom.querySelector('[contenteditable="false"]')?.textContent, // selector-check-ignore: opposite content must be noneditable.
+      ).toContain(baseSide === "new" ? oldText : newText);
+      expect(view.state.doc.textContent).toBe(
+        baseSide === "new" ? newText : oldText,
+      );
+    } finally {
+      view.destroy();
+    }
+  });
+
   it("keeps the same before and after words and changes one passage on the old file", () => {
     const old = state("Use red.\n\nUse small.");
     const next = doc("Use blue.\n\nUse large.");

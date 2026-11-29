@@ -1,8 +1,6 @@
 import type { JSONContent } from "@tiptap/core";
-import type { ReviewedChange } from "./comparison-types";
-import { criticFrontmatterToEditorState } from "./critic-markup";
-import { reviewedMetadataIncludesFrontmatter } from "./revision-history";
 import {
+  DOMSerializer,
   type Fragment,
   type Node as ProseMirrorNode,
   Slice,
@@ -10,17 +8,20 @@ import {
 import type { EditorState, Transaction } from "@tiptap/pm/state";
 import { ReplaceStep } from "@tiptap/pm/transform";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
+import type { ReviewedChange } from "./comparison-types";
+import { criticFrontmatterToEditorState } from "./critic-markup";
 import type { CriticChangeRailItem } from "./DocumentReviewRail";
 import {
   createRenderedComparisonObserver,
   type RenderedSourceDifference,
   summarizeComparisonContent,
 } from "./rendered-comparison-diff";
-import { shouldMergeDiffGap } from "./semantic-diff";
+import { reviewedMetadataIncludesFrontmatter } from "./revision-history";
 import {
   hasPendingSuggestions,
   projectAcceptedDocument,
 } from "./revision-projection";
+import { shouldMergeDiffGap } from "./semantic-diff";
 
 export interface ReferenceChange {
   item: CriticChangeRailItem;
@@ -414,6 +415,7 @@ export function referenceDecorations(
     from,
     to,
     structural,
+    restore,
     overlapsSuggestion,
     baseSide,
   } of visibleChanges) {
@@ -446,7 +448,7 @@ export function referenceDecorations(
       };
     }
     const otherText = isOld ? item.newText : item.oldText;
-    if (otherText && (!structural || from === to)) {
+    if (structural ? restore.size > 0 : otherText) {
       const otherKind =
         item.kind === "substitution-old" && isOld
           ? "substitution-new"
@@ -454,14 +456,24 @@ export function referenceDecorations(
       decorations.push(
         Decoration.widget(
           isOld ? to : from,
-          () => {
-            const element = document.createElement("span");
+          (view) => {
+            const document = view.dom.ownerDocument;
+            const element = document.createElement(structural ? "div" : "span");
             for (const [name, value] of Object.entries(attributes(otherKind)))
               element.setAttribute(name, value);
-            element.textContent = otherText;
-            element.contentEditable = "false";
+            if (structural) {
+              // Opposite-side blocks are display-only. Serialize the full
+              // fragment so removed passages keep their Markdown structure
+              // without entering the editable document or its saved output.
+              element.appendChild(
+                DOMSerializer.fromSchema(doc.type.schema).serializeFragment(
+                  restore,
+                  { document },
+                ),
+              );
+            } else element.textContent = otherText;
+            element.setAttribute("contenteditable", "false");
             element.style.userSelect = "text";
-            if (structural) element.style.display = "block";
             return element;
           },
           { key: `${item.changeId}:${state}`, side: isOld ? 1 : -1 },
