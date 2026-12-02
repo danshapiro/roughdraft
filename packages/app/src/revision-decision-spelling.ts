@@ -1,3 +1,4 @@
+import { reviewState } from "./revision-review-state";
 import { cleanRoughdraftMarkdown } from "@roughdraft/rfm";
 import type { Node } from "@tiptap/pm/model";
 import type { EditorState } from "@tiptap/pm/state";
@@ -86,7 +87,7 @@ export class RevisionDecisionSpelling {
     comments: Map<string, CriticComment>,
     privateIds: ReadonlySet<string>,
   ): DecisionSourceSpelling | null {
-    const metadata = doc.attrs.sourceMetadata;
+    const metadata = reviewState(doc).sourceMetadata;
     const canonical = serializeRevisionNode(
       doc,
       comments,
@@ -168,13 +169,13 @@ export class RevisionDecisionSpelling {
     previousClean?: string,
   ): NativeDecisionSpelling | null {
     if (!ids.length) return null;
-    const original = state.doc.attrs.sourceMetadata?.sourceSpelling;
+    const original = reviewState(state.doc).sourceMetadata?.sourceSpelling;
     if (typeof original === "string" && original !== markdown) {
       // A bounded typing diff may have fallen back to canonical spelling.
       // Recover the original layout against the actual flushed model once at
       // this explicit action; a stale source must never replace newer prose.
       const parsed = parseRemoteRevision(original, state);
-      const metadata = state.doc.attrs.sourceMetadata;
+      const metadata = reviewState(state.doc).sourceMetadata;
       const canonical = serializeRevisionNode(
         state.doc,
         comments,
@@ -252,7 +253,7 @@ export class RevisionDecisionSpelling {
   ): DecisionSourceSpelling | null {
     if (this.matches(prepared.after, doc, comments, privateIds))
       return prepared.after;
-    const metadata = doc.attrs.sourceMetadata;
+    const metadata = reviewState(doc).sourceMetadata;
     const canonical = serializeRevisionNode(
       doc,
       comments,
@@ -298,7 +299,7 @@ export class RevisionDecisionSpelling {
   ) {
     const source = snapshot ?? parseRemoteRevision(markdown, state);
     if (this.commentsMatch(source.comments, comments, privateIds)) return null;
-    const metadata = source.doc.attrs.sourceMetadata;
+    const metadata = reviewState(source.doc).sourceMetadata;
     const canonicalBefore =
       snapshot?.canonical ??
       serializeRevisionNode(
@@ -307,7 +308,7 @@ export class RevisionDecisionSpelling {
         { frontmatter: metadata?.frontmatter, endmatter: metadata?.endmatter },
         privateIds,
       );
-    const currentMetadata = state.doc.attrs.sourceMetadata;
+    const currentMetadata = reviewState(state.doc).sourceMetadata;
     const canonical = serializeRevisionNode(
       state.doc,
       comments,

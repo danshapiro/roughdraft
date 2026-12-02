@@ -28,6 +28,38 @@ const proposal = (body: string, id: string) =>
   `${body}\n\n---\nsuggestions:\n  ${id}:\n    by: AI\n    at: "2026-11-26T12:00:00.000Z"\n`;
 
 describe("review three-way reconciliation", () => {
+  it("editable comparison ownership survives a stale tab merging comments and stays in the signature", () => {
+    const base = draft("Unchanged original.\n");
+    const local = draft(base.markdown, {
+      materializedReferences: ["reference-10-20-first"],
+    });
+    const incoming = draft(base.markdown, {
+      reviewComments: [comment("c1", "Independent feedback")],
+    });
+    const result = mergeReviewDrafts(base, local, incoming, { server: true });
+    expect(result.status).toBe("merged");
+    expect(result.draft.materializedReferences).toEqual(
+      local.materializedReferences,
+    );
+    expect(result.draft.reviewComments).toEqual(incoming.reviewComments);
+    expect(reviewDraftSignature(local)).not.toBe(reviewDraftSignature(base));
+    expect(
+      reviewDraftSignature({
+        ...local,
+        materializedReferences: [
+          ...(local.materializedReferences ?? []),
+          ...(local.materializedReferences ?? []),
+        ],
+      }),
+    ).toBe(reviewDraftSignature(local));
+    const reopened = mergeReviewDrafts(local, incoming, result.draft, {
+      server: true,
+    });
+    expect(reopened.draft.materializedReferences).toEqual(
+      local.materializedReferences,
+    );
+  });
+
   it.each([
     ["proposal", "Existing {++shared++}{#s1}", "s1"],
     ["comment", "{==Existing==}{>>shared<<}{#c1}", "c1"],

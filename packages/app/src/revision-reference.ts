@@ -22,6 +22,7 @@ import {
   projectAcceptedDocument,
 } from "./revision-projection";
 import { shouldMergeDiffGap } from "./semantic-diff";
+import { reviewState } from "./revision-review-state";
 
 export interface ReferenceChange {
   item: CriticChangeRailItem;
@@ -49,8 +50,8 @@ function groupReferenceChanges(
   changes: ReferenceChange[],
 ): ReferenceChange[] {
   const groups: ReferenceChange[] = [];
-  const decided = new Set<string>(doc.attrs.kept ?? []);
-  const reviewed = doc.attrs.reviewed ?? [];
+  const decided = new Set<string>(reviewState(doc).kept ?? []);
+  const reviewed = reviewState(doc).reviewed ?? [];
   const canMerge = (left: ReferenceChange, right: ReferenceChange) => {
     if (
       left.structural ||
@@ -319,34 +320,39 @@ export function createReferenceComparison(
       ? projection.mapping.invert()
       : null;
     const hasSuggestions = hasPendingSuggestions(current);
-    const mapped = projectedChanges.map((change) => {
-      const start = map?.map(change.from, 1) ?? change.from;
-      const to = map?.map(change.to, -1) ?? change.to;
-      const from = Math.min(start, to);
-      // Bias away from adjacent pending insertions. A deletion at the same
-      // anchor as a pending insertion has no unambiguous place to be restored.
-      let overlapsSuggestion = start > to;
-      if (hasSuggestions && !overlapsSuggestion) {
-        current.nodesBetween(from, to, (node) => {
-          if (pendingMark(node) || node.type.name === "criticChangeBlock")
-            overlapsSuggestion = true;
-        });
-      }
-      return {
-        ...change,
-        from,
-        to,
-        // A decision compares this immutable snapshot against the live doc.
-        // Avoid slicing every changed passage when no decision was made.
-        get expected() {
-          return current.slice(from, to).content;
-        },
-        overlapsSuggestion,
-      };
-    });
+    const materialized = new Set<string>(
+      reviewState(current).materializedReferences ?? [],
+    );
+    const mapped = projectedChanges
+      .filter((change) => !materialized.has(change.item.changeId))
+      .map((change) => {
+        const start = map?.map(change.from, 1) ?? change.from;
+        const to = map?.map(change.to, -1) ?? change.to;
+        const from = Math.min(start, to);
+        // Bias away from adjacent pending insertions. A deletion at the same
+        // anchor as a pending insertion has no unambiguous place to be restored.
+        let overlapsSuggestion = start > to;
+        if (hasSuggestions && !overlapsSuggestion) {
+          current.nodesBetween(from, to, (node) => {
+            if (pendingMark(node) || node.type.name === "criticChangeBlock")
+              overlapsSuggestion = true;
+          });
+        }
+        return {
+          ...change,
+          from,
+          to,
+          // A decision compares this immutable snapshot against the live doc.
+          // Avoid slicing every changed passage when no decision was made.
+          get expected() {
+            return current.slice(from, to).content;
+          },
+          overlapsSuggestion,
+        };
+      });
     const legacyMetadataKept =
-      (current.attrs.kept ?? []).includes("document-metadata") &&
-      (current.attrs.reviewed ?? []).some((entry: ReviewedChange) => {
+      (reviewState(current).kept ?? []).includes("document-metadata") &&
+      (reviewState(current).reviewed ?? []).some((entry: ReviewedChange) => {
         if (
           entry.stale ||
           !entry.metadata ||

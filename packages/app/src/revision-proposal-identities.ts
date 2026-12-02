@@ -1,3 +1,4 @@
+import { reviewState } from "./revision-review-state";
 import { reviewHistoryProposalIds } from "@roughdraft/rfm";
 import type { Node } from "@tiptap/pm/model";
 import type { CriticChangeAttrs } from "./critic-markup";
@@ -29,7 +30,7 @@ export function documentProposalIdentities(
   doc: Node,
   reserveLiteralFrontmatter = false,
 ): Array<Pick<CriticChangeAttrs, "changeId">> {
-  const ids = reviewHistoryProposalIds(doc.attrs.reviewed ?? []);
+  const ids = reviewHistoryProposalIds(reviewState(doc).reviewed ?? []);
   if (reserveLiteralFrontmatter)
     for (const id of literalFrontmatterReviewIds(doc)) ids.add(id);
   doc.descendants((node) => {

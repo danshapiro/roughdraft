@@ -233,6 +233,7 @@ test("accepted download applies the reference proposal to an original working fi
     },
     "rejected",
   );
+  const updatesAfterPreparation = sessionActions.update.mock.calls.length;
   await act(async () => button("revision-download").click());
   await act(async () => button("revision-download-accepted").click());
   expect(downloads).toHaveLength(1);
@@ -240,7 +241,7 @@ test("accepted download applies the reference proposal to an original working fi
     "---\ntitle: Proposed\n---\n\nUse blue.\n\nKeep this paragraph with a suggestion.\n",
   );
   expect(sessionActions.run).not.toHaveBeenCalled();
-  expect(sessionActions.update).not.toHaveBeenCalled();
+  expect(sessionActions.update).toHaveBeenCalledTimes(updatesAfterPreparation);
 });
 
 test("disk download fetches fresh bytes and passes them through unchanged", async () => {

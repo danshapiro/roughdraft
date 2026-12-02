@@ -299,6 +299,8 @@ Capture a saved review with autosave set to none. Its file status and details sa
 
 In Original and Final, verify sibling images actually load through the source file's folder, including when the two inputs contain different images with the same filename. Repeat after switching views and refreshing. Saved and exported Markdown must retain its original relative image paths.
 
+Capture an image while its request is delayed, after a failed request and after it loads. Loading and unavailable states show the image description in a reserved frame; typing elsewhere must preserve the image element and its loaded/error state. Include a real Hugo site-root image whose URL contains the configured `baseURL` prefix, plus an ordinary sibling image. Check phone and unfolded widths; neither image state nor saved Markdown may change just because the viewport changes.
+
 Capture History after refresh, reopening an accepted and rejected passage, a related group of overlapping changes, and the disabled reopening explanation after that passage is edited. Include a long length-changing suggestion with later unrelated edits on both sides. Capture Read after clicking the document and typing: it must remain Read, keep focus in the document and leave the file unchanged.
 
 Reopen decisions from far away in a long document. After History closes, capture the restored passage below the sticky toolbar on desktop, a narrow phone and after unfolding. Include a native suggestion and a YAML-only decision, which returns to its highlighted frontmatter field in the formatted document.
@@ -321,3 +323,7 @@ Capture the toolbar on a coarse-pointer device folded at 390px and unfolded at 8
 Capture pending and saved review status while typing in a small review after a substantial paragraph rewrite without reloading. Keep comments, a pending suggestion and History visible; verify that continued typing stays responsive. Exercise immediate Save, source/outcome switching and folding before the typing queue drains. Include deletion followed by saved Undo/Redo in a CRLF document with noncanonical list markers; exact untouched spelling must survive refresh.
 
 Homepage, format specification and live preview must not subscribe to the retired open-request, review-event or remote-session APIs. The shared preview has no Done Reviewing/Approve handoff controls, watcher polling, completion popover or remote-session banner. Explicit comparison --watch reviews retain the modern Send feedback action.
+
+### Editable comparison proposals and stable typing
+
+Capture an old-file proposal with inline and whole-block green additions and replacements in Edit and Suggest. Rewrite the green text while leaving it pending, refresh, then Keep/Revert and Undo/Redo. Remove an entire pending insertion and verify it stays removed after refresh. Include comments on the proposal, an independent edit to accepted prose, and unchanged file bytes for pending text. During ordinary typing, verify untouched paragraphs and loaded images retain their elements and positions. Repeat at folded-phone, unfolded, and short keyboard-height viewports.

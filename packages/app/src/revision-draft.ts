@@ -55,6 +55,8 @@ export function equalRevisionDraft(
   return Boolean(
     b &&
       a.markdown === b.markdown &&
+      JSON.stringify([...(a.materializedReferences ?? [])].sort()) ===
+        JSON.stringify([...(b.materializedReferences ?? [])].sort()) &&
       (a.cleanMarkdown ?? a.markdown) === (b.cleanMarkdown ?? b.markdown) &&
       Object.keys(a.decisions).length === Object.keys(b.decisions).length &&
       Object.entries(a.decisions).every(

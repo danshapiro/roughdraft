@@ -1,3 +1,4 @@
+import { reviewState, setReviewState } from "./revision-review-state";
 import { renumberReviewDraft } from "@roughdraft/rfm";
 import type { Node } from "@tiptap/pm/model";
 import { isHistoryTransaction } from "@tiptap/pm/history";
@@ -139,8 +140,8 @@ export function remapReviewIdentity(
       }
     }
   });
-  const kept = state.doc.attrs.kept as string[] | undefined;
-  const reviewed = state.doc.attrs.reviewed as
+  const kept = reviewState(state.doc).kept as string[] | undefined;
+  const reviewed = reviewState(state.doc).reviewed as
     | import("./comparison-types").ReviewedChange[]
     | undefined;
   if (kept || reviewed) {
@@ -155,13 +156,13 @@ export function remapReviewIdentity(
       },
       ids,
     );
-    if (kept) tr.setDocAttribute("kept", Object.keys(renamed.decisions));
-    if (reviewed) tr.setDocAttribute("reviewed", renamed.reviewed ?? []);
+    if (kept) setReviewState(tr, "kept", Object.keys(renamed.decisions));
+    if (reviewed) setReviewState(tr, "reviewed", renamed.reviewed ?? []);
   }
-  const metadata = state.doc.attrs
+  const metadata = reviewState(state.doc)
     .sourceMetadata as RevisionSourceMetadata | null;
   if (metadata)
-    tr.setDocAttribute("sourceMetadata", remapMetadata(metadata, rules));
+    setReviewState(tr, "sourceMetadata", remapMetadata(metadata, rules));
   return tr
     .setMeta(identityRemap, { generation, rules })
     .setMeta(explicitReviewEdit, true)
@@ -281,11 +282,11 @@ export function createReviewIdentityPlugin(onBlocked?: () => void) {
           }
         }
       });
-      const metadata = current.doc.attrs
+      const metadata = reviewState(current.doc)
         .sourceMetadata as RevisionSourceMetadata | null;
-      if (metadata && previous.doc.attrs.sourceMetadata !== metadata) {
+      if (metadata && reviewState(previous.doc).sourceMetadata !== metadata) {
         const next = remapMetadata(metadata, rules);
-        if (next !== metadata) tr.setDocAttribute("sourceMetadata", next);
+        if (next !== metadata) setReviewState(tr, "sourceMetadata", next);
       }
       return tr.docChanged
         ? tr

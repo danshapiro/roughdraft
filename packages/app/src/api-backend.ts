@@ -147,8 +147,9 @@ export class ApiBackend implements StorageBackend {
   }
 
   resolveFileUrl(path: string): string | null {
-    const normalized = path.replace(/^\.?\//, "");
-    return this.buildUrl("/api/files", { path: normalized });
+    // The server needs the leading slash to distinguish a site's public root
+    // from a path relative to the Markdown document.
+    return this.buildUrl("/api/files", { path: path.replace(/^\.\//, "") });
   }
 
   async openProject(path: string): Promise<void> {

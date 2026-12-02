@@ -1,3 +1,4 @@
+import { pendingProposalMark } from "./pending-proposal-mark";
 import { closeHistory } from "@tiptap/pm/history";
 import { type EditorState, PluginKey } from "@tiptap/pm/state";
 import type { EditorView } from "@tiptap/pm/view";
@@ -89,6 +90,17 @@ export function finishNativeComposition(
         end.b,
         markType.create({ commentIds: [...ids] }),
       );
+  }
+  const proposalMark = pendingProposalMark(
+    before.doc,
+    before.selection.from,
+    before.selection.to,
+  );
+  if (proposalMark) {
+    const start = before.doc.content.findDiffStart(transaction.doc.content);
+    const end = before.doc.content.findDiffEnd(transaction.doc.content);
+    if (start !== null && end && end.b > start)
+      transaction.addMark(start, end.b, proposalMark);
   }
   view.dispatch(
     transaction.setMeta(compositionCommitKey, {

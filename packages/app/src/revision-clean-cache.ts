@@ -1,3 +1,4 @@
+import { reviewState } from "./revision-review-state";
 import { cleanRoughdraftMarkdown } from "@roughdraft/rfm";
 import type { Node } from "@tiptap/pm/model";
 import { editorStateToCriticMarkdown } from "./critic-markup";
@@ -93,14 +94,14 @@ export function cleanRevisionNode(doc: Node): string {
     ? fragments[0].clean
     : doc.attrs.frontmatterInContent
       ? ""
-      : (doc.attrs.sourceMetadata?.frontmatter ?? "");
+      : (reviewState(doc).sourceMetadata?.frontmatter ?? "");
   const body = fragments
     .slice(hasFrontmatter ? 1 : 0)
     .map((fragment) => fragment.clean)
     .filter((value) => value.trim())
     .map((value) => value.trimEnd())
     .join("\n\n");
-  const metadata = doc.attrs.sourceMetadata;
+  const metadata = reviewState(doc).sourceMetadata;
   const tail = metadata?.endmatter
     ? editorStateToCriticMarkdown({ type: "doc", content: [] }, new Map(), {
         endmatter: metadata.endmatter,
@@ -123,7 +124,7 @@ export function cleanSourceFromNode(
   // and spelling at a pending proposal's whitespace boundary.
   if (!needsSourceProjection(doc.toJSON()))
     return cleanRoughdraftMarkdown(markdown);
-  const metadata = doc.attrs.sourceMetadata;
+  const metadata = reviewState(doc).sourceMetadata;
   const canonical = serializeRevisionNode(
     doc,
     comments,

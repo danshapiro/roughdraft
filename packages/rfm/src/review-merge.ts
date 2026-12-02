@@ -800,8 +800,16 @@ export function mergeReviewDrafts(
         originSignature: item.originSignature ?? reviewDraftSignature(from),
       };
     });
+    const materializedReferences = [
+      ...new Set([
+        ...(base.materializedReferences ?? []),
+        ...(local.materializedReferences ?? []),
+        ...(incoming.materializedReferences ?? []),
+      ]),
+    ];
     const result: SyncDraft = {
       markdown,
+      ...(materializedReferences.length ? { materializedReferences } : {}),
       // Operational disk ancestry follows the side that advanced it. An older
       // page that omits this optional field cannot erase an acknowledged map.
       ...(local.diskOrigin || incoming.diskOrigin || base.diskOrigin

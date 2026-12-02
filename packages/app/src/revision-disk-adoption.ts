@@ -1,3 +1,4 @@
+import { reviewState } from "./revision-review-state";
 import {
   contentSignature,
   extractRoughdraftReviewIndex,
@@ -1117,7 +1118,7 @@ function acceptedSpelling(doc: Node, markdown: string) {
   return cleanRevisionNode(
     doc.type.create(
       {
-        ...doc.attrs,
+        ...reviewState(doc),
         sourceMetadata: { markdown, ...documentMetadata(markdown) },
       },
       doc.content,

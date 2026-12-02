@@ -27,6 +27,7 @@ import {
 } from "./network.js";
 import { resolveUpdateStatus } from "./update-status.js";
 import { staticAssets } from "./static-assets.js";
+import { SiteAssetResolver } from "./site-assets.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const staticDir = path.resolve(__dirname, "../../app/dist");
@@ -927,17 +928,22 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     });
   });
 
+  const siteAssets = new SiteAssetResolver();
   app.get("/api/files", (req, res) => {
     const projectDir = projectDirFromRequest(req, res);
     if (!projectDir) return;
 
     const relativePath =
       typeof req.query.path === "string" ? req.query.path : "";
-    const absolutePath = assetPathWithinRoot(
+    const siteAsset = siteAssets.resolve(
       projectDir,
       relativePath,
       options.assetRoot,
     );
+    const absolutePath =
+      siteAsset === undefined
+        ? assetPathWithinRoot(projectDir, relativePath, options.assetRoot)
+        : siteAsset;
 
     if (!absolutePath || !fs.existsSync(absolutePath)) {
       res.status(404).json({ error: "File not found" });

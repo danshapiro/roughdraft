@@ -1,3 +1,4 @@
+import { reviewState, setReviewState } from "./revision-review-state";
 import { getSchema, type JSONContent } from "@tiptap/core";
 import { type Node, Slice } from "@tiptap/pm/model";
 import { EditorState, Plugin, type Transaction } from "@tiptap/pm/state";
@@ -16,7 +17,7 @@ import {
 } from "./revision-metadata";
 
 export function reviewedChanges(doc: Node): ReviewedChange[] {
-  return doc.attrs.reviewed ?? [];
+  return reviewState(doc).reviewed ?? [];
 }
 
 let migrationSchema: ReturnType<typeof getSchema> | undefined;
@@ -92,7 +93,9 @@ export function reviewedMetadataIncludesFrontmatter(
 
 function matches(doc: Node, change: ReviewedChange) {
   if (change.metadata) {
-    const current = documentMetadata(doc.attrs.sourceMetadata?.markdown ?? "");
+    const current = documentMetadata(
+      reviewState(doc).sourceMetadata?.markdown ?? "",
+    );
     if (change.stale || current.endmatter !== change.metadata.after.endmatter)
       return false;
     if (!reviewedMetadataIncludesFrontmatter(change)) return true;
@@ -219,7 +222,7 @@ export function recordReviewedChange(
       ? [new ReplaceStep(from, to, before.slice(from, end.a)).toJSON()]
       : [];
   const previous = reviewedChanges(before);
-  return transaction.setDocAttribute("reviewed", [
+  return setReviewState(transaction, "reviewed", [
     ...mapReviewedChanges(previous, transaction),
     {
       id: createReviewedChangeId(),
@@ -242,10 +245,10 @@ export function reopenReviewedChange(
   if (change.metadata) {
     const includeFrontmatter = reviewedMetadataIncludesFrontmatter(change);
     const currentMetadata = documentMetadata(
-      state.doc.attrs.sourceMetadata?.markdown ?? "",
+      reviewState(state.doc).sourceMetadata?.markdown ?? "",
     );
     const markdown = withDocumentMetadata(
-      state.doc.attrs.sourceMetadata?.markdown ?? "",
+      reviewState(state.doc).sourceMetadata?.markdown ?? "",
       includeFrontmatter
         ? change.metadata.before
         : {
@@ -268,8 +271,8 @@ export function reopenReviewedChange(
         previousFrontmatter?.nodeSize ?? 0,
         nextFrontmatter ? [nextFrontmatter] : [],
       );
-    transaction.setDocAttribute("sourceMetadata", {
-      ...transaction.doc.attrs.sourceMetadata,
+    setReviewState(transaction, "sourceMetadata", {
+      ...reviewState(transaction.doc).sourceMetadata,
       sourceSpelling: undefined,
       markdown,
       frontmatter: parsed.frontmatter,
@@ -284,12 +287,13 @@ export function reopenReviewedChange(
     changes.filter((item) => item.id !== id),
     transaction,
   );
-  transaction.setDocAttribute("reviewed", remaining);
+  setReviewState(transaction, "reviewed", remaining);
   if (change.keptId || change.keptIds?.length) {
     const restored = new Set([change.keptId, ...(change.keptIds ?? [])]);
-    transaction.setDocAttribute(
+    setReviewState(
+      transaction,
       "kept",
-      (state.doc.attrs.kept ?? []).filter(
+      (reviewState(state.doc).kept ?? []).filter(
         (kept: string) => !restored.has(kept),
       ),
     );
@@ -317,8 +321,12 @@ export function createReviewedChangesPlugin(): Plugin {
           tr.docChanged &&
           (!tr.before.content.eq(tr.doc.content) ||
             !sameMetadata(
-              documentMetadata(tr.before.attrs.sourceMetadata?.markdown ?? ""),
-              documentMetadata(tr.doc.attrs.sourceMetadata?.markdown ?? ""),
+              documentMetadata(
+                reviewState(tr.before).sourceMetadata?.markdown ?? "",
+              ),
+              documentMetadata(
+                reviewState(tr.doc).sourceMetadata?.markdown ?? "",
+              ),
             )),
       );
       if (!contentChanges.length || !reviewedChanges(current.doc).length)
@@ -326,7 +334,7 @@ export function createReviewedChangesPlugin(): Plugin {
       let next = reviewedChanges(previous.doc);
       for (const transaction of contentChanges)
         next = mapReviewedChanges(next, transaction);
-      return current.tr.setDocAttribute("reviewed", next);
+      return setReviewState(current.tr, "reviewed", next);
     },
   });
 }

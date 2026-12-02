@@ -26,6 +26,7 @@ import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import { browserAnchorPath } from "./browser-base-path";
 import { noteId } from "./endnotes";
+import { imagePreviewView } from "./image-preview-view";
 import {
   type MarkdownOptions,
   rawMarkdownBlockAttribute,
@@ -990,6 +991,9 @@ const MarkdownCodeBlock = CodeBlock.extend({
 });
 
 const MarkdownImage = Image.extend({
+  addNodeView() {
+    return ({ node, view }) => imagePreviewView(node, view.dom.ownerDocument);
+  },
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -1317,21 +1321,7 @@ export function markdownPreviewUrlsPlugin(options: MarkdownOptions) {
       },
       nodeViews: {
         image(node, view) {
-          const { dataMarkdownSrc } = node.attrs;
-          const rendered = dataMarkdownSrc
-            ? node.type.create(
-                {
-                  ...node.attrs,
-                  src: renderedMarkdownImageUrl(dataMarkdownSrc, options),
-                },
-                node.content,
-                node.marks,
-              )
-            : node;
-          return renderPreviewView(
-            view.dom.ownerDocument,
-            node.type.spec.toDOM?.(rendered),
-          );
+          return imagePreviewView(node, view.dom.ownerDocument, options);
         },
       },
     },

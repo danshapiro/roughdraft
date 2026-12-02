@@ -85,3 +85,14 @@ New documents require a filename before an editor opens. Explicit creation makes
 Download always asks between all revisions accepted and the file as it currently exists on disk, independently of the visible outcome preview. The accepted outcome uses the existing detached outcome engine. Disk download reads exact current bytes from the bound destination or the review's unique source, without saving the review or applying pending changes. A pure comparison with no selected destination does not silently choose one input. A missing or unavailable disk file is an error, never a fallback to draft text. Copy retains its visible-outcome/clean-working-text behavior.
 
 The old inline `open`/standalone file `watch`, Done Reviewing event handoff, window-open channel and CLI remote-file mirror are retired. Named filename shorthand uses the modern editor. Modern comparison read/watch and saved comparison records remain supported, as do CriticMarkup parsing and inline-format helpers. Integrations must retrieve the original full review URL so saved drafts, comments and decisions are available even when nothing was written to a Markdown file. Deployment proxy and wrapper acceptance must test that read from the actual agent network, not only a browser route.
+
+## Amendment: editing pending comparison text
+
+In an old-file proposal, pending inserted or replacement text is part of the
+editable review model. Typing within that text revises the proposal and keeps it
+pending. The revised wording survives refresh; Keep accepts that wording and
+Revert restores the original passage. Removing the whole insertion removes it
+from the proposal. Direct edits to surrounding accepted text continue to save
+normally, excluding pending proposals. Already-applied changes remain ordinary
+editable file text. The saved review records which frozen comparison passages
+have entered the editable model so earlier wording does not reappear.

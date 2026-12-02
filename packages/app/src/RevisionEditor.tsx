@@ -1,4 +1,9 @@
 import {
+  reviewDocumentJSON,
+  reviewState,
+  setReviewState,
+} from "./revision-review-state";
+import {
   closeHistory,
   isHistoryTransaction,
   redoDepth,
@@ -131,6 +136,7 @@ import {
   useRevisionPreferences,
 } from "./revision-preferences";
 import { prepareRevisionEditorDraft } from "./revision-prepare";
+import { preparePendingCandidateDraft } from "./revision-pending-candidate";
 import {
   containsReviewIdentity,
   resolvePrivateCommentAnchor,
@@ -173,7 +179,7 @@ const referenceDecision = "roughdraftReferenceDecision";
 const noChanges: ReferenceChange[] = [];
 
 function kept(doc: ProseMirrorNode): string[] {
-  return doc.attrs.kept ?? [];
+  return reviewState(doc).kept ?? [];
 }
 
 function rebaseCommentSnapshots(
@@ -267,9 +273,12 @@ function useReference(
           apply: (transaction, previous) =>
             transaction.docChanged &&
             (!transaction.before.content.eq(transaction.doc.content) ||
-              transaction.before.attrs.kept !== transaction.doc.attrs.kept ||
-              transaction.before.attrs.reviewed !==
-                transaction.doc.attrs.reviewed)
+              reviewState(transaction.before).kept !==
+                reviewState(transaction.doc).kept ||
+              reviewState(transaction.before).reviewed !==
+                reviewState(transaction.doc).reviewed ||
+              reviewState(transaction.before).materializedReferences !==
+                reviewState(transaction.doc).materializedReferences)
               ? compare(transaction.doc)
               : previous,
         },
@@ -302,9 +311,10 @@ function useReference(
           return currentKept.length === next.size &&
             currentKept.every((id) => next.has(id))
             ? null
-            : current.tr
-                .setDocAttribute("kept", [...next])
-                .setMeta(explicitReviewEdit, true);
+            : setReviewState(current.tr, "kept", [...next]).setMeta(
+                explicitReviewEdit,
+                true,
+              );
         },
         props: {
           decorations: (state) => {
@@ -449,7 +459,14 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       window.removeEventListener("blur", preserve);
     };
   }, [flush]);
-  const [source] = useState(draft);
+  const [{ original: originalSource, prepared: source }] = useState(() => ({
+    original: draft,
+    prepared: preparePendingCandidateDraft(initial, draft),
+  }));
+  useEffect(() => {
+    if (source !== originalSource) updateDraft(() => source);
+    // These snapshots stay fixed: later user drafts come from the live model.
+  }, [source, originalSource, updateDraft]);
   const [uiDraftStore] = useState(() => new RevisionUiDraftStore());
   const [copyOpen, setCopyOpen] = useState(false);
   const [downloadOpen, setDownloadOpen] = useState(false);
@@ -773,7 +790,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                 canonicalCleanBaseline.current as string,
               ),
           );
-          const metadata = editor.state.doc.attrs.sourceMetadata;
+          const metadata = reviewState(editor.state.doc).sourceMetadata;
           reviewSpelling.current = measureRevision("remote-review-align", () =>
             createSourceSpellingPreserver(
               result.markdown,
@@ -866,7 +883,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           ),
         );
         const publicCurrent = publicRevisionNode(current, privateIds);
-        const sourceMetadata = current.attrs.sourceMetadata;
+        const sourceMetadata = reviewState(current).sourceMetadata;
         const metadataRestored =
           sourceMetadata !== serializedSourceMetadata.current;
         serializedSourceMetadata.current = sourceMetadata;
@@ -1008,7 +1025,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             reviewMarkdown = retained;
         } else {
           exactReview.current = nextMarkdown;
-          const sourceMetadata = current.attrs.sourceMetadata;
+          const sourceMetadata = reviewState(current).sourceMetadata;
           const canonicalReview = serializeRevisionNode(
             current,
             new Map(
@@ -1037,6 +1054,12 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
               kept(current).map((id) => [id, "kept"]),
             ),
             reviewed: reviewedChanges(publicCurrent),
+            ...(reviewState(publicCurrent).materializedReferences?.length
+              ? {
+                  materializedReferences:
+                    reviewState(publicCurrent).materializedReferences,
+                }
+              : {}),
           }),
           { readyToSave: origin !== "source" },
         );
@@ -1070,8 +1093,8 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       const metadata = splitYamlDocumentMetadata(prepared.before.markdown);
       live.view.dispatch(
         closeHistory(
-          live.state.tr.setDocAttribute("sourceMetadata", {
-            ...live.state.doc.attrs.sourceMetadata,
+          setReviewState(live.state.tr, "sourceMetadata", {
+            ...reviewState(live.state.doc).sourceMetadata,
             markdown: prepared.before.markdown,
             sourceSpelling: prepared.before.markdown,
             decisionSpelling: true,
@@ -1107,8 +1130,8 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       );
       if (!completed) return;
       const metadata = splitYamlDocumentMetadata(completed.markdown);
-      transaction.setDocAttribute("sourceMetadata", {
-        ...transaction.doc.attrs.sourceMetadata,
+      setReviewState(transaction, "sourceMetadata", {
+        ...reviewState(transaction.doc).sourceMetadata,
         markdown: completed.markdown,
         sourceSpelling: completed.markdown,
         decisionSpelling: true,
@@ -1158,7 +1181,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       const transaction = !change
         ? live.state.tr
         : leaveAsIs
-          ? live.state.tr.setDocAttribute("kept", [
+          ? setReviewState(live.state.tr, "kept", [
               ...new Set([
                 ...kept(live.state.doc),
                 ...referenceChangeIds(change),
@@ -1263,6 +1286,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       activeChangeId: activeChange,
       decisions,
       reviewed: source.reviewed,
+      materializedReferences: source.materializedReferences,
       sourceUpdateRef,
       remoteUpdateRef,
       uiDraftStore,
@@ -1284,6 +1308,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       decisionsDisabled,
       onMarkdownQueued,
       source.reviewed,
+      source.materializedReferences,
       uiDraftStore,
       draft.cleanMarkdown,
       copyLocked,
@@ -1293,7 +1318,8 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   );
   const editorDoc = editor?.state.doc;
   const workingSource =
-    editorDoc?.attrs.sourceMetadata?.markdown ?? draft.markdown;
+    (editorDoc && reviewState(editorDoc).sourceMetadata?.markdown) ??
+    draft.markdown;
   const workingMetadata = useMemo(
     () => documentMetadata(workingSource),
     [workingSource],
@@ -1331,13 +1357,18 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         view === "accepted" ? "accept" : "reject",
       );
       const metadata =
-        doc.attrs.sourceMetadata ?? criticMarkdownToEditorState(draft.markdown);
+        reviewState(doc).sourceMetadata ??
+        criticMarkdownToEditorState(draft.markdown);
       return {
-        doc: doc.toJSON(),
-        markdown: editorStateToCriticMarkdown(doc.toJSON(), new Map(), {
-          frontmatter: metadata.frontmatter,
-          endmatter: metadata.endmatter,
-        }),
+        doc: reviewDocumentJSON(doc),
+        markdown: editorStateToCriticMarkdown(
+          reviewDocumentJSON(doc),
+          new Map(),
+          {
+            frontmatter: metadata.frontmatter,
+            endmatter: metadata.endmatter,
+          },
+        ),
         error: "",
       };
     } catch (error) {

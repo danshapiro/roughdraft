@@ -1,3 +1,4 @@
+import { reviewState, setReviewState } from "./revision-review-state";
 import { Extension, type JSONContent } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { EditorState } from "@tiptap/pm/state";
@@ -31,7 +32,7 @@ export const RevisionSource = Extension.create({
 });
 
 export function revisionSourceMetadata(doc: ProseMirrorNode) {
-  return doc.attrs.sourceMetadata as RevisionSourceMetadata | null;
+  return reviewState(doc).sourceMetadata as RevisionSourceMetadata | null;
 }
 
 /** TipTap's final typing paragraph is layout furniture after a non-text block. */
@@ -159,9 +160,10 @@ export function replaceRevisionSource(state: EditorState, markdown: string) {
   const cached = parseRemoteRevision(markdown, state);
   const parsed = { ...cached, doc: cached.doc.toJSON() };
   const transaction = replaceRevisionContent(state, cached.doc);
-  transaction.setDocAttribute("sourceMetadata", {
+  setReviewState(transaction, "sourceMetadata", {
     markdown,
-    identityGeneration: state.doc.attrs.sourceMetadata?.identityGeneration ?? 0,
+    identityGeneration:
+      reviewState(state.doc).sourceMetadata?.identityGeneration ?? 0,
     frontmatter: parsed.frontmatter,
     endmatter: parsed.endmatter,
   } satisfies RevisionSourceMetadata);

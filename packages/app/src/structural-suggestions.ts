@@ -1,3 +1,4 @@
+import { reviewState, setReviewState } from "./revision-review-state";
 import { isHistoryTransaction } from "@tiptap/pm/history";
 import type { Fragment, Node } from "@tiptap/pm/model";
 import {
@@ -27,8 +28,8 @@ import { documentProposalIdentities } from "./revision-proposal-identities";
 
 function sameAcceptedDocument(left: Node, right: Node) {
   if (left.type !== right.type || !left.content.eq(right.content)) return false;
-  const leftSource = left.attrs.sourceMetadata?.markdown ?? "";
-  const rightSource = right.attrs.sourceMetadata?.markdown ?? "";
+  const leftSource = reviewState(left).sourceMetadata?.markdown ?? "";
+  const rightSource = reviewState(right).sourceMetadata?.markdown ?? "";
   // Review guards and inverse positions move while a proposal is inserted.
   // The invariant concerns the writable body and document-owned YAML instead.
   return (
@@ -359,11 +360,11 @@ export function structuralSuggestionsPlugin(options: {
         const moves = options.onMerged(mergedIds, changeId);
         if (moves && Object.keys(moves).length) {
           const parents: SuggestionCommentParents = {
-            ...after.doc.attrs.suggestionCommentParents,
+            ...reviewState(after.doc).suggestionCommentParents,
           };
           for (const [id, move] of Object.entries(moves))
             parents[id] = { from: parents[id]?.from ?? move.from, to: move.to };
-          transaction.setDocAttribute("suggestionCommentParents", parents);
+          setReviewState(transaction, "suggestionCommentParents", parents);
         }
         console.info(
           JSON.stringify({

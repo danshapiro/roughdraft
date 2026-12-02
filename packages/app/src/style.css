@@ -530,6 +530,27 @@
     @apply my-4 block h-auto max-w-full rounded-2xl;
   }
 
+  .tiptap .markdown-image-preview {
+    @apply relative my-4 block max-w-full overflow-hidden rounded-2xl;
+  }
+
+  .tiptap .markdown-image-preview img {
+    @apply m-0 h-auto max-w-full;
+  }
+
+  .tiptap .markdown-image-preview:not([data-image-state="loaded"]) img {
+    @apply absolute inset-0 h-full w-full opacity-0;
+  }
+
+  .tiptap .markdown-image-placeholder {
+    @apply absolute inset-0 flex min-h-24 items-center justify-center border border-dashed border-slate-300 bg-slate-50 p-4 text-center text-base text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300;
+    overflow-wrap: anywhere;
+  }
+
+  .tiptap .markdown-image-placeholder[hidden] {
+    display: none;
+  }
+
   .tiptap .tableWrapper {
     @apply my-4 overflow-x-auto rounded-2xl;
   }

@@ -91,6 +91,44 @@ describe("guarded live review reconciliation", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it("persists edited pending proposals and their ownership without putting pending text in the file", async () => {
+    const base = await open();
+    const pending = {
+      ...base.draft,
+      markdown: original.replace(
+        "First paragraph.",
+        "First paragraph. {++Revised candidate wording.++}{#reference-10-20-test}",
+      ),
+      cleanMarkdown: original,
+      materializedReferences: ["reference-10-20-test"],
+    };
+    const response = await api()
+      .post(`/api/comparisons/${base.review.id}/reconcile`)
+      .send(payload(base, pending, "pending-native"));
+    expect(response.status).toBe(200);
+    expect(response.body.status).toBe("committed");
+    expect(response.body.state.draft.materializedReferences).toEqual(
+      pending.materializedReferences,
+    );
+    expect(response.body.state.draft.markdown).toContain(
+      "Revised candidate wording.",
+    );
+    expect(fs.readFileSync(target, "utf8")).toBe(original);
+    host.dispose();
+    host = freshHost();
+    const reopened = await api().get(
+      `/api/comparisons/${base.review.id}/state`,
+    );
+    expect(reopened.status).toBe(200);
+    expect(reopened.body.draft.materializedReferences).toEqual(
+      pending.materializedReferences,
+    );
+    expect(reopened.body.draft.markdown).toContain(
+      "Revised candidate wording.",
+    );
+    expect(reopened.body.draft.cleanMarkdown).toBe(original);
+  });
+
   it("rebases two stale independent saves and replays the exact outcome without another write", async () => {
     const base = await open();
     const route = `/api/comparisons/${base.review.id}/reconcile`;

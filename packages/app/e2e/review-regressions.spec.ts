@@ -1,6 +1,5 @@
 import { expect, test } from "@playwright/test";
 import {
-  appendInCodeEditor,
   codeEditor,
   createMarkdownProject,
   documentSaveStatus,
@@ -24,6 +23,15 @@ test("saves the latest draft after a delayed save response @smoke", async ({
   let writes = 0;
   let completedWrites = 0;
   const revisions: number[] = [];
+  const appendLogicalEdit = async (text: string) => {
+    await codeEditor(page).click();
+    await page.keyboard.press(
+      process.platform === "darwin" ? "Meta+End" : "Control+End",
+    );
+    // Each step supplies one candidate. Per-key host delays must not create
+    // another candidate before the test advances its autosave clock.
+    await page.keyboard.insertText(text);
+  };
   try {
     const filePath = writeProjectFile(
       projectDir,
@@ -63,11 +71,11 @@ test("saves the latest draft after a delayed save response @smoke", async ({
     );
     await expect(codeEditor(page)).toContainText("Original.");
     await page.clock.install();
-    await appendInCodeEditor(page, "\nFirst edit.");
+    await appendLogicalEdit("\nFirst edit.");
     await page.clock.runFor(600);
     await expect.poll(() => writes).toBe(1);
 
-    await appendInCodeEditor(page, "\nSecond edit.");
+    await appendLogicalEdit("\nSecond edit.");
     await page.clock.runFor(600);
     expect(writes).toBe(1);
     releaseFirstResponse();
@@ -85,7 +93,7 @@ test("saves the latest draft after a delayed save response @smoke", async ({
     await expect(codeEditor(page)).toContainText("First edit.");
     await expect(codeEditor(page)).toContainText("Second edit.");
     await setRevisionMode(page, "Edit");
-    await appendInCodeEditor(page, "\nAfter mode change.");
+    await appendLogicalEdit("\nAfter mode change.");
     await page.clock.runFor(600);
     await expect
       .poll(() => readProjectFile(projectDir, "draft.md"))
