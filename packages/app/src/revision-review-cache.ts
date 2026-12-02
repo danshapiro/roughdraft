@@ -10,6 +10,7 @@ import {
   splitYamlDocumentMetadata,
 } from "./markdown";
 import { publicRevisionNode } from "./revision-private-comments";
+import { reviewDocumentJSON, reviewState } from "./revision-review-state";
 
 interface NodeInfo {
   ids: Set<string>;
@@ -25,6 +26,7 @@ interface Skeleton {
   comments: string;
   options: string;
   markdown: string;
+  attrs?: Node["attrs"];
 }
 const skeletons = new WeakMap<object, Skeleton>();
 function info(node: Node): NodeInfo {
@@ -81,6 +83,7 @@ export function serializeRevisionNode(
   }
   const commentKey = JSON.stringify([...comments]);
   const optionKey = JSON.stringify(options ?? {});
+  const attrs = reviewState(doc);
   let cache = skeletons.get(doc.type.schema);
   if (
     !cache ||
@@ -177,18 +180,20 @@ export function serializeRevisionNode(
   cache.placeholders.length = substitutions.length;
   if (
     cache.comments !== commentKey ||
+    cache.attrs !== attrs ||
     cache.options !== optionKey ||
     cache.nodes.length !== skeleton.length ||
     skeleton.some((node, index) => node !== cache.nodes[index])
   ) {
     cache.markdown = editorStateToCriticMarkdown(
-      doc.type.create(doc.attrs, skeleton).toJSON(),
+      doc.type.create(attrs, skeleton).toJSON(),
       comments,
       options,
     );
     cache.nodes = skeleton;
     cache.comments = commentKey;
     cache.options = optionKey;
+    cache.attrs = attrs;
   }
   const metadata = splitYamlDocumentMetadata(cache.markdown);
   let body = metadata.body;
@@ -199,7 +204,11 @@ export function serializeRevisionNode(
       from < 0 ||
       body.indexOf(substitution.token, from + substitution.token.length) >= 0
     )
-      return editorStateToCriticMarkdown(doc.toJSON(), comments, options);
+      return editorStateToCriticMarkdown(
+        reviewDocumentJSON(doc),
+        comments,
+        options,
+      );
     patches.push({
       from,
       to: from + substitution.token.length,

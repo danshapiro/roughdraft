@@ -23,6 +23,8 @@ export interface ComparisonReviewComment extends CriticComment {
 }
 export interface EditorDraft {
   markdown: string;
+  /** Frozen comparison passages represented by editable native proposals. */
+  materializedReferences?: string[];
   cleanMarkdown?: string;
   decisions: Record<string, "kept">;
   reviewed?: ReviewedChange[];

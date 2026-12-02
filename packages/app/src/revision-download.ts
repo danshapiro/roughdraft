@@ -1,3 +1,4 @@
+import { reviewDocumentJSON, reviewState } from "./revision-review-state";
 import type { Node } from "@tiptap/pm/model";
 import { browserPath } from "./browser-base-path";
 import {
@@ -22,12 +23,16 @@ export function acceptedRevisionDownload(
   base: BaseSide,
 ): string {
   const outcome = outcomeDocument(current, reference, base, "accept");
-  const metadata = outcome.attrs.sourceMetadata;
-  const canonical = editorStateToCriticMarkdown(outcome.toJSON(), new Map(), {
-    frontmatter: metadata?.frontmatter,
-    endmatter: metadata?.endmatter,
-  });
-  const source = (base === "old" && reference ? reference : current).attrs
+  const metadata = reviewState(outcome).sourceMetadata;
+  const canonical = editorStateToCriticMarkdown(
+    reviewDocumentJSON(outcome),
+    new Map(),
+    {
+      frontmatter: metadata?.frontmatter,
+      endmatter: metadata?.endmatter,
+    },
+  );
+  const source = reviewState(base === "old" && reference ? reference : current)
     .sourceMetadata?.markdown;
   if (typeof source !== "string") return canonical;
   const parsed = criticMarkdownToEditorState(source, editableMarkdownOptions);

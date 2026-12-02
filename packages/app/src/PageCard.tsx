@@ -1,3 +1,10 @@
+import { pendingProposalMark } from "./pending-proposal-mark";
+import {
+  createReviewStatePlugin,
+  reviewDocumentJSON,
+  reviewState,
+  setReviewState,
+} from "./revision-review-state";
 import { reviewHistoryProposalIds } from "@roughdraft/rfm";
 import { Extension, type JSONContent } from "@tiptap/core";
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history";
@@ -221,6 +228,7 @@ interface EditableReviewSurface {
   disabled?: boolean;
   activeChangeId?: string | null;
   decisions: string[];
+  materializedReferences?: string[];
   reviewed?: ReviewedChange[];
   comments: ReadonlyMap<string, CriticComment>;
   onCommentsChange: (
@@ -249,11 +257,13 @@ const ReviewDecisions = Extension.create({
       types: ["doc"],
       attributes: {
         kept: { default: [], rendered: false },
+        materializedReferences: { default: [], rendered: false },
         reviewed: { default: [], rendered: false },
       },
     },
   ],
   addProseMirrorPlugins: () => [
+    createReviewStatePlugin(),
     createReviewedChangesPlugin(),
     createReviewIdentityPlugin(() =>
       window.dispatchEvent(new Event("roughdraft-history-blocked")),
@@ -1252,6 +1262,8 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
               attrs: {
                 ...parsedContent.doc.attrs,
                 kept: editableReview.decisions,
+                materializedReferences:
+                  editableReview.materializedReferences ?? [],
                 reviewed: hydrateReviewedChanges(
                   parsedContent.doc,
                   editableReview.reviewed ?? [],
@@ -1307,6 +1319,35 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           if (files.length > 0) {
             event.preventDefault();
             void insertFiles(files);
+            return true;
+          }
+
+          const proposalSelection = view.state.selection;
+          const proposalMark = pendingProposalMark(
+            view.state.doc,
+            proposalSelection.from,
+            proposalSelection.to,
+          );
+          if (proposalMark && slice.size) {
+            const tr = view.state.tr.replaceSelection(slice);
+            tr.addMark(
+              tr.mapping.map(proposalSelection.from, -1),
+              tr.selection.to,
+              proposalMark,
+            );
+            const comment = replacementCommentMark(
+              view.state.doc,
+              proposalSelection.from,
+              proposalSelection.to,
+            );
+            if (comment)
+              tr.addMark(
+                tr.mapping.map(proposalSelection.from, -1),
+                tr.selection.to,
+                comment,
+              );
+            event.preventDefault();
+            view.dispatch(tr.setMeta("uiEvent", "paste").scrollIntoView());
             return true;
           }
 
@@ -1448,6 +1489,17 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
         handleTextInput: (view, from, to, text) => {
           if (compositionSessionRef.current || view.composing) return false;
           if (!text) return false;
+          const proposalMark = pendingProposalMark(view.state.doc, from, to);
+          if (proposalMark) {
+            const tr = view.state.tr.replaceWith(
+              from,
+              to,
+              suggestionText(view.state, text, proposalMark, from, to),
+            );
+            tr.setSelection(TextSelection.create(tr.doc, from + text.length));
+            view.dispatch(tr.scrollIntoView());
+            return true;
+          }
           if (interactionModeRef.current !== "suggesting") {
             const mark =
               replacementCommentMark(view.state.doc, from, to) ??
@@ -1792,6 +1844,23 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           return true;
         },
       },
+      onTransaction: (event) => {
+        const {
+          editor: currentEditor,
+          transaction,
+          appendedTransactions,
+        } = event;
+        // TipTap suppresses updates for equal document markup. Review-only
+        // decisions still need the normal persistence and History listeners.
+        if (
+          !transaction.getMeta("preventUpdate") &&
+          [transaction, ...appendedTransactions].some((tr) => tr.docChanged) &&
+          transaction.before.eq(currentEditor.state.doc) &&
+          reviewState(transaction.before) !==
+            reviewState(currentEditor.state.doc)
+        )
+          currentEditor.emit("update", event);
+      },
       onUpdate: ({ editor: currentEditor, transaction }) => {
         if (
           controlledReviewRef.current ||
@@ -1812,7 +1881,8 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           isHistoryTransaction(transaction) &&
           sourceMetadata &&
           sourceMetadata.markdown !== undefined &&
-          before.attrs.sourceMetadata !== after.attrs.sourceMetadata
+          reviewState(before).sourceMetadata !==
+            reviewState(after).sourceMetadata
         ) {
           const nextComments = mergeSourceHistoryComments(
             revisionSourceMetadata(before)?.sourceComments,
@@ -1824,7 +1894,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             endmatter: sourceMetadata.endmatter,
           };
           const canonicalNext = editorStateToCriticMarkdown(
-            after.toJSON(),
+            reviewDocumentJSON(after),
             nextComments,
             options,
           );
@@ -1852,7 +1922,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
               ]),
             );
             const canonicalBefore = editorStateToCriticMarkdown(
-              after.toJSON(),
+              reviewDocumentJSON(after),
               beforeComments,
               options,
             );
@@ -1876,12 +1946,10 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             resolvingSuggestionRef.current = true;
             try {
               currentEditor.view.dispatch(
-                currentEditor.state.tr
-                  .setDocAttribute("sourceMetadata", {
-                    ...sourceMetadata,
-                    markdown,
-                  })
-                  .setMeta("addToHistory", false),
+                setReviewState(currentEditor.state.tr, "sourceMetadata", {
+                  ...sourceMetadata,
+                  markdown,
+                }).setMeta("addToHistory", false),
               );
             } finally {
               resolvingSuggestionRef.current = false;
@@ -1897,13 +1965,14 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
         // other final block. This reading-only normalization must not serialize
         // the source; actual edits still pass through the ordinary save path.
         if (
-          before.eq(after) ||
-          (after.childCount === before.childCount + 1 &&
-            trailing?.type.name === "paragraph" &&
-            trailing.content.size === 0 &&
-            after.content
-              .cut(0, after.content.size - trailing.nodeSize)
-              .eq(before.content))
+          reviewState(before) === reviewState(after) &&
+          (before.eq(after) ||
+            (after.childCount === before.childCount + 1 &&
+              trailing?.type.name === "paragraph" &&
+              trailing.content.size === 0 &&
+              after.content
+                .cut(0, after.content.size - trailing.nodeSize)
+                .eq(before.content)))
         ) {
           refreshCriticChanges();
           return;
@@ -1925,7 +1994,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             );
           }
         } else {
-          emitMarkdownChange(currentEditor.getJSON());
+          emitMarkdownChange(reviewDocumentJSON(currentEditor.state.doc));
         }
         refreshCriticChanges();
       },
@@ -2043,7 +2112,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           );
           editor.view.dispatch(
             closeHistory(
-              editor.state.tr.setDocAttribute("sourceMetadata", {
+              setReviewState(editor.state.tr, "sourceMetadata", {
                 markdown: baseline,
                 sourceSpelling: baseline,
                 frontmatter: baselineMetadata.frontmatter,
@@ -2068,13 +2137,11 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
         setComments(nextComments);
         sourceCommentsRef.current = nextComments;
         editor.view.dispatch(
-          parsed.transaction
-            .setDocAttribute("sourceMetadata", {
-              ...parsed.transaction.doc.attrs.sourceMetadata,
-              sourceSpelling: markdown,
-              sourceComments: [...nextComments.values()],
-            })
-            .setMeta(explicitReviewEdit, true),
+          setReviewState(parsed.transaction, "sourceMetadata", {
+            ...reviewState(parsed.transaction.doc).sourceMetadata,
+            sourceSpelling: markdown,
+            sourceComments: [...nextComments.values()],
+          }).setMeta(explicitReviewEdit, true),
         );
         review.onCommentsChange(nextComments);
         currentMarkdownRef.current = markdown;
@@ -2318,12 +2385,18 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           }
           return null;
         }
-        transaction.setDocAttribute("sourceMetadata", {
-          ...transaction.doc.attrs.sourceMetadata,
+        setReviewState(transaction, "sourceMetadata", {
+          ...reviewState(transaction.doc).sourceMetadata,
           markdown: draft.markdown,
           frontmatter: parsed.frontmatter,
           endmatter: parsed.endmatter,
         });
+        setReviewState(transaction, "materializedReferences", [
+          ...new Set([
+            ...(reviewState(identityState.doc).materializedReferences ?? []),
+            ...(draft.materializedReferences ?? []),
+          ]),
+        ]);
         const localHistory = new Map(
           mapRemoteReviewedChanges(
             reviewedChanges(identityState.doc),
@@ -2420,17 +2493,16 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           : draft.markdown;
         if (source && !source.canApplyUpdate(nextMarkdown))
           return blocked("source-composing");
-        transaction
-          .setDocAttribute("kept", Object.keys(draft.decisions))
-          .setDocAttribute("reviewed", history)
-          .setDocAttribute("sourceMetadata", {
-            markdown: nextMarkdown,
-            frontmatter: parsed.frontmatter,
-            endmatter: parsed.endmatter,
-            sourceSpelling: nextMarkdown,
-            sourceComments: [...nextComments.values()],
-            identityGeneration: reviewIdentityGeneration(identityState),
-          });
+        setReviewState(transaction, "kept", Object.keys(draft.decisions));
+        setReviewState(transaction, "reviewed", history);
+        setReviewState(transaction, "sourceMetadata", {
+          markdown: nextMarkdown,
+          frontmatter: parsed.frontmatter,
+          endmatter: parsed.endmatter,
+          sourceSpelling: nextMarkdown,
+          sourceComments: [...nextComments.values()],
+          identityGeneration: reviewIdentityGeneration(identityState),
+        });
         const canonicalClean = cleanRevisionNode(transaction.doc);
         const sourceClean = options?.forceCleanProjection
           ? measureRevision("accepted-source-projection", () =>
@@ -2480,6 +2552,12 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           ...draft,
           markdown: nextMarkdown,
           cleanMarkdown: sourceClean,
+          ...(reviewState(transaction.doc).materializedReferences?.length
+            ? {
+                materializedReferences: reviewState(transaction.doc)
+                  .materializedReferences,
+              }
+            : {}),
           reviewed: reviewedChanges(
             publicRevisionNode(transaction.doc, nextPrivateIds),
           ),
@@ -2543,7 +2621,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       }),
     );
     let previousParents: SuggestionCommentParents =
-      editor.state.doc.attrs.suggestionCommentParents ?? {};
+      reviewState(editor.state.doc).suggestionCommentParents ?? {};
     const reconcileParents = ({
       transaction,
     }: {
@@ -2551,7 +2629,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     }) => {
       if (!transaction.docChanged) return;
       const nextParents: SuggestionCommentParents =
-        editor.state.doc.attrs.suggestionCommentParents ?? {};
+        reviewState(editor.state.doc).suggestionCommentParents ?? {};
       const previous = previousParents;
       previousParents = nextParents;
       if (transaction.getMeta("preventUpdate")) return;
@@ -2793,7 +2871,10 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     setPendingFocusCommentId(null);
 
     const nextDoc = parsedContent.doc;
-    if (JSON.stringify(editor.getJSON()) !== JSON.stringify(nextDoc)) {
+    if (
+      JSON.stringify(reviewDocumentJSON(editor.state.doc)) !==
+      JSON.stringify(nextDoc)
+    ) {
       editor.commands.setContent(nextDoc, { emitUpdate: false });
     }
 
@@ -3048,7 +3129,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     });
 
     currentEditor.chain().focus().setCriticChange(change).run();
-    emitMarkdownChange(currentEditor.getJSON());
+    emitMarkdownChange(reviewDocumentJSON(currentEditor.state.doc));
     refreshCriticChanges();
   }, [emitMarkdownChange, refreshCriticChanges]);
 
@@ -3097,7 +3178,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
         .run();
       setSelectedChangeId(change.changeId);
       setDraftSuggestion(null);
-      emitMarkdownChange(currentEditor.getJSON());
+      emitMarkdownChange(reviewDocumentJSON(currentEditor.state.doc));
       refreshCriticChanges();
       return;
     }
@@ -3128,7 +3209,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       .run();
     setSelectedChangeId(change.changeId);
     setDraftSuggestion(null);
-    emitMarkdownChange(currentEditor.getJSON());
+    emitMarkdownChange(reviewDocumentJSON(currentEditor.state.doc));
     refreshCriticChanges();
   }, [draftSuggestion, emitMarkdownChange, refreshCriticChanges]);
 
@@ -3326,7 +3407,10 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             splitYamlDocumentMetadata(resolvedSource).endmatter;
           onMarkdownChange(resolvedSource);
         } else {
-          emitMarkdownChange(currentEditor.getJSON(), nextComments);
+          emitMarkdownChange(
+            reviewDocumentJSON(currentEditor.state.doc),
+            nextComments,
+          );
         }
         setSelectedChangeId((id) => (id && resolvedIds.has(id) ? null : id));
         setHoveredChangeId((id) => (id && resolvedIds.has(id) ? null : id));
@@ -3498,7 +3582,10 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       setNewCommentDraftIds((current) =>
         current.filter((commentId) => !deletedIds.has(commentId)),
       );
-      emitMarkdownChange(currentEditor.getJSON(), nextComments);
+      emitMarkdownChange(
+        reviewDocumentJSON(currentEditor.state.doc),
+        nextComments,
+      );
       requestAnimationFrame(() => {
         measureLayout();
       });

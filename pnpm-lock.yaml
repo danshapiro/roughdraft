@@ -20,6 +20,9 @@ importers:
       express:
         specifier: ^5.1.0
         version: 5.2.1
+      smol-toml:
+        specifier: 1.6.1
+        version: 1.6.1
     devDependencies:
       '@biomejs/biome':
         specifier: ^2.4.12
@@ -218,6 +221,9 @@ importers:
       express:
         specifier: ^5.1.0
         version: 5.2.1
+      smol-toml:
+        specifier: 1.6.1
+        version: 1.6.1
     devDependencies:
       '@types/compression':
         specifier: ^1.8.1

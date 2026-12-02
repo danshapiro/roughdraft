@@ -1575,9 +1575,15 @@ function serializeCriticChangeElement(
       change.changeId,
     )
   ) {
-    const replacement = literalReplacement
+    let replacement = literalReplacement
       ? literalReplacement(nextElement)
       : service.turndown(nextElement).trim();
+    if (!block && !literalReplacement) {
+      const text = nextElement.textContent ?? "";
+      replacement = replacement
+        ? `${/^\s*/.exec(text)?.[0] ?? ""}${replacement}${/\s*$/.exec(text)?.[0] ?? ""}`
+        : text;
+    }
     return `{~~${body}~>${payload(replacement)}~~}${metadata}${commentBlocks}`;
   }
 
@@ -1599,10 +1605,27 @@ function addCriticChangeRule(
   literalBlocks?: Map<string, string>,
   literalBlockPrefix = "roughdraftyamlpayload",
 ) {
-  service.addRule("criticChange", {
-    filter: (node) =>
-      node.nodeName === "SPAN" &&
-      (node as HTMLElement).hasAttribute("data-critic-change-kind"),
+  const isChangeSpan = (node: HTMLElement) =>
+    node.nodeName === "SPAN" && node.hasAttribute("data-critic-change-kind");
+  const preserveChangeWhitespace = (node: HTMLElement) => {
+    // Spaces inside a proposal are pending too. Turndown normally moves
+    // flanking whitespace outside inline replacements, changing acceptance.
+    const whitespace = (
+      node as HTMLElement & {
+        flankingWhitespace?: { leading: string; trailing: string };
+      }
+    ).flankingWhitespace;
+    if (whitespace) {
+      whitespace.leading = "";
+      whitespace.trailing = "";
+    }
+  };
+  const changeRule: TurndownService.Rule = {
+    filter: (node) => {
+      if (!isChangeSpan(node)) return false;
+      preserveChangeWhitespace(node);
+      return true;
+    },
     replacement(content, node) {
       const element = node as HTMLElement;
       const block = element.closest<HTMLElement>("[data-critic-block]");
@@ -1623,7 +1646,18 @@ function addCriticChangeRule(
         encodedCodeComments,
       );
     },
-  });
+  };
+  service.addRule("criticChange", changeRule);
+  const selectRule = service.rules.forNode.bind(service.rules);
+  service.rules.forNode = (node) => {
+    // Turndown chooses its blank rule before consulting custom filters.
+    // A pending separator must retain its identity and acceptance boundary.
+    if (isChangeSpan(node) && !node.textContent?.trim()) {
+      preserveChangeWhitespace(node);
+      return changeRule;
+    }
+    return selectRule(node);
+  };
   service.addRule("criticBlockChange", {
     filter: (node) =>
       node.nodeName === "DIV" &&

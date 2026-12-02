@@ -1231,6 +1231,8 @@ export class RevisionSessionController {
     this.unsubscribeUi?.();
     this.unsubscribeUi = null;
     if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.autosaveDueAt = 0;
     this.autosaveRequested = false;
     if (this.heartbeat) clearInterval(this.heartbeat);
     if (this.publicationTimer) clearTimeout(this.publicationTimer);

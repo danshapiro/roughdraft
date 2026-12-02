@@ -98,6 +98,8 @@ export interface ReviewedChange {
 }
 export interface EditorDraft {
   markdown: string;
+  /** Frozen comparison passages represented by editable native proposals. */
+  materializedReferences?: string[];
   cleanMarkdown?: string;
   decisions: Record<string, "kept">;
   reviewed?: ReviewedChange[];
@@ -536,6 +538,16 @@ function draftField(body: Record<string, unknown>): EditorDraft {
   if (entries.some(([key, value]) => !key || value !== "kept"))
     throw new ComparisonError(400, "decisions must map change IDs to kept");
   const reviewed = reviewedField(body.reviewed);
+  const materializedReferences = body.materializedReferences;
+  if (
+    materializedReferences !== undefined &&
+    (!Array.isArray(materializedReferences) ||
+      materializedReferences.some((id) => typeof id !== "string" || !id))
+  )
+    throw new ComparisonError(
+      400,
+      "Materialized references must be change IDs",
+    );
   let diskOrigin: SyncDraft["diskOrigin"];
   if (body.diskOrigin !== undefined) {
     const origin = objectBody(body.diskOrigin);
@@ -564,6 +576,13 @@ function draftField(body: Record<string, unknown>): EditorDraft {
     ...(cleanMarkdown !== undefined ? { cleanMarkdown } : {}),
     decisions: Object.fromEntries(entries.map(([id]) => [id, "kept"] as const)),
     ...(reviewed !== undefined ? { reviewed } : {}),
+    ...(Array.isArray(materializedReferences)
+      ? {
+          materializedReferences: [
+            ...new Set(materializedReferences as string[]),
+          ],
+        }
+      : {}),
     ...(diskOrigin ? { diskOrigin } : {}),
   };
 }

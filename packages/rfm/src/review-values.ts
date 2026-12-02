@@ -45,6 +45,13 @@ function normalizedDraft(draft: SyncDraft) {
     markdown: draft.markdown,
     cleanMarkdown: draft.cleanMarkdown ?? draft.markdown,
     decisions: draft.decisions,
+    ...(draft.materializedReferences?.length
+      ? {
+          materializedReferences: [
+            ...new Set(draft.materializedReferences),
+          ].sort(),
+        }
+      : {}),
     reviewComments: draft.reviewComments.map(normalizedReviewComment),
     reviewed: (draft.reviewed ?? []).map((change) => ({
       ...change,

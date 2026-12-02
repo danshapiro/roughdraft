@@ -1,6 +1,6 @@
 import { cleanRoughdraftMarkdown } from "@roughdraft/rfm";
 import { getSchema, type JSONContent } from "@tiptap/core";
-import { type Change, diffChars, diffWordsWithSpace } from "diff";
+import { type Change, diffChars, diffLines, diffWordsWithSpace } from "diff";
 import {
   criticMarkdownToEditorState,
   editorStateToCriticMarkdown,
@@ -133,6 +133,7 @@ export function cleanRevisionSourceMarkdown(markdown: string): string {
 export function createSourceSpellingPreserver(
   original: string,
   before: string,
+  strategy: "characters" | "lines" = "characters",
 ): (after: string) => string | null {
   if (before === original) return (after) => after;
   // An edit-distance cap alone can still spend seconds on a short rewrite.
@@ -157,7 +158,10 @@ export function createSourceSpellingPreserver(
     !original.replaceAll("\r\n", "").includes("\n");
   return (after) => {
     if (before === after) return original;
-    let changes = diffChars(before, after, budget);
+    let changes =
+      strategy === "lines"
+        ? diffLines(before, after, budget)
+        : diffChars(before, after, budget);
     if (!changes) {
       // Broad prose rewrites are cheap to align as words even when comparing
       // every character is expensive. Keep distant edits separate so an

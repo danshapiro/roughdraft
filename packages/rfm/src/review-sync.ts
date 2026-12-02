@@ -43,6 +43,8 @@ export interface OutdatedSuggestion {
 }
 export interface SyncDraft {
   markdown: string;
+  /** Frozen comparison passages represented by editable native proposals. */
+  materializedReferences?: string[];
   cleanMarkdown?: string;
   decisions: Record<string, "kept">;
   reviewed?: SyncHistory[];

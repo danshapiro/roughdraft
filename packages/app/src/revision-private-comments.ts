@@ -1,4 +1,5 @@
 import type { Node } from "@tiptap/pm/model";
+import { reviewState } from "./revision-review-state";
 
 const cache = new WeakMap<Node, { signature: string; node: Node }>();
 
@@ -41,7 +42,7 @@ export function publicRevisionNode(
   const strip = (node: Node): Node => {
     const old = cache.get(node);
     if (old?.signature === signature) return old.node;
-    let attrs = node.attrs;
+    let attrs = node.type.name === "doc" ? reviewState(node) : node.attrs;
     if (
       Array.isArray(attrs.commentIds) &&
       attrs.commentIds.some((id: string) => privateIds.has(id))

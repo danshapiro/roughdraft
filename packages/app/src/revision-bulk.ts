@@ -1,3 +1,4 @@
+import { reviewState, setReviewState } from "./revision-review-state";
 import type { Node } from "@tiptap/pm/model";
 import { EditorState, type Transaction } from "@tiptap/pm/state";
 import { ReplaceStep } from "@tiptap/pm/transform";
@@ -64,7 +65,9 @@ export function decideReviewChanges(
   scope: "all" | "metadata" = "all",
 ): Transaction {
   const tr = state.tr;
-  const ignored = new Set<string>(record ? (state.doc.attrs.kept ?? []) : []);
+  const ignored = new Set<string>(
+    record ? (reviewState(state.doc).kept ?? []) : [],
+  );
   const natives =
     scope === "metadata" ? [] : [...suggestionPositions(state.doc).keys()];
   const initialReferences =
@@ -105,9 +108,9 @@ export function decideReviewChanges(
   for (const change of refs) {
     if ((decision === "accept") === (base === "new")) {
       if (record)
-        tr.setDocAttribute("kept", [
+        setReviewState(tr, "kept", [
           ...new Set([
-            ...(tr.doc.attrs.kept ?? []),
+            ...(reviewState(tr.doc).kept ?? []),
             ...referenceChangeIds(change),
           ]),
         ]);
@@ -121,8 +124,9 @@ export function decideReviewChanges(
     }
   }
   if (decision === "accept") nativeDecisions();
-  const source = state.doc.attrs.sourceMetadata?.markdown;
-  const otherSource = reference?.attrs.sourceMetadata?.markdown;
+  const source = reviewState(state.doc).sourceMetadata?.markdown;
+  const otherSource =
+    reference && reviewState(reference).sourceMetadata?.markdown;
   const beforeMetadata = documentMetadata(source ?? "");
   const otherMetadata = documentMetadata(otherSource ?? "");
   const frontmatterInContent = Boolean(
@@ -147,16 +151,16 @@ export function decideReviewChanges(
   if (metadataPending) {
     const markdown = withDocumentMetadata(source, afterMetadata);
     const parsed = criticMarkdownToEditorState(markdown);
-    tr.setDocAttribute("sourceMetadata", {
-      ...tr.doc.attrs.sourceMetadata,
+    setReviewState(tr, "sourceMetadata", {
+      ...reviewState(tr.doc).sourceMetadata,
       sourceSpelling: undefined,
       markdown,
       frontmatter: parsed.frontmatter,
       endmatter: parsed.endmatter,
     });
     if (record && sameMetadata(beforeMetadata, afterMetadata))
-      tr.setDocAttribute("kept", [
-        ...new Set([...(tr.doc.attrs.kept ?? []), "document-metadata"]),
+      setReviewState(tr, "kept", [
+        ...new Set([...(reviewState(tr.doc).kept ?? []), "document-metadata"]),
       ]);
   }
   if (!record) return tr;
@@ -228,5 +232,5 @@ export function decideReviewChanges(
       keptId: "document-metadata",
       metadata: { before: beforeMetadata, after: afterMetadata },
     });
-  return tr.setDocAttribute("reviewed", [...previous, ...reviewed]);
+  return setReviewState(tr, "reviewed", [...previous, ...reviewed]);
 }
