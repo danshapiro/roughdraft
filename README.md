@@ -292,6 +292,10 @@ ROUGHDRAFT_DEV_WRAPPER_NAME
 ROUGHDRAFT_DEV_WRAPPER_PATH
 ROUGHDRAFT_DEV_WRAPPER_REPO_ROOT
 ```
+## Markdown format
+
+Roughdraft uses **CommonMark with GitHub Flavored Markdown (GFM)** extensions (tables, task lists, strikethrough, fenced code blocks, and autolinks), plus **YAML frontmatter** (`---`), **endnotes** (`[^name]` references with `[^name]: definition`), and **Roughdraft Flavored Markdown (CriticMarkup)** for inline review annotations. Always put a blank line between prose paragraphs—a single newline stays inside the same paragraph (use two trailing spaces or a trailing `\` only for an explicit line break inside a paragraph).
+
 ## Roughdraft-flavored CriticMarkup
 Roughdraft uses [CriticMarkup](https://criticmarkup.com) as the readable review layer inside normal Markdown files. It supports the standard markers for comments, highlights, insertions, deletions, and substitutions:
 

@@ -31,6 +31,8 @@ The full URL returns to the original server even when your working directory cha
 
 Use `--watch` on a modern editor command or `roughdraft comparison "FULL_REVIEW_URL" --watch` only when an integration explicitly needs a Send feedback button and a blocking completion result. For ordinary reviews, return immediately and read saved feedback by its full URL when the user returns to chat.
 
+Roughdraft uses **CommonMark with GitHub Flavored Markdown (GFM)** extensions (tables, task lists, strikethrough, fenced code blocks, and autolinks), plus **YAML frontmatter** (`---`), **endnotes** (`[^name]` references with `[^name]: definition`), and **Roughdraft Flavored Markdown (CriticMarkup)** for inline review annotations. Always separate prose paragraphs with a blank line—a single newline stays in the same paragraph (use two trailing spaces or a trailing `\` only for an explicit line break inside a paragraph).
+
 Existing Markdown files may contain inline CriticMarkup feedback. Preserve that feedback when reading or editing the file. The editor's saved draft, comments, suggestions, and decisions are available through `roughdraft comparison "FULL_REVIEW_URL" --read --json`; read that saved review even when the source also contains inline feedback.
 
 Use Roughdraft-flavored CriticMarkup when reading or writing inline review feedback in Markdown. The base markers are:

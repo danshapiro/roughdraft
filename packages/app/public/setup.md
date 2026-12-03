@@ -4,6 +4,8 @@ You are setting yourself up to use Roughdraft, a local Markdown review tool.
 
 Roughdraft lets you open one named Markdown file from disk in a local browser editor so the user can read, edit, comment, and suggest changes. It edits one Markdown document at a time, with optional before/after comparison and saved feedback. Choose a filename and create the file before opening a new document from the CLI.
 
+Roughdraft uses **CommonMark with GitHub Flavored Markdown (GFM)** extensions (tables, task lists, strikethrough, fenced code blocks, and autolinks), plus **YAML frontmatter** (`---`), **endnotes** (`[^name]` references with `[^name]: definition`), and **Roughdraft Flavored Markdown (CriticMarkup)** for inline review annotations. Always put a blank line between prose paragraphs—a single newline stays in the same paragraph (use two trailing spaces or a trailing `\` only for an explicit line break inside a paragraph).
+
 ## Check Installation
 
 Check whether Roughdraft is available:

@@ -665,6 +665,13 @@ function printHelp(log: (message: string) => void) {
   log('  roughdraft comparison "FULL_REVIEW_URL" --read --json');
   log("  roughdraft status --json");
   log("");
+  log(
+    "Markdown format: CommonMark + GFM (tables, task lists, strikethrough, fenced code, autolinks), YAML frontmatter, [^note] endnotes, and CriticMarkup.",
+  );
+  log(
+    "Separate prose paragraphs with a blank line (a single newline stays in the same paragraph).",
+  );
+  log("");
   log(`Agent setup: ${AGENT_SETUP_URL}`);
   log("Use `roughdraft help agent` for a copyable setup prompt.");
 }
