@@ -313,15 +313,27 @@ function readableState(
   state: SyncState<ComparisonReviewData>,
 ): SyncState<ComparisonReviewData> {
   const disk = state.disk;
-  if (disk?.availability !== "unobservable" || disk.text === null) return state;
-  const changed = disk.text !== state.review.savedText;
+  if (
+    !disk ||
+    (disk.availability !== "unobservable" &&
+      disk.observation !== "unobservable")
+  )
+    return state;
   return {
     ...state,
-    disk: { ...disk, availability: "available", observation: "unobservable" },
+    disk: {
+      ...disk,
+      availability:
+        disk.availability !== "available" &&
+        disk.availability !== "unobservable"
+          ? disk.availability
+          : state.review.destinationPath || disk.text === null
+            ? "unobservable"
+            : "available",
+      observation: "unobservable",
+    },
     review: {
       ...state.review,
-      targetChanged: changed,
-      liveSourceChanged: !state.review.destinationPath && changed,
       fileObservationWarning: disk.message,
     },
   };
@@ -419,6 +431,7 @@ export class RevisionSessionController {
   private privateRecoveryFailed = false;
   private sharedRecoveryFailed = false;
   private claimedPredecessors = new Map<string, string>();
+  private privatePredecessor: { key: string; raw: string } | null = null;
   private orphanRecords = new Map<
     string,
     { raw: string; record: BrowserRecovery }
@@ -594,7 +607,6 @@ export class RevisionSessionController {
     try {
       const pointer = `roughdraft-page:${id}`;
       const previous = this.tabStorage?.getItem(pointer);
-      this.tabStorage?.setItem(pointer, this.pageId);
       if (!previous) return null;
       const key = `roughdraft-draft:${id}:${previous}`;
       const raw = this.tabStorage?.getItem(key) ?? this.storage?.getItem(key);
@@ -615,7 +627,9 @@ export class RevisionSessionController {
             shared.generation <= record.generation))
       )
         this.claimedPredecessors.set(key, sharedRaw);
-      this.tabStorage?.removeItem(key); // Only this tab's private predecessor copy.
+      // A speculative React initializer may never mount. Claim recovery only
+      // after this controller has stored its own copy, not while constructing it.
+      if (raw) this.privatePredecessor = { key, raw };
       return record;
     } catch {
       return null;
@@ -774,6 +788,20 @@ export class RevisionSessionController {
         this.privateRecoveryRecord = record;
       }
       stored = Boolean(this.tabStorage);
+      if (stored) {
+        this.tabStorage?.setItem(
+          `roughdraft-page:${this.snapshot.session.id}`,
+          this.pageId,
+        );
+        const previous = this.privatePredecessor;
+        if (
+          record &&
+          previous &&
+          this.tabStorage?.getItem(previous.key) === previous.raw
+        )
+          this.tabStorage.removeItem(previous.key);
+        if (record) this.privatePredecessor = null;
+      }
       this.privateRecoveryFailed = !stored;
     } catch {
       /* The durable server checkpoint remains available. */

@@ -80,7 +80,7 @@ export interface SyncDisk {
     | "unreadable"
     | "retargeted"
     | "unobservable";
-  /** Observation limitations do not prevent guarded reads or writes. */
+  /** Bytes can remain readable while file writes pause because replacements cannot be observed. */
   observation?: "unobservable";
   message?: string;
 }

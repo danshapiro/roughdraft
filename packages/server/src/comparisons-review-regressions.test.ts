@@ -36,6 +36,7 @@ async function open(autosave = "none", unobservable = false) {
     homeDir: root,
     comparisonsDir: path.join(root, "comparisons"),
     staticDirPath: root,
+    allowFileBindMountWrites: true,
     ...(watchers ? { watchers } : {}),
   });
   const opened = await request(host.app)
@@ -53,10 +54,24 @@ function api() {
   return request(host.app);
 }
 
-test("an unobservable mounted file remains writable through fresh guards without reporting unchanged bytes as drift", async () => {
+test("an unobservable mounted file rejects file writes while retaining the edited draft and feedback in recovery", async () => {
   const state = await open(target, true);
   expect(state.disk?.message).toMatch(/mounted file/i);
   const changed = original.replace("original", "edited");
+  const draft = {
+    ...state.draft,
+    markdown: changed,
+    cleanMarkdown: changed,
+    reviewComments: [
+      {
+        id: "mounted-comment",
+        changeId: "document",
+        content: "Keep this feedback while synchronization is paused.",
+        createdAt: "2026-12-02T23:00:00.000Z",
+      },
+    ],
+  };
+  const before = fs.statSync(target);
   const saved = await api()
     .post(`/api/comparisons/${state.review.id}/reconcile`)
     .send({
@@ -68,16 +83,43 @@ test("an unobservable mounted file remains writable through fresh guards without
       baseRevision: state.revision,
       baseSignature: state.signature,
       base: state.draft,
-      draft: { ...state.draft, markdown: changed, cleanMarkdown: changed },
+      draft,
       expectedDisk: state.disk,
       localGeneration: 1,
       reason: "sync",
       writeFile: true,
     });
   expect(saved.status).toBe(200);
-  expect(saved.body.status).toBe("committed");
-  expect(fs.readFileSync(target, "utf8")).toBe(changed);
+  expect(fs.readFileSync(target, "utf8")).toBe(original);
+  expect(fs.statSync(target).ino).toBe(before.ino);
+  expect(saved.body.status).toBe("incoming-changed");
+  expect(saved.body.state.review.savedText).toBe(original);
   expect(state.review.targetChanged).toBe(false);
+
+  const uiDrafts = {
+    comments: {
+      reply: { value: "Unfinished reply", original: "", editing: true },
+    },
+  };
+  const checkpoint = await api()
+    .post(`/api/comparisons/${state.review.id}/checkpoint`)
+    .send({
+      pageInstanceId: "mounted-page",
+      recoveryId: "mounted-file-pause",
+      conflictId: "unobservable-source",
+      generation: 1,
+      workingDraft: draft,
+      uiDrafts,
+      reason: "The original file cannot be observed reliably.",
+    });
+  expect(checkpoint.status).toBe(200);
+  const retained = await api().get(
+    `/api/comparisons/${state.review.id}/checkpoints/${checkpoint.body.checkpointId}`,
+  );
+  expect(retained.status).toBe(200);
+  expect(retained.body.workingDraft).toMatchObject(draft);
+  expect(retained.body.uiDrafts).toEqual(uiDrafts);
+  expect(fs.readFileSync(target, "utf8")).toBe(original);
 });
 
 test("the review endpoint used by CLI read reports autosave-none live source drift without rewriting the saved review", async () => {
@@ -92,6 +134,87 @@ test("the review endpoint used by CLI read reports autosave-none live source dri
   expect(fs.readFileSync(target, "utf8")).toBe(changed);
   expect(read.body.targetChanged).toBe(true);
   expect(read.body.liveSourceChanged).toBe(true);
+});
+
+test("legacy save and Markdown PUT cannot bypass the mounted-file pause", async () => {
+  const state = await open(target, true);
+  const changed = original.replace("original", "unsafe legacy edit");
+  const saved = await api()
+    .post(`/api/comparisons/${state.review.id}/save`)
+    .send({
+      revision: state.revision,
+      markdown: changed,
+      cleanMarkdown: changed,
+      decisions: {},
+    });
+  expect(saved.status).toBe(409);
+  const put = await api()
+    .put("/api/markdown-file")
+    .query({ projectPath: root, path: "practice.md" })
+    .send({ content: changed });
+  expect(put.status).toBe(409);
+  expect(put.body.observation).toBe("unobservable");
+  const pagePut = await api()
+    .put("/api/pages/practice")
+    .query({ projectPath: root })
+    .send({ content: changed });
+  expect(pagePut.status).toBe(409);
+  expect(fs.readFileSync(target, "utf8")).toBe(original);
+});
+
+test("legacy apply refuses an unobservable target without losing review choices", async () => {
+  await open(target, true);
+  const after = path.join(root, "candidate.md");
+  fs.writeFileSync(after, original.replace("original", "proposed"));
+  const opened = await api().post("/api/comparisons").send({
+    mode: "proposal",
+    targetPath: target,
+    afterPath: after,
+  });
+  expect(opened.status).toBe(201);
+  const review = opened.body as Comparison;
+  const choices = await api()
+    .post(`/api/comparisons/${review.id}/decisions`)
+    .send({
+      revision: review.revision,
+      decisions: review.segments
+        .filter((segment) => segment.kind === "change")
+        .map((segment) => ({ id: segment.id, decision: "after" })),
+    });
+  expect(choices.status).toBe(200);
+  const refused = await api()
+    .post(`/api/comparisons/${review.id}/apply`)
+    .send({ revision: choices.body.revision });
+  expect(refused.status).toBe(409);
+  expect(fs.readFileSync(target, "utf8")).toBe(original);
+  const retained = await api().get(`/api/comparisons/${review.id}`);
+  expect(retained.body.segments).toEqual(choices.body.segments);
+});
+
+test("refusing an unobservable autosave binding has a terminal replayable result", async () => {
+  const state = await open("none", true);
+  const body = {
+    operationId: "unobservable-binding",
+    pageInstanceId: "binding-page",
+    operationSequence: 1,
+    operationContext: state.operationContext,
+    expectedPath: null,
+    expectedVersion: state.disk?.version,
+    path: target,
+  };
+  const route = `/api/comparisons/${state.review.id}/binding`;
+  const rejected = await api().post(route).send(body);
+  expect(rejected.status).toBe(200);
+  expect(rejected.body.status).toBe("rejected");
+  expect(rejected.body.state.review.destinationPath).toBeNull();
+  const recorded = await api().get(
+    `/api/comparisons/operations/${body.operationId}`,
+  );
+  expect(recorded.status).toBe(200);
+  expect(recorded.body.status).toBe("rejected");
+  const replay = await api().post(route).send(body);
+  expect(replay.body.status).toBe("rejected");
+  expect(fs.readFileSync(target, "utf8")).toBe(original);
 });
 
 test("evolving automatic wait recovery stays bounded while retaining the entry and latest draft with unfinished feedback", async () => {

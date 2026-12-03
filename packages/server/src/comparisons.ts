@@ -255,7 +255,11 @@ function preparedVersion(
 }
 function log(event: string, fields: Record<string, unknown> = {}): void {
   const severity =
-    event === "error" ? "error" : event === "conflict" ? "warn" : "info";
+    event === "error"
+      ? "error"
+      : event === "conflict" || event === "file-write-paused"
+        ? "warn"
+        : "info";
   logServerEvent("server/comparisons", event, fields, severity);
   console.info(
     JSON.stringify({
@@ -1830,6 +1834,22 @@ export class ComparisonStore {
           status: "binding-changed",
           state: this.state(id, review, freshDisk),
         });
+      if (request.writeFile && freshDisk?.observation === "unobservable") {
+        const checkpoint = this.checkpoint(id, {
+          pageInstanceId: operation.pageInstanceId,
+          generation: request.localGeneration,
+          conflictId: "unobservable-file",
+          workingDraft: submitted,
+          reason: freshDisk.message ?? "File synchronization is unavailable.",
+        });
+        log("file-write-paused", { id, path: bound, reason: "unobservable" });
+        return reject({
+          status: "incoming-changed",
+          state: this.state(id, review, freshDisk),
+          checkpointId: checkpoint.checkpointId,
+          message: freshDisk.message,
+        });
+      }
       const recreate = request.reason === "recreate";
       if (
         recreate &&
@@ -3235,6 +3255,16 @@ export class ComparisonStore {
           status: "incoming-changed",
           state: this.state(id, review),
         });
+      try {
+        this.assertObservableDestination(selected.path);
+      } catch (error) {
+        if (!(error instanceof ComparisonError)) throw error;
+        return reject({
+          status: "rejected",
+          state: this.state(id, review),
+          message: error.message,
+        });
+      }
       const working = review.draft ?? {
         markdown: review.afterText,
         decisions: {},
@@ -3271,6 +3301,15 @@ export class ComparisonStore {
   }
   private inspectDestination(filename: string) {
     return inspectDestination(filename, this.options.documentRoot);
+  }
+  private assertObservableDestination(filename: string): void {
+    const snapshot = this.watchers.get(filename);
+    if (snapshot.availability !== "unobservable") return;
+    log("file-write-paused", { path: filename, reason: "unobservable" });
+    throw new ComparisonError(
+      409,
+      snapshot.error ?? "File synchronization is unavailable.",
+    );
   }
   private sourceSnapshot(filename: string): FileSnapshot {
     if (!this.options.documentRoot) return snapshot(filename);
@@ -4526,6 +4565,7 @@ export class ComparisonStore {
     baseVersion?: BaseVersion,
     active?: { operation: SyncOperation; record: OperationRecord<Comparison> },
   ): StoredComparison {
+    this.assertObservableDestination(resolved);
     const pageInstanceId = `legacy-${review.id}`;
     const previous = review.operationOutcomes?.[pageInstanceId];
     const operation: SyncOperation = active?.operation ?? {
@@ -4797,6 +4837,7 @@ export class ComparisonStore {
       completedAt: new Date().toISOString(),
     };
     if (completion.fileWritten) {
+      this.assertObservableDestination(current.path);
       review.pendingApply = { outputHash: hash(output), completion };
       this.save(review);
       // The intent is durable before publication. Preserve it on failure:

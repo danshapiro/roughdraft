@@ -402,6 +402,20 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   const fetchImpl = options.fetchImpl ?? fetch;
   const allowLocalFiles = options.allowLocalFiles !== false;
   const watchers = options.watchers ?? new DocumentWatcherRegistry();
+  const observableFileWrite = (filename: string, res: Response): boolean => {
+    const snapshot = watchers.get(filename);
+    if (snapshot.availability !== "unobservable") return true;
+    logServerEvent(
+      "server",
+      "file-write-paused",
+      { path: filename, reason: "unobservable" },
+      "warn",
+    );
+    res
+      .status(409)
+      .json({ error: snapshot.error, observation: "unobservable" });
+    return false;
+  };
   const instanceId = crypto.randomUUID();
   const publicUrl = configuredPublicUrl(
     options.publicUrl !== undefined
@@ -721,6 +735,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       return;
     }
     const { content } = req.body as { content: string };
+    if (!observableFileWrite(filePath, res)) return;
     atomicWrite(filePath, content, {
       allowBusyFallback: options.allowFileBindMountWrites,
     });
@@ -760,6 +775,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     }
 
     try {
+      if (!observableFileWrite(absolutePath, res)) return;
       atomicWrite(absolutePath, content, {
         allowBusyFallback: options.allowFileBindMountWrites,
         beforePublish: () => {

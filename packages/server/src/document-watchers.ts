@@ -555,7 +555,7 @@ export class DocumentWatcherRegistry {
         ...(unobservable
           ? {
               error:
-                "External changes cannot be observed for this mounted file",
+                "Outside replacements cannot be detected for this mounted file. File saving is paused; your draft is preserved.",
             }
           : {}),
         generation: 0,

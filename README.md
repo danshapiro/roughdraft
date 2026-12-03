@@ -56,7 +56,7 @@ New documents require a filename. **New document** asks for it before creating a
 
 An agent's file edits and another tab's saved feedback appear in the open review without refreshing. Your selection, reading position and unfinished typing stay in place. Saved comments remain available when their quoted passage changes; a suggestion that no longer fits stays as feedback for the agent. A direct `edit FILE --autosave none` can follow the source without writing to it. Comparisons keep their original version references.
 
-For `edit FILE --autosave none`, `comparison "FULL_REVIEW_URL" --read --json` reports `targetChanged` and `liveSourceChanged` when the source has changed since the saved review. The returned draft is the saved feedback; read the current source file too before making further edits. A file mounted individually may not reveal changes made by its host. Roughdraft shows that limitation while allowing saves with the usual file checks.
+For `edit FILE --autosave none`, `comparison "FULL_REVIEW_URL" --read --json` reports `targetChanged` and `liveSourceChanged` when the source has changed since the saved review. The returned draft is the saved feedback; read the current source file too before making further edits. If Roughdraft cannot reliably detect outside replacements of a shared file, it pauses file saving and preserves your draft in recovery. You can keep editing, retry, or save a separate copy.
 
 If both sides changed the same passage or review item, saving pauses while you keep editing. **Compare changes** shows your version and the latest version before you choose:
 

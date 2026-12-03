@@ -165,6 +165,36 @@ test("a duplicated tab inherits private work once, then each tab reloads only it
   expect(duplicateReload.controller.readDraft().reviewComments).toEqual([]);
 });
 
+test("a discarded controller construction cannot consume the next mounted controller's reload recovery", () => {
+  const shared = new MemoryStorage();
+  const tab = new MemoryStorage();
+  const original = page("original", shared, tab);
+  edit(original, "Preserved paused typing.\n", "Unfinished paused reply");
+  original.controller.stop();
+  const recoveryKey = "roughdraft-draft:recovery-isolation:original";
+  const originalRecovery = tab.getItem(recoveryKey);
+  expect(originalRecovery).not.toBeNull();
+
+  // React StrictMode may discard an initializer's controller without mounting
+  // it or running its effects. Only the second construction becomes the page.
+  const discarded = new RevisionSessionController(review, saved, {
+    id: () => "discarded-initializer",
+    storage: shared,
+    tabStorage: tab,
+    request: async () => null,
+  });
+  controllers.push(discarded);
+  const mounted = page("mounted-initializer", shared, tab);
+
+  expect(mounted.controller.readDraft().markdown).toBe(
+    "Preserved paused typing.\n",
+  );
+  expect(mounted.drafts.getSnapshot().comments.c1.value).toBe(
+    "Unfinished paused reply",
+  );
+  expect(mounted.controller.readDraft().reviewComments).toEqual([]);
+});
+
 test("a new tab leaves live private work alone, offers it after its owner goes quiet, and retains an explicit restore over reload", async () => {
   const shared = new MemoryStorage();
   const original = page("original", shared, new MemoryStorage());

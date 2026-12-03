@@ -96,3 +96,19 @@ from the proposal. Direct edits to surrounding accepted text continue to save
 normally, excluding pending proposals. Already-applied changes remain ordinary
 editable file text. The saved review records which frozen comparison passages
 have entered the editable model so earlier wording does not reappear.
+
+## Amendment: mounted-file observation
+
+An individually mounted file can remain attached to an obsolete filesystem
+object after its host replaces the original path. Readable bytes and unchanged
+versions inside that mount cannot authorize writing the original file. Unified
+autosave pauses and preserves drafts and unfinished feedback in recovery when
+replacement observation is unavailable. The server also rejects file-write
+requests from older clients, including legacy save and apply routes. A separate
+copy may be saved to an observable destination. Observation failure is distinct
+from content drift and must not claim that unchanged text changed on disk.
+
+Installations should expose an appropriate containing directory for documents
+that must follow replacement. Do not broaden access to a folder containing
+credentials merely to make an isolated file writable. This change does not add
+a host file-access helper or change the existing live merge algorithm.
