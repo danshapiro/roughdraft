@@ -3,7 +3,7 @@ import {
   reviewDraftSignature,
   type SyncState,
 } from "@roughdraft/rfm";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { ComparisonReviewData } from "./comparison-types";
 import {
   type RevisionDraft,
@@ -14,13 +14,26 @@ vi.mock("./revision-live-transport", () => ({
   subscribeReviewChanges: () => () => {},
 }));
 let controller: RevisionSessionController | undefined;
+beforeEach(() => {
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+});
 afterEach(() => {
   controller?.stop();
   controller = undefined;
   vi.useRealTimers();
 });
 
-test("a file whose outside changes are unobservable still sends its edits through guarded autosave", async () => {
+test.each([
+  { encoding: "unobservable", autosave: true },
+  { encoding: "observation-only", autosave: true },
+  { encoding: "unobservable", autosave: false },
+  { encoding: "observation-only", autosave: false },
+  { encoding: "retargeted", autosave: false },
+])("a mounted source ($encoding, autosave=$autosave) preserves feedback without unsafe file writes", async ({
+  encoding,
+  autosave,
+}) => {
   vi.useFakeTimers();
   const original: RevisionDraft = {
     markdown: "Mounted source.\n",
@@ -46,9 +59,10 @@ test("a file whose outside changes are unobservable still sends its edits throug
       completion: null,
       targetChanged: false,
       editor: "unified",
-      autosave: "/mounted.md",
+      autosave: autosave ? "/mounted.md" : "none",
       handoff: "chat",
-      destinationPath: "/mounted.md",
+      destinationPath: autosave ? "/mounted.md" : null,
+      liveSourcePath: "/mounted.md",
       savedPath: "/mounted.md",
       savedText: original.markdown,
       draft: original,
@@ -67,18 +81,41 @@ test("a file whose outside changes are unobservable still sends its edits throug
       version: "initial",
       hash: "initial",
       text: original.markdown,
-      availability: "unobservable",
+      availability:
+        encoding === "unobservable"
+          ? "unobservable"
+          : encoding === "retargeted"
+            ? "retargeted"
+            : "available",
+      ...(encoding !== "unobservable"
+        ? { observation: "unobservable" as const }
+        : {}),
       message: "External changes cannot be observed for this mounted file",
     },
   };
   const writes: ReconcileRequest[] = [];
+  const checkpoints: Array<{
+    workingDraft: RevisionDraft;
+    uiDrafts: Record<string, unknown>;
+  }> = [];
+  const uiDrafts = {
+    comments: {
+      c1: {
+        value: "An unfinished mounted-file reply",
+        original: "",
+        editing: true,
+      },
+    },
+  };
   controller = new RevisionSessionController(state.review, original, {
     storage: window.localStorage,
     tabStorage: window.sessionStorage,
     request: async <T>(path: string, body?: object): Promise<T | null> => {
       if (!body) return structuredClone(state) as T;
-      if (path.endsWith("/checkpoint"))
+      if (path.endsWith("/checkpoint")) {
+        checkpoints.push(structuredClone(body) as (typeof checkpoints)[number]);
         return { checkpointId: "recovery" } as T;
+      }
       if (!path.endsWith("/reconcile")) throw new Error(`Unexpected ${path}`);
       const request = body as ReconcileRequest;
       writes.push(request);
@@ -93,13 +130,19 @@ test("a file whose outside changes are unobservable still sends its edits throug
           ...state.review,
           revision: 2,
           draft: request.draft,
-          savedText: request.draft.cleanMarkdown,
+          savedText: request.writeFile
+            ? request.draft.cleanMarkdown
+            : state.review.savedText,
         },
         disk: {
           ...state.disk,
-          version: "saved",
-          hash: "saved",
-          text: request.draft.cleanMarkdown ?? request.draft.markdown,
+          ...(request.writeFile
+            ? {
+                version: "saved",
+                hash: "saved",
+                text: request.draft.cleanMarkdown ?? request.draft.markdown,
+              }
+            : {}),
         },
       };
       return { status: "committed", state: structuredClone(state) } as T;
@@ -111,7 +154,7 @@ test("a file whose outside changes are unobservable still sends its edits throug
       cleanMarkdown: value.cleanMarkdown ?? value.markdown,
     }),
     adopt: () => null,
-    readUiDrafts: () => ({}),
+    readUiDrafts: () => uiDrafts,
     restoreUiDrafts: () => {},
   });
   controller.start();
@@ -121,14 +164,23 @@ test("a file whose outside changes are unobservable still sends its edits throug
     markdown: "Edited mounted source.\n",
     cleanMarkdown: "Edited mounted source.\n",
   }));
-  expect(await controller.flush()).toBe(true);
-  expect(writes).toHaveLength(1);
-  expect(writes[0].writeFile).toBe(true);
-  expect(writes[0].expectedDisk).toMatchObject({
-    path: "/mounted.md",
-    version: "initial",
-    hash: "initial",
-  });
-  expect(state.review.savedText).toBe("Edited mounted source.\n");
-  expect(controller.getSnapshot().writePaused).toBe(false);
+  const flushed = await controller.flush();
+  const paused = autosave || encoding === "retargeted";
+  expect(writes.filter((request) => request.writeFile)).toHaveLength(0);
+  expect(flushed).toBe(!paused);
+  expect(controller.readDraft().markdown).toBe("Edited mounted source.\n");
+  expect(state.review.savedText).toBe(original.markdown);
+  expect(state.disk?.text).toBe(original.markdown);
+  expect(controller.getSnapshot().writePaused).toBe(paused);
+  if (!paused) {
+    expect(state.review.draft?.markdown).toBe("Edited mounted source.\n");
+    expect(controller.getSnapshot().conflict).toBeNull();
+    return;
+  }
+  expect(controller.getSnapshot().conflict?.message).toMatch(/mounted file/i);
+  expect(controller.getSnapshot().conflict?.checkpointSaved).toBe(true);
+  expect(checkpoints.at(-1)?.workingDraft.markdown).toBe(
+    "Edited mounted source.\n",
+  );
+  expect(checkpoints.at(-1)?.uiDrafts).toEqual(uiDrafts);
 });
