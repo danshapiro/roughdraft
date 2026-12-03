@@ -47,6 +47,7 @@ const KNOWN_COMMANDS = [
   "help",
   "agent-setup",
   "criticmarkup",
+  "source-service",
 ] as const;
 
 export interface RoughdraftServerState {
@@ -646,6 +647,9 @@ function printHelp(log: (message: string) => void) {
   log("  start              Start or reuse the background server");
   log("  status             Show server status");
   log("  stop               Stop the managed background server");
+  log(
+    "  source-service --config CONFIG    Serve authorized originals over a private local socket",
+  );
   log("  mcp                Start the experimental stdio MCP server");
   log("  doctor [path]      Diagnose setup or validate Markdown");
   log("  help agent         Print the agent setup prompt");
@@ -1674,6 +1678,17 @@ async function runCliInternal(
     if (command === "open" || command === "watch") {
       deps.error(retiredCommandMessage(command));
       return USAGE_ERROR;
+    }
+    if (command === "source-service") {
+      if (parsed.global.help || rest.includes("--help")) {
+        deps.log("roughdraft source-service --config /absolute/config.json");
+        return 0;
+      }
+      const { runSourceFileServiceCli } = await import(
+        "./source-file-service-cli.js"
+      );
+      await runSourceFileServiceCli(rest);
+      return 0;
     }
 
     if (parsed.global.help) {
