@@ -42,3 +42,7 @@ Unified review commands accept an explicit `--server URL`. This selects an exist
 The status response identifies each running app instance, advertises file-comparison capability, and optionally supplies a trusted canonical public address. A public frontend may proxy another local API address, but a successful review handoff must verify the saved review and its server through the final public address. A display-only public-address override cannot establish that relationship.
 
 The repository's `pnpm preview` owns preparation and retention of development review runtimes through `devservers`. Runtimes and review documents are preserved outside disposable worktrees. Connecting to or keeping such a preview does not authorize production installation or service changes.
+
+## Durable original-file access amendment
+
+Configured source-host file access is separate from CLI process discovery and from the retired transient remote-document sessions described above. A supervised service owns access to authorized original paths over a private Unix socket; the CLI can exit immediately after opening a persisted review. The backend retains review state and publication intents, while the source retains bounded operation outcomes needed to resolve interrupted publications. Neither changes the process state file into a document database. The retired remote-document endpoints remain unavailable.

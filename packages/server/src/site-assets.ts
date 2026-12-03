@@ -12,11 +12,25 @@ function contains(root: string, target: string): boolean {
   );
 }
 
-function existingFile(root: string, filename: string): string | null {
+function existingFile(
+  root: string,
+  filename: string,
+  beforeAccess?: (filename: string) => void,
+): string | null {
   if (!contains(root, filename)) return null;
+  beforeAccess?.(root);
+  beforeAccess?.(filename);
+  let realRoot: string;
+  let realFile: string;
   try {
-    const realRoot = fs.realpathSync(root);
-    const realFile = fs.realpathSync(filename);
+    realRoot = fs.realpathSync(root);
+    realFile = fs.realpathSync(filename);
+  } catch {
+    return null;
+  }
+  beforeAccess?.(realRoot);
+  beforeAccess?.(realFile);
+  try {
     return contains(realRoot, realFile) && fs.statSync(realFile).isFile()
       ? realFile
       : null;
@@ -33,6 +47,7 @@ interface SiteConfig {
 
 /** Recognize an explicit Hugo site without walking beyond its checkout or mount. */
 export class SiteAssetResolver {
+  constructor(private readonly beforeAccess?: (filename: string) => void) {}
   private configs = new Map<
     string,
     { signature: string; value: SiteConfig | null }
@@ -41,13 +56,18 @@ export class SiteAssetResolver {
   private config(directory: string): SiteConfig | null | undefined {
     for (const filename of ["hugo.toml", "hugo.json"]) {
       const full = path.join(directory, filename);
+      this.beforeAccess?.(full);
       let stat: fs.Stats;
       try {
         stat = fs.statSync(full);
       } catch {
         continue;
       }
-      if (!existingFile(directory, full) || stat.size > 256 * 1024) return null;
+      if (
+        !existingFile(directory, full, this.beforeAccess) ||
+        stat.size > 256 * 1024
+      )
+        return null;
       const signature = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
       const cached = this.configs.get(full);
       if (cached?.signature === signature) return cached.value;
@@ -109,15 +129,23 @@ export class SiteAssetResolver {
     if (!source.startsWith("/") || source.startsWith("//")) return undefined;
     const boundary = assetRoot ? path.resolve(assetRoot) : null;
     if (boundary) {
+      this.beforeAccess?.(boundary);
+      this.beforeAccess?.(projectDir);
+      let realBoundary: string;
+      let realProject: string;
       try {
-        if (
-          !contains(boundary, projectDir) ||
-          !contains(fs.realpathSync(boundary), fs.realpathSync(projectDir))
-        )
-          return null;
+        realBoundary = fs.realpathSync(boundary);
+        realProject = fs.realpathSync(projectDir);
       } catch {
         return null;
       }
+      this.beforeAccess?.(realBoundary);
+      this.beforeAccess?.(realProject);
+      if (
+        !contains(boundary, projectDir) ||
+        !contains(realBoundary, realProject)
+      )
+        return null;
     }
     let pathname: string;
     try {
@@ -146,8 +174,8 @@ export class SiteAssetResolver {
           const allowedRoot = boundary ?? config.root;
           if (!contains(allowedRoot, staticRoot)) continue;
           const candidate = path.resolve(staticRoot, relative);
-          const file = existingFile(allowedRoot, candidate);
-          if (file && existingFile(staticRoot, candidate)) {
+          const file = existingFile(allowedRoot, candidate, this.beforeAccess);
+          if (file && existingFile(staticRoot, candidate, this.beforeAccess)) {
             logServerEvent("assets", "site-asset-resolved", {
               config: "hugo",
               sitePrefix: config.prefix,
@@ -157,8 +185,10 @@ export class SiteAssetResolver {
         }
         return null;
       }
-      if (directory === boundary || fs.existsSync(path.join(directory, ".git")))
-        return undefined;
+      if (directory === boundary) return undefined;
+      const gitDirectory = path.join(directory, ".git");
+      this.beforeAccess?.(gitDirectory);
+      if (fs.existsSync(gitDirectory)) return undefined;
       const parent = path.dirname(directory);
       if (parent === directory || (boundary && !contains(boundary, parent)))
         return undefined;

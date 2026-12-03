@@ -28,6 +28,12 @@ import {
 import { resolveUpdateStatus } from "./update-status.js";
 import { staticAssets } from "./static-assets.js";
 import { SiteAssetResolver } from "./site-assets.js";
+import {
+  RoutedFileAccess,
+  type RoutedSourceConnection,
+  validateSourceConnections,
+} from "./file-access.js";
+import { SourceFileRequestError } from "./source-file-client.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const staticDir = path.resolve(__dirname, "../../app/dist");
@@ -87,6 +93,8 @@ interface CreateAppOptions {
   processStateDir?: string;
   displayName?: string;
   watchers?: DocumentWatcherRegistry;
+  fileAccess?: RoutedFileAccess;
+  sourceFiles?: RoutedSourceConnection[];
 }
 
 interface CreateAppResult {
@@ -401,7 +409,13 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   const staticDirPath = options.staticDirPath ?? staticDir;
   const fetchImpl = options.fetchImpl ?? fetch;
   const allowLocalFiles = options.allowLocalFiles !== false;
-  const watchers = options.watchers ?? new DocumentWatcherRegistry();
+  const fileAccess =
+    options.fileAccess ??
+    (options.sourceFiles !== undefined
+      ? new RoutedFileAccess(options.sourceFiles)
+      : undefined);
+  const watchers =
+    options.watchers ?? new DocumentWatcherRegistry({ fileAccess });
   const observableFileWrite = (filename: string, res: Response): boolean => {
     const snapshot = watchers.get(filename);
     if (snapshot.availability !== "unobservable") return true;
@@ -538,9 +552,236 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
           (publicUrl ? new URL(publicUrl).hostname : undefined),
         browserBasePath: options.browserBasePath,
         watchers,
+        fileAccess,
       },
     ),
   );
+
+  app.get("/api/source-files/inspect", async (req, res) => {
+    const filename = typeof req.query.path === "string" ? req.query.path : "";
+    if (!filename || !path.isAbsolute(filename)) {
+      res.status(400).json({ error: "An absolute file path is required" });
+      return;
+    }
+    if (!fileAccess?.manages(filename)) {
+      res.json({ managed: false });
+      return;
+    }
+    await fileAccess.refresh([filename]);
+    res.json({
+      managed: true,
+      source: fileAccess.sourceFor(filename),
+      snapshot: fileAccess.inspect(filename),
+    });
+  });
+  app.use("/api", (req, res, next) => {
+    if (
+      !fileAccess ||
+      !/^\/(?:pages(?:\/|$)|markdown-file(?:\/|$)|review-index$|directories$|fs\/list$|file-tree$|project\/(?:open|create)$|files$|assets$)/.test(
+        req.path,
+      )
+    ) {
+      next();
+      return;
+    }
+    const fields = [req.query, req.body ?? {}];
+    for (const fieldsFrom of fields)
+      for (const key of ["path", "absolutePath", "projectPath"])
+        if (
+          fieldsFrom[key] !== undefined &&
+          typeof fieldsFrom[key] !== "string"
+        ) {
+          res.status(400).json({ error: `${key} must be a string` });
+          return;
+        }
+    const values = (key: string) =>
+      fields
+        .map((fieldsFrom) => fieldsFrom[key] as string | undefined)
+        .filter(
+          (value): value is string =>
+            typeof value === "string" && value.length > 0,
+        );
+    const projects = values("projectPath").map((value) =>
+      path.resolve(value.trim()),
+    );
+    const requestedPaths = values("path");
+    const absolutePaths = values("absolutePath").map((value) =>
+      path.resolve(value),
+    );
+    const project = projects[0] ?? "";
+    const requested = requestedPaths[0] ?? "";
+    const candidate =
+      requested && fileAccess.manages(requested)
+        ? path.resolve(requested)
+        : project
+          ? ensureProjectPath(project, requested)
+          : null;
+    const containsPath = (directory: string, filename: string) => {
+      const relative = path.relative(directory, filename);
+      return (
+        relative === "" ||
+        (relative !== ".." &&
+          !relative.startsWith(`..${path.sep}`) &&
+          !path.isAbsolute(relative))
+      );
+    };
+    // Native enumeration or site-asset lookup must not walk through a routed
+    // descendant and silently use its obsolete mounted representation.
+    const mappings = fileAccess
+      .connections()
+      .flatMap((connection) => connection.mappings);
+    const intersectsMapping = (filename: string, descendants: boolean) =>
+      fileAccess.manages(filename) ||
+      (descendants &&
+        mappings.some((mapping) => containsPath(filename, mapping.localPath)));
+    const intersectsSource = (filename: string, descendants: boolean) => {
+      if (intersectsMapping(filename, descendants)) return true;
+      // A native alias may lead back into a routed mount. Resolve the nearest
+      // existing ancestor too, so creation through an alias cannot bypass routing.
+      const missing: string[] = [];
+      let current = filename;
+      while (true) {
+        try {
+          return intersectsMapping(
+            path.resolve(fs.realpathSync(current), ...missing),
+            descendants,
+          );
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+          const parent = path.dirname(current);
+          if (parent === current) return false;
+          missing.unshift(path.basename(current));
+          current = parent;
+        }
+      }
+    };
+    const targets = [...projects, ...absolutePaths];
+    const directoryRoots = [
+      "/pages",
+      "/file-tree",
+      "/directories",
+      "/fs/list",
+      "/project/open",
+      "/project/create",
+    ].includes(req.path)
+      ? [...projects]
+      : [];
+    const standaloneDirectory = [
+      "/directories",
+      "/fs/list",
+      "/project/open",
+      "/project/create",
+    ].includes(req.path);
+    for (const filename of requestedPaths) {
+      if (standaloneDirectory) {
+        const resolved = path.resolve(
+          req.path.startsWith("/project/") ? filename.trim() : filename,
+        );
+        directoryRoots.push(resolved);
+      } else if (path.isAbsolute(filename))
+        targets.push(path.resolve(filename));
+      for (const base of projects) {
+        const relative = ensureProjectPath(base, filename);
+        if (relative) targets.push(relative);
+      }
+    }
+    if (/^\/pages\//.test(req.path)) {
+      let id: string;
+      try {
+        id = decodeURIComponent(req.path.slice("/pages/".length));
+      } catch {
+        res.status(400).json({ error: "Invalid page ID" });
+        return;
+      }
+      for (const base of projects) {
+        const target = pageFilePathFromId(base, id);
+        if (target) targets.push(target);
+      }
+    }
+    if (req.path === "/assets")
+      for (const base of projects)
+        directoryRoots.push(path.join(base, ".roughdraft-assets"));
+    if (
+      ["/directories", "/fs/list"].includes(req.path) &&
+      !requestedPaths.length
+    )
+      directoryRoots.push(homeDir);
+    if (
+      !targets.some((filename) => intersectsSource(filename, false)) &&
+      !directoryRoots.some((filename) => intersectsSource(filename, true))
+    ) {
+      next();
+      return;
+    }
+    const refuse = () => {
+      logServerEvent(
+        "server/file-access",
+        "native-operation-refused",
+        {
+          method: req.method,
+          route: req.path,
+        },
+        "warn",
+      );
+      res.status(409).json({
+        error:
+          "This file-source operation is unavailable here. Use the unified document editor; no mounted copy was read or changed.",
+      });
+    };
+    const unambiguous =
+      new Set(projects).size <= 1 &&
+      new Set(requestedPaths).size <= 1 &&
+      absolutePaths.every((filename) => filename === candidate);
+    if (
+      (req.path === "/markdown-file" || req.path === "/files") &&
+      req.method === "GET" &&
+      candidate &&
+      fileAccess.manages(candidate) &&
+      unambiguous
+    ) {
+      void (async () => {
+        if (req.path === "/files") {
+          const value = await fileAccess.readBytes(candidate);
+          res.type(path.extname(candidate)).send(value.content);
+          return;
+        }
+        if (!candidate.toLowerCase().endsWith(".md")) {
+          res.status(404).json({ error: "Markdown file not found" });
+          return;
+        }
+        await fileAccess.refresh([candidate]);
+        const snapshot = fileAccess.inspect(candidate);
+        if (
+          !snapshot.exists ||
+          snapshot.text === null ||
+          snapshot.availability !== "available"
+        ) {
+          res.status(snapshot.availability === "missing" ? 404 : 503).json({
+            error: snapshot.error ?? "The original file is unavailable.",
+          });
+          return;
+        }
+        res.json({
+          id: requested,
+          path: requested,
+          title: titleFromContent(snapshot.text, path.basename(candidate)),
+          content: snapshot.text,
+          version: snapshot.version,
+        });
+      })().catch((error) =>
+        res
+          .status(error instanceof SourceFileRequestError ? error.status : 503)
+          .json({
+            error:
+              error instanceof Error
+                ? error.message
+                : "The original file source is unavailable.",
+          }),
+      );
+      return;
+    }
+    refuse();
+  });
 
   function requestedProjectPath(req: Request): string | null {
     const queryPath =
@@ -612,6 +853,33 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     if (!projectDir) return;
 
     const ids = listMdFiles(projectDir);
+    // Unlike directory trees, this legacy aggregate follows Markdown symlinks.
+    // Check every target before reading any page contents.
+    if (
+      fileAccess &&
+      ids.some((id) => {
+        const filename = path.join(projectDir, `${id}.md`);
+        return (
+          fileAccess.manages(filename) ||
+          fileAccess.manages(fs.realpathSync(filename))
+        );
+      })
+    ) {
+      logServerEvent(
+        "server/file-access",
+        "native-operation-refused",
+        {
+          method: req.method,
+          route: req.path,
+        },
+        "warn",
+      );
+      res.status(409).json({
+        error:
+          "This page listing includes a file source. No mounted copy was read.",
+      });
+      return;
+    }
     const pages = ids.map((id) => {
       const content = fs.readFileSync(
         path.join(projectDir, `${id}.md`),
@@ -944,18 +1212,44 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     });
   });
 
-  const siteAssets = new SiteAssetResolver();
+  const siteAssets = new SiteAssetResolver((filename) => {
+    if (fileAccess?.manages(filename))
+      throw new SourceFileRequestError(
+        "Site URL resolution is unavailable for this file source. No mounted copy was read.",
+        {
+          code: "SOURCE_SITE_LOOKUP_UNAVAILABLE",
+          status: 409,
+          transport: false,
+        },
+      );
+  });
   app.get("/api/files", (req, res) => {
     const projectDir = projectDirFromRequest(req, res);
     if (!projectDir) return;
 
     const relativePath =
       typeof req.query.path === "string" ? req.query.path : "";
-    const siteAsset = siteAssets.resolve(
-      projectDir,
-      relativePath,
-      options.assetRoot,
-    );
+    let siteAsset: string | null | undefined;
+    try {
+      siteAsset = siteAssets.resolve(
+        projectDir,
+        relativePath,
+        options.assetRoot,
+      );
+    } catch (error) {
+      if (!(error instanceof SourceFileRequestError)) throw error;
+      logServerEvent(
+        "server/file-access",
+        "native-site-lookup-refused",
+        {
+          method: req.method,
+          route: req.path,
+        },
+        "warn",
+      );
+      res.status(error.status).json({ error: error.message });
+      return;
+    }
     const absolutePath =
       siteAsset === undefined
         ? assetPathWithinRoot(projectDir, relativePath, options.assetRoot)
@@ -1043,11 +1337,28 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     port,
     dispose: () => {
       if (!options.watchers) watchers.close();
+      if (!options.fileAccess) fileAccess?.stop();
     },
   };
 }
 
 export const ROUGHDRAFT_TOKEN_ENV = "ROUGHDRAFT_TOKEN";
+
+export function loadSourceFilesConfig(
+  filename: string,
+): RoutedSourceConnection[] {
+  let value: unknown;
+  try {
+    value = JSON.parse(fs.readFileSync(filename, "utf8"));
+  } catch {
+    throw new Error("The file source configuration could not be read as JSON");
+  }
+  if (!value || typeof value !== "object" || !("sources" in value))
+    throw new Error(
+      "The file source configuration must contain a sources array",
+    );
+  return validateSourceConnections(value.sources);
+}
 
 export async function createServer(
   port = ROUGHDRAFT_DEFAULT_PORT,
@@ -1071,6 +1382,9 @@ export async function createServer(
   const { app } = createApp({
     port,
     projectDir,
+    sourceFiles: process.env.ROUGHDRAFT_FILE_SOURCES
+      ? loadSourceFilesConfig(process.env.ROUGHDRAFT_FILE_SOURCES)
+      : undefined,
     // Do not infer trust from socket addresses: reverse proxies also arrive
     // through loopback. Network bindings must keep local file APIs unavailable.
     allowLocalFiles: !hasNonLoopbackHost(bindHosts),
