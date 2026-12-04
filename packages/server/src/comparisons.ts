@@ -41,6 +41,8 @@ import {
 import { transferSyncResponse } from "./comparison-sync-transfer.js";
 import { logServerEvent } from "./diagnostics.js";
 import { DocumentWatcherRegistry } from "./document-watchers.js";
+import type { RoutedFileAccess } from "./file-access.js";
+import { SourceFileRequestError } from "./source-file-client.js";
 
 export type ComparisonMode = "proposal" | "applied" | "compare" | "document";
 export type ComparisonDecision = "pending" | "before" | "after";
@@ -162,6 +164,10 @@ export interface Comparison {
   referenceVersion?: string;
   outdatedSuggestions?: OutdatedSuggestion[];
   copyDirectory?: string;
+  sourceBindings?: Record<
+    string,
+    { sourceId: string; originalPath: string; resolvedPath?: string }
+  >;
   recoveryCheckpoints?: Array<{
     id: string;
     generation: number;
@@ -207,6 +213,11 @@ interface StoredComparison
     overwriteNotice?: ComparisonOverwriteNotice;
     uiDrafts?: Record<string, unknown>;
     generation?: number;
+    resolutionCheckpoints?: Array<[string, number]>;
+    coveredCheckpoint?: Record<string, unknown>;
+    localGeneration?: number;
+    submittedSignature?: string;
+    copyCheckpoint?: { id?: string; generation: number };
     publishedIdentity?: {
       device: number;
       inode: number;
@@ -214,7 +225,14 @@ interface StoredComparison
       witnessPath?: string;
     };
     baseVersion?: BaseVersion;
+    source?: { sourceId: string; originalPath: string };
   };
+  sourceAcknowledgments?: Array<{
+    path: string;
+    operationId: string;
+    sourceId: string;
+    originalPath: string;
+  }>;
   pendingApply?: { outputHash: string; completion: ComparisonCompletion };
   destinationVersion?: string | null;
   baseInputVersions?: Record<BaseVersion, string | null>;
@@ -778,6 +796,7 @@ export interface ComparisonStoreOptions {
   displayName?: string;
   browserBasePath?: string | ((request: Request) => string);
   watchers?: DocumentWatcherRegistry;
+  fileAccess?: RoutedFileAccess;
 }
 export class ComparisonStore {
   private lastFeedbackTime = 0;
@@ -789,6 +808,10 @@ export class ComparisonStore {
   private reservations: ReviewReservations;
   private bases = new ReviewBaseCache();
   private ownDisk = new Map<string, { observedAt: number; disk: SyncDisk }>();
+  private sourcePublications = new Map<
+    string,
+    Promise<SyncResult<Comparison>>
+  >();
   private checkpointLists = new Map<
     string,
     {
@@ -1005,6 +1028,49 @@ export class ComparisonStore {
         ? (review.destinationPath ?? review.liveSourcePath)
         : review.targetPath;
     if (!filename) return null;
+    if (this.options.fileAccess?.manages(filename)) {
+      const source = this.options.fileAccess.sourceFor(filename);
+      const disk = this.options.fileAccess.inspect(filename);
+      const previous = review.sourceBindings?.[filename];
+      if (
+        previous &&
+        (previous.sourceId !== source?.sourceId ||
+          previous.originalPath !== source?.originalPath ||
+          (previous.resolvedPath &&
+            disk.sourceResolvedPath &&
+            previous.resolvedPath !== disk.sourceResolvedPath))
+      )
+        return {
+          path: filename,
+          version: null,
+          hash: null,
+          text: null,
+          availability: "retargeted",
+          message:
+            "This review's original file source changed. File saving is paused.",
+        };
+      return {
+        path: disk.resolvedPath ?? filename,
+        text: disk.text,
+        hash: disk.hash,
+        version: disk.version,
+        availability:
+          disk.resolvedPath && disk.resolvedPath !== filename
+            ? "retargeted"
+            : disk.availability,
+        ...(disk.error ? { message: disk.error } : {}),
+      };
+    }
+    if (review.sourceBindings?.[filename])
+      return {
+        path: filename,
+        version: null,
+        hash: null,
+        text: null,
+        availability: "unreadable",
+        message:
+          "The original file source is not connected. File saving is paused.",
+      };
     const snapshot = this.watchers.get(filename);
     const observation =
       snapshot.availability === "unobservable"
@@ -1086,6 +1152,7 @@ export class ComparisonStore {
       disk.version !== null
     )
       return false;
+    if (this.options.fileAccess?.manages(destination)) return true;
     try {
       const parent = fs.realpathSync(path.dirname(destination));
       if (path.join(parent, path.basename(destination)) !== destination)
@@ -1120,7 +1187,11 @@ export class ComparisonStore {
     disk: SyncDisk | null,
     checkpoints: Comparison["recoveryCheckpoints"] = [],
   ): string {
-    return `${review.revision}:${disk?.version ?? "none"}:${review.pendingPublication?.operation.operationId ?? ""}:${review.lastOperation?.id ?? ""}:${hash(JSON.stringify(checkpoints))}`;
+    const epoch =
+      disk && this.options.fileAccess?.manages(disk.path)
+        ? this.options.fileAccess.inspect(disk.path).epoch
+        : "";
+    return `${review.revision}:${disk?.version ?? "none"}:${epoch}:${review.pendingPublication?.operation.operationId ?? ""}:${review.lastOperation?.id ?? ""}:${hash(JSON.stringify(checkpoints))}`;
   }
   state(
     id: string,
@@ -1131,7 +1202,11 @@ export class ComparisonStore {
     const draft = this.syncDraft(review);
     let disk =
       diskOverride === undefined ? this.currentDisk(review) : diskOverride;
-    if (disk && !disk.observation) {
+    if (
+      disk &&
+      !disk.observation &&
+      !this.options.fileAccess?.manages(disk.path)
+    ) {
       const observed = this.watchers.get(disk.path);
       if (observed.availability === "unobservable")
         disk = {
@@ -1242,6 +1317,10 @@ export class ComparisonStore {
       (body.expectedDisk as { path?: string } | null)?.path,
     ]) {
       if (typeof filename !== "string" || filename === "none") continue;
+      if (this.options.fileAccess?.manages(filename)) {
+        keys.push(`file:${this.options.fileAccess.key(filename)}`);
+        continue;
+      }
       const requested = path.isAbsolute(filename)
         ? filename
         : path.resolve(
@@ -2052,6 +2131,43 @@ export class ComparisonStore {
         request.reason !== "send";
       if (
         writeFile &&
+        bound &&
+        this.options.fileAccess?.manages(bound) &&
+        (candidate.cleanMarkdown ?? candidate.markdown) !== freshDisk?.text
+      ) {
+        assertPlainMarkdown(candidate.cleanMarkdown ?? candidate.markdown);
+        review.pendingPublication = {
+          owner: this.operations.owner,
+          processInstance: this.operations.epoch,
+          operation,
+          startedAt: this.operations.now(),
+          draft: candidate,
+          path: bound,
+          expectedDisk: freshDisk,
+          writeFile: true,
+          reason: request.reason,
+          source: this.options.fileAccess.sourceFor(bound) ?? undefined,
+          resolutionCheckpoints: [...resolutionCheckpoints],
+          coveredCheckpoint:
+            body.coveredCheckpoint &&
+            typeof body.coveredCheckpoint === "object" &&
+            !Array.isArray(body.coveredCheckpoint)
+              ? (body.coveredCheckpoint as Record<string, unknown>)
+              : undefined,
+          localGeneration: request.localGeneration,
+          submittedSignature: reviewDraftSignature(submitted),
+          ...(overwriteNotice ? { overwriteNotice } : {}),
+        };
+        this.save(review);
+        return {
+          status: "publishing",
+          operationId: operation.operationId,
+          state: this.state(id, review),
+          message: "Saving to the original file.",
+        };
+      }
+      if (
+        writeFile &&
         (candidate.cleanMarkdown ?? candidate.markdown) !== freshDisk?.text
       ) {
         try {
@@ -2661,8 +2777,27 @@ export class ComparisonStore {
         this.options.documentRoot ?? this.options.projectDir ?? process.cwd(),
       ];
       let directory: string | undefined;
+      const remoteParents = new Set(
+        [
+          review.destinationPath,
+          review.liveSourcePath,
+          review.savedPath,
+          review.afterPath,
+          review.beforePath,
+          review.targetPath,
+        ]
+          .filter((value): value is string =>
+            Boolean(value && this.options.fileAccess?.manages(value)),
+          )
+          .map((value) => path.dirname(value)),
+      );
       for (const candidate of new Set(candidates)) {
         if (!candidate) continue;
+        if (
+          remoteParents.has(candidate) ||
+          this.options.fileAccess?.manages(candidate)
+        )
+          continue;
         try {
           const canonical = fs.realpathSync(candidate);
           enforceDocumentRoot(this.options.documentRoot, canonical);
@@ -2704,10 +2839,11 @@ export class ComparisonStore {
     }
     try {
       const selected = this.inspectDestination(filename);
-      fs.accessSync(
-        path.dirname(selected.path),
-        fs.constants.W_OK | fs.constants.X_OK,
-      );
+      if (!this.options.fileAccess?.manages(selected.path))
+        fs.accessSync(
+          path.dirname(selected.path),
+          fs.constants.W_OK | fs.constants.X_OK,
+        );
       const aliases = [
         review.destinationPath,
         review.liveSourcePath,
@@ -2807,6 +2943,8 @@ export class ComparisonStore {
       assertPlainMarkdown(draft.cleanMarkdown ?? draft.markdown);
       const copy: StoredComparison = {
         ...original,
+        sourceBindings: structuredClone(original.sourceBindings),
+        sourceAcknowledgments: undefined,
         id: crypto.randomUUID(),
         revision: 1,
         recoveredFrom: id,
@@ -2844,6 +2982,12 @@ export class ComparisonStore {
         expectedDisk: null,
         writeFile: true,
         reason: "copy",
+        copyCheckpoint: {
+          id: stringField(body, "conflictCheckpointId"),
+          generation: typeof body.generation === "number" ? body.generation : 0,
+        },
+        source:
+          this.options.fileAccess?.sourceFor(destination.path) ?? undefined,
         generation: typeof body.generation === "number" ? body.generation : 0,
         ...(body.uiDrafts &&
         typeof body.uiDrafts === "object" &&
@@ -2854,6 +2998,13 @@ export class ComparisonStore {
       this.save(copy);
       this.registerChild(id, copy.id);
       this.preserveCopyFeedback(copy);
+      if (copy.pendingPublication.source)
+        return {
+          status: "publishing",
+          operationId: operation.operationId,
+          state: this.state(copy.id, copy),
+          message: "Creating the separate file at its original source.",
+        };
       const release = this.watchers.beginPublication(
         [destination.path, this.filename(copy.id)],
         operation.operationId,
@@ -2991,6 +3142,7 @@ export class ComparisonStore {
         const intent = review.pendingPublication;
         if (
           !intent ||
+          intent.source ||
           intent.owner !== this.operations.owner ||
           intent.processInstance === this.operations.epoch
         )
@@ -3018,6 +3170,45 @@ export class ComparisonStore {
         state: this.state(review.id, review),
         message: "There is no unfinished publication.",
       };
+    if (intent.source)
+      return {
+        status: "publishing",
+        operationId: intent.operation.operationId,
+        state: this.state(review.id, review),
+        message: "Checking the original file's save result.",
+      };
+    if (
+      intent.path &&
+      (this.options.fileAccess?.manages(intent.path) ||
+        review.sourceBindings?.[intent.path])
+    ) {
+      const checkpoint = this.checkpoint(review.id, {
+        pageInstanceId: intent.operation.pageInstanceId,
+        generation: intent.operation.operationSequence,
+        conflictId: intent.operation.operationId,
+        workingDraft: intent.draft,
+        uiDrafts: intent.uiDrafts ?? {},
+        reason:
+          "An unfinished save predates this original-file connection. Its publication cannot be verified.",
+      });
+      const record =
+        this.operations.read(intent.operation.operationId) ??
+        this.operations.begin(intent.operation, review.id);
+      delete review.pendingPublication;
+      return this.outcome(
+        review,
+        intent.operation,
+        "source-migration-without-write",
+        {
+          status: "rejected",
+          state: this.state(review.id, review),
+          checkpointId: checkpoint.checkpointId,
+          message:
+            "The earlier save was preserved for comparison. No file was rewritten.",
+        },
+        record,
+      );
+    }
     let record = this.operations.read(intent.operation.operationId);
     // Capture only the original durable witness. Rebuilding cleanup metadata
     // below must not turn an unrecorded staging file into publication proof.
@@ -3149,6 +3340,37 @@ export class ComparisonStore {
       let result: SyncResult<Comparison>;
       if (review.pendingPublication) result = this.recoverPublication(review);
       else if (review.pendingSave || review.pendingApply) {
+        const oldPath = review.pendingSave?.path ?? review.targetPath;
+        if (
+          oldPath &&
+          (this.options.fileAccess?.manages(oldPath) ||
+            review.sourceBindings?.[oldPath])
+        ) {
+          const checkpoint = this.checkpoint(id, {
+            pageInstanceId: "source-migration",
+            generation: review.revision,
+            conflictId: `source-migration-${review.revision}`,
+            workingDraft: review.pendingSave
+              ? {
+                  ...review.pendingSave.draft,
+                  reviewComments: review.pendingSave.reviewComments,
+                }
+              : this.syncDraft(review),
+            reason:
+              "An unfinished legacy save predates this original-file connection.",
+          });
+          delete review.pendingSave;
+          delete review.pendingApply;
+          review.revision++;
+          this.save(review);
+          return {
+            status: "rejected",
+            state: this.state(id, review),
+            checkpointId: checkpoint.checkpointId,
+            message:
+              "The earlier save was preserved without rewriting or claiming to have saved the original file.",
+          };
+        }
         // Explicit legacy recovery retains its existing no-file-replay contract.
         review = this.load(id);
         result = {
@@ -3286,6 +3508,46 @@ export class ComparisonStore {
           message:
             "The inspected destination contains different text. Compare it before rebinding.",
         });
+      this.assertSourceBinding(review, selected.path);
+      if (this.options.fileAccess?.manages(selected.path)) {
+        if (selected.current) {
+          this.recordSave(
+            review,
+            working,
+            review.reviewComments,
+            selected.current,
+          );
+          if (review.mode === "document") {
+            review.liveSourcePath = selected.path;
+            review.liveSourceVersion = selected.current.version;
+          }
+          return this.outcome(
+            review,
+            operation,
+            "binding",
+            { status: "committed", state: this.state(id, review) },
+            record,
+          );
+        }
+        review.pendingPublication = {
+          owner: this.operations.owner,
+          processInstance: this.operations.epoch,
+          operation,
+          startedAt: this.operations.now(),
+          draft: { ...working, reviewComments: review.reviewComments },
+          path: selected.path,
+          expectedDisk: null,
+          writeFile: true,
+          reason: "binding",
+          source: this.options.fileAccess.sourceFor(selected.path),
+        };
+        this.save(review);
+        return {
+          status: "publishing",
+          state: this.state(id, review),
+          operationId: operation.operationId,
+        };
+      }
       this.publishDraft(
         review,
         working,
@@ -3299,10 +3561,496 @@ export class ComparisonStore {
       return this.operationStatus(operation.operationId);
     });
   }
+  private assertSourceBinding(
+    review: StoredComparison,
+    filename: string,
+  ): void {
+    const bound = review.sourceBindings?.[filename];
+    if (!bound) return;
+    const selected = this.options.fileAccess?.sourceFor(filename);
+    if (
+      !selected ||
+      selected.sourceId !== bound.sourceId ||
+      selected.originalPath !== bound.originalPath ||
+      (bound.resolvedPath &&
+        selected.resolvedPath &&
+        bound.resolvedPath !== selected.resolvedPath)
+    )
+      throw new ComparisonError(
+        409,
+        "The original file connection changed or is unavailable. File access is paused; the review is preserved.",
+      );
+  }
+  private async drainSourceAcknowledgments(id: string): Promise<void> {
+    const files = this.options.fileAccess;
+    if (!files) return;
+    const review = this.readReview(id);
+    for (const ack of (review.sourceAcknowledgments ?? []).slice(0, 4)) {
+      const source = files.sourceFor(ack.path);
+      if (
+        !source ||
+        source.sourceId !== ack.sourceId ||
+        source.originalPath !== ack.originalPath
+      )
+        continue;
+      try {
+        await files.ack(ack.path, ack.operationId);
+        this.mutation(id, {}, () => {
+          const current = this.readReview(id);
+          current.sourceAcknowledgments = current.sourceAcknowledgments?.filter(
+            (item) => item.operationId !== ack.operationId,
+          );
+          if (!current.sourceAcknowledgments?.length)
+            delete current.sourceAcknowledgments;
+          this.save(current);
+        });
+      } catch (error) {
+        log("source-acknowledgment-deferred", {
+          id,
+          operationId: ack.operationId,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
   private inspectDestination(filename: string) {
+    if (this.options.fileAccess?.manages(filename)) {
+      const source = this.options.fileAccess.inspect(filename);
+      if (source.availability === "unreadable")
+        throw new ComparisonError(
+          503,
+          source.error ?? "The original file source is unavailable.",
+        );
+      return {
+        path: source.resolvedPath ?? filename,
+        current:
+          source.exists && source.text !== null && source.version !== null
+            ? {
+                path: source.resolvedPath ?? filename,
+                text: source.text,
+                version: source.version,
+                mode: source.mode ?? 0o600,
+              }
+            : null,
+      };
+    }
     return inspectDestination(filename, this.options.documentRoot);
   }
+  async prepareSources(
+    id: string | null,
+    body: Record<string, unknown> = {},
+  ): Promise<void> {
+    if (!this.options.fileAccess) return;
+    const paths = new Set<string>();
+    const add = (value: unknown) => {
+      if (typeof value === "string" && value !== "none") paths.add(value);
+    };
+    for (const key of [
+      "targetPath",
+      "beforePath",
+      "afterPath",
+      "path",
+      "autosave",
+    ])
+      add(body[key]);
+    if (id) {
+      try {
+        const review = this.readReview(id);
+        for (const value of [
+          review.targetPath,
+          review.beforePath,
+          review.afterPath,
+          review.destinationPath,
+          review.savedPath,
+          review.liveSourcePath,
+          review.pendingPublication?.path,
+        ])
+          add(value);
+      } catch {
+        /* The route reports a missing review. */
+      }
+    }
+    await this.options.fileAccess.refresh([...paths]);
+    if (id) await this.drainSourceAcknowledgments(id);
+  }
+  async openSourceDocument(
+    body: Record<string, unknown>,
+  ): Promise<StoredComparison> {
+    const filename = stringField(body, "targetPath");
+    const files = this.options.fileAccess;
+    if (filename && body.create === true && files?.manages(filename)) {
+      const review = this.mutation(null, body, () => {
+        if (this.inspectDestination(filename).current)
+          throw new ComparisonError(
+            409,
+            "A file already exists at that path. Choose another filename.",
+          );
+        if (
+          this.indexOwner(this.documentIndex(filename)) ||
+          this.indexOwner(this.documentIndex(filename, true))
+        )
+          throw new ComparisonError(
+            409,
+            "A saved review already belongs to this filename. Recreate it from that review.",
+          );
+        const created = this.create(
+          { ...body, mode: "document", editor: "unified" },
+          true,
+        );
+        atomicWrite(this.documentIndex(filename), created.id);
+        return created;
+      });
+      const result = await this.finishSourcePublication(
+        this.binding(review.id, {
+          path: filename,
+          expectedPath: null,
+          expectedVersion: null,
+        }),
+      );
+      if (result.status !== "committed")
+        throw new ComparisonError(
+          409,
+          `${result.message ?? "The file could not be created."} Review ${review.id} preserves the draft and save status.`,
+        );
+      return this.readReview(review.id);
+    }
+    return this.mutation(null, body, () => this.openDocument(body));
+  }
+  async createSourceComparison(
+    body: Record<string, unknown>,
+  ): Promise<StoredComparison> {
+    const policy = launchPolicy(body);
+    const destination = policy.autosave;
+    if (
+      body.editor !== "unified" ||
+      !destination ||
+      destination === "none" ||
+      !this.options.fileAccess?.manages(destination) ||
+      this.inspectDestination(destination).current
+    )
+      return this.mutation(null, body, () => this.create(body));
+    const review = this.mutation(null, body, () => {
+      const created = this.create({ ...body, autosave: "none" });
+      const seed = policy.autosaveBase ?? "new";
+      const draft = this.seedDraft(
+        created,
+        seed === "old" ? created.beforeText : created.afterText,
+        true,
+      );
+      created.draft = draft;
+      created.baseVersion = seed;
+      created.autosaveBase = seed;
+      this.save(created);
+      return created;
+    });
+    const result = await this.finishSourcePublication(
+      this.binding(review.id, {
+        path: destination,
+        expectedPath: null,
+        expectedVersion: null,
+      }),
+    );
+    if (result.status !== "committed")
+      throw new ComparisonError(
+        409,
+        `${result.message ?? "The output file could not be created."} Review ${review.id} preserves the draft.`,
+      );
+    return this.readReview(review.id);
+  }
+  finishSourcePublication(
+    result: SyncResult<Comparison>,
+    resolveOnly = false,
+  ): Promise<SyncResult<Comparison>> {
+    const id = result.state?.review.id;
+    if (result.status !== "publishing" || !id) return Promise.resolve(result);
+    const review = this.readReview(id);
+    const intent = review.pendingPublication;
+    const files = this.options.fileAccess;
+    if (!intent?.source || !intent.path || !files)
+      return Promise.resolve(result);
+    const sourceIdentity = intent.source;
+    const opId = intent.operation.operationId;
+    const existing = this.sourcePublications.get(opId);
+    if (existing) return existing;
+    const work = (async (): Promise<SyncResult<Comparison>> => {
+      const filename = intent.path as string;
+      const selected = files.sourceFor(filename);
+      if (
+        !selected ||
+        selected.sourceId !== intent.source?.sourceId ||
+        selected.originalPath !== intent.source.originalPath
+      )
+        return {
+          ...result,
+          message:
+            "The original source connection changed. File saving remains paused.",
+        };
+      let outcome: Awaited<ReturnType<RoutedFileAccess["publish"]>>;
+      try {
+        outcome =
+          resolveOnly || intent.processInstance !== this.operations.epoch
+            ? await files.resolve(
+                filename,
+                opId,
+                intent.operation.operationContext.acceptUntil,
+              )
+            : await files.publish(filename, {
+                operationId: opId,
+                expectedVersion: intent.expectedDisk?.version ?? null,
+                content: intent.draft.cleanMarkdown ?? intent.draft.markdown,
+                createOnly:
+                  intent.reason === "copy" ||
+                  intent.reason === "recreate" ||
+                  intent.reason === "binding",
+                expiresAt: intent.operation.operationContext.acceptUntil,
+              });
+        await files.refresh([filename]);
+      } catch (error) {
+        if (error instanceof SourceFileRequestError && !error.transport) {
+          try {
+            outcome = await files.resolve(
+              filename,
+              opId,
+              intent.operation.operationContext.acceptUntil,
+            );
+            await files.refresh([filename]);
+          } catch (resolutionError) {
+            log("source-publication-waiting", {
+              id,
+              operationId: opId,
+              message:
+                resolutionError instanceof Error
+                  ? resolutionError.message
+                  : String(resolutionError),
+            });
+            return {
+              ...result,
+              state: this.state(id),
+              message:
+                "File access is unavailable. Your draft is preserved while the save result is checked.",
+            };
+          }
+        } else {
+          log("source-publication-waiting", {
+            id,
+            operationId: opId,
+            message: error instanceof Error ? error.message : String(error),
+          });
+          return {
+            ...result,
+            state: this.state(id),
+            message:
+              "The original file connection was interrupted. Your draft is preserved while the save result is checked.",
+          };
+        }
+      }
+      if (
+        outcome.status === "indeterminate" ||
+        outcome.status === "not-received"
+      )
+        return {
+          ...result,
+          state: this.state(id),
+          message:
+            outcome.message ??
+            "The original file's save result is not yet known.",
+        };
+      const finished = this.mutation(
+        id,
+        { operationId: opId, path: filename },
+        () => {
+          const current = this.readReview(id);
+          if (current.pendingPublication?.operation.operationId !== opId)
+            return this.operationStatus(opId);
+          const record = this.operations.read(opId);
+          if (!record)
+            return {
+              ...result,
+              status: "indeterminate" as const,
+              message:
+                "The save journal is unavailable. Your draft remains preserved.",
+            };
+          current.sourceAcknowledgments ??= [];
+          if (
+            !current.sourceAcknowledgments.some(
+              (ack) => ack.operationId === opId,
+            )
+          )
+            current.sourceAcknowledgments.push({
+              path: filename,
+              operationId: opId,
+              sourceId: sourceIdentity.sourceId,
+              originalPath: sourceIdentity.originalPath,
+            });
+          if (outcome.status === "committed" && outcome.publishedVersion) {
+            this.installDraft(current, intent.draft);
+            current.savedPath = filename;
+            current.savedText =
+              intent.draft.cleanMarkdown ?? intent.draft.markdown;
+            current.destinationPath = filename;
+            current.autosave = filename;
+            current.destinationVersion = outcome.publishedVersion;
+            if (current.mode === "document") current.liveSourcePath = filename;
+            if (current.liveSourcePath)
+              current.liveSourceVersion = outcome.publishedVersion;
+            if (intent.overwriteNotice)
+              current.lastOverwrite = intent.overwriteNotice;
+            if (current.mode === "document")
+              atomicWrite(this.documentIndex(filename), current.id);
+            delete current.pendingPublication;
+            current.revision++;
+            const committed = this.outcome(
+              current,
+              intent.operation,
+              "source-publication",
+              {
+                status: "committed",
+                state: this.state(id, current),
+                ...(intent.reason === "copy"
+                  ? {
+                      savedPath: this.logicalPath(filename),
+                      canonicalPath: filename,
+                      reviewUrl: `?comparison=${id}`,
+                    }
+                  : {}),
+                ...(intent.uiDrafts ? { uiDrafts: intent.uiDrafts } : {}),
+              },
+              record,
+            );
+            this.finishSourceCheckpoints(current, intent);
+            return committed;
+          }
+          if (intent.reason === "copy" && current.recoveredFrom) {
+            const parent = this.readReview(current.recoveredFrom);
+            const preserved = this.checkpoint(parent.id, {
+              pageInstanceId: intent.operation.pageInstanceId,
+              conflictId: `failed-copy-${opId}`,
+              generation: intent.generation ?? 0,
+              workingDraft: intent.draft,
+              uiDrafts: intent.uiDrafts ?? {},
+              kind: "copy-feedback",
+              reason: "Unfinished feedback from a failed separate save",
+            });
+            delete current.pendingPublication;
+            current.abandonedCopy = { checkpointId: preserved.checkpointId };
+            current.destinationPath = null;
+            current.destinationVersion = null;
+            current.liveSourcePath = undefined;
+            current.liveSourceVersion = null;
+            current.savedPath = null;
+            current.savedText = null;
+            current.autosave = "none";
+            this.save(current);
+            this.operations.prepare(record, {
+              status: "rejected",
+              state: this.state(parent.id, parent),
+              checkpointId: preserved.checkpointId,
+              message:
+                outcome.message ??
+                "That file now exists. Choose another path and save again.",
+            });
+            return this.operations.finish(record);
+          }
+          const checkpoint = this.checkpoint(id, {
+            pageInstanceId: intent.operation.pageInstanceId,
+            generation: intent.generation ?? intent.operation.operationSequence,
+            conflictId: opId,
+            workingDraft: intent.draft,
+            ...(intent.uiDrafts ? { uiDrafts: intent.uiDrafts } : {}),
+            reason:
+              outcome.message ?? "The original file changed before saving.",
+          });
+          delete current.pendingPublication;
+          current.revision++;
+          return this.outcome(
+            current,
+            intent.operation,
+            "source-publication-rejected",
+            {
+              status: "incoming-changed",
+              state: this.state(id, current),
+              checkpointId: checkpoint.checkpointId,
+              message:
+                outcome.message ??
+                "The original file changed. Your draft and feedback are preserved.",
+            },
+            record,
+          );
+        },
+      );
+      await this.drainSourceAcknowledgments(id);
+      return finished;
+    })();
+    this.sourcePublications.set(opId, work);
+    void work.then(
+      () => this.sourcePublications.delete(opId),
+      () => this.sourcePublications.delete(opId),
+    );
+    return work;
+  }
+  private finishSourceCheckpoints(
+    review: StoredComparison,
+    intent: NonNullable<StoredComparison["pendingPublication"]>,
+  ): void {
+    try {
+      if (intent.reason === "copy" && review.recoveredFrom) {
+        this.resolveCheckpoint(
+          review.recoveredFrom,
+          intent.copyCheckpoint?.id,
+          intent.copyCheckpoint?.generation ?? 0,
+          review.id,
+        );
+        return;
+      }
+      const resolutions = new Map(intent.resolutionCheckpoints ?? []);
+      if (intent.overwriteNotice)
+        resolutions.set(intent.overwriteNotice.checkpointId, review.revision);
+      for (const [id, generation] of resolutions)
+        this.resolveCheckpoint(review.id, id, generation);
+      const covered = intent.coveredCheckpoint;
+      if (
+        covered &&
+        typeof covered.recoveryId === "string" &&
+        typeof covered.pageInstanceId === "string" &&
+        typeof covered.generation === "number" &&
+        Number.isSafeInteger(covered.generation) &&
+        covered.generation >= 0 &&
+        covered.generation <= (intent.localGeneration ?? -1)
+      ) {
+        const id = hash(
+          `${review.id}:${covered.pageInstanceId}:${covered.recoveryId}`,
+        );
+        const checkpoint = this.readCheckpoint(review.id, id) as {
+          automaticWait?: boolean;
+          pageInstanceId?: string;
+          conflictId?: string;
+        };
+        if (
+          (checkpoint.automaticWait === true ||
+            covered.reconciledSignature === intent.submittedSignature) &&
+          checkpoint.pageInstanceId === covered.pageInstanceId &&
+          checkpoint.conflictId === covered.recoveryId
+        )
+          this.resolveCheckpoint(review.id, id, covered.generation);
+      }
+    } catch (error) {
+      if (!(error instanceof ComparisonError && error.status === 404))
+        log("checkpoint-resolution-deferred", {
+          id: review.id,
+          message: error instanceof Error ? error.message : String(error),
+        });
+    }
+  }
   private assertObservableDestination(filename: string): void {
+    if (this.options.fileAccess?.manages(filename)) {
+      const source = this.options.fileAccess.inspect(filename);
+      if (source.availability === "unreadable")
+        throw new ComparisonError(
+          503,
+          source.error ?? "The original file source is unavailable.",
+        );
+      return;
+    }
     const snapshot = this.watchers.get(filename);
     if (snapshot.availability !== "unobservable") return;
     log("file-write-paused", { path: filename, reason: "unobservable" });
@@ -3312,6 +4060,15 @@ export class ComparisonStore {
     );
   }
   private sourceSnapshot(filename: string): FileSnapshot {
+    if (this.options.fileAccess?.manages(filename)) {
+      const file = this.inspectDestination(filename).current;
+      if (!file)
+        throw new ComparisonError(
+          404,
+          "Markdown file not found at its original source.",
+        );
+      return file;
+    }
     if (!this.options.documentRoot) return snapshot(filename);
     const { current } = this.inspectDestination(filename);
     if (!current) throw new ComparisonError(400, "Markdown file not found");
@@ -3405,6 +4162,21 @@ export class ComparisonStore {
       this.clearDocumentMove(filename, owner);
   }
   private save(review: StoredComparison): void {
+    for (const filename of [
+      review.targetPath,
+      review.destinationPath,
+      review.liveSourcePath,
+      review.beforePath,
+      review.afterPath,
+      review.savedPath,
+    ]) {
+      if (!filename) continue;
+      const source = this.options.fileAccess?.sourceFor(filename);
+      if (source) {
+        review.sourceBindings ??= {};
+        review.sourceBindings[filename] ??= source;
+      }
+    }
     const firstCreated = fs.mkdirSync(this.directory, {
       recursive: true,
       mode: 0o700,
@@ -3457,7 +4229,12 @@ export class ComparisonStore {
     const review = this.readReview(id);
     // An intent makes a retry safe if the process stopped after rename but before
     // recording completion. Never replay a write during recovery.
-    if (review.pendingApply && review.targetPath) {
+    if (
+      review.pendingApply &&
+      review.targetPath &&
+      !this.options.fileAccess?.manages(review.targetPath) &&
+      !review.sourceBindings?.[review.targetPath]
+    ) {
       let wroteExpectedOutput = false;
       try {
         wroteExpectedOutput =
@@ -3483,6 +4260,11 @@ export class ComparisonStore {
     }
     if (review.pendingSave) {
       const intent = review.pendingSave;
+      if (
+        this.options.fileAccess?.manages(intent.path) ||
+        review.sourceBindings?.[intent.path]
+      )
+        return review;
       let current: FileSnapshot | null = null;
       try {
         current = this.sourceSnapshot(intent.path);
@@ -3534,6 +4316,7 @@ export class ComparisonStore {
       targetVersion,
       destinationVersion,
       baseInputVersions: _baseInputVersions,
+      sourceAcknowledgments: _sourceAcknowledgments,
       pendingApply: _pendingApply,
       pendingSave: _pendingSave,
       pendingPublication: _pendingPublication,
@@ -3632,6 +4415,10 @@ export class ComparisonStore {
     const beforeLabel = stringField(body, "beforeLabel");
     const afterLabel = stringField(body, "afterLabel");
     const input = { ...body, mode: "document", editor: "unified", targetPath };
+    const indexed = this.loadIndexedReview(
+      this.indexOwner(this.documentIndex(targetPath)),
+    );
+    if (indexed) this.assertSourceBinding(indexed, targetPath);
     const { path: filename, current: disk } =
       this.inspectDestination(targetPath);
     if (body.create === true && disk)
@@ -3642,6 +4429,8 @@ export class ComparisonStore {
     this.recoverDocumentMove(filename);
     const index = this.documentIndex(filename);
     const current = this.loadIndexedReview(this.indexOwner(index));
+    if (current) this.assertSourceBinding(current, filename);
+    if (current?.pendingPublication?.path === filename) return current;
     if (body.create === true && current)
       throw new ComparisonError(
         409,
@@ -3650,7 +4439,9 @@ export class ComparisonStore {
     if (
       current?.mode === "document" &&
       (current.destinationPath === filename ||
-        (current.autosave === "none" && current.savedPath === filename))
+        (current.autosave === "none" &&
+          (current.savedPath === filename ||
+            (!current.savedPath && current.targetPath === filename))))
     ) {
       const bindingChanged = current.liveSourcePath !== filename;
       current.liveSourcePath = filename;
@@ -3738,7 +4529,10 @@ export class ComparisonStore {
     atomicWrite(index, review.id);
     return review;
   }
-  create(body: Record<string, unknown>): StoredComparison {
+  create(
+    body: Record<string, unknown>,
+    deferSourceCreation = false,
+  ): StoredComparison {
     const mode = body.mode;
     const editor = body.editor;
     const policy = launchPolicy(body);
@@ -3933,7 +4727,14 @@ export class ComparisonStore {
       const autosave =
         policy.autosave ??
         (mode === "proposal" || mode === "applied" ? target?.path : undefined);
-      if (autosave !== undefined)
+      if (
+        autosave !== undefined &&
+        !(
+          deferSourceCreation &&
+          newDocumentPath &&
+          this.options.fileAccess?.manages(newDocumentPath)
+        )
+      )
         this.configureAutosave(review, autosave, policy.autosaveBase);
     }
     if (newDocumentPath) {
@@ -3962,7 +4763,7 @@ export class ComparisonStore {
     });
     return review;
   }
-  currentFile(id: string): { path: string; content: Buffer } {
+  async currentFile(id: string): Promise<{ path: string; content: Buffer }> {
     const review = this.readReview(id);
     const filename =
       review.destinationPath ??
@@ -3971,6 +4772,12 @@ export class ComparisonStore {
       review.savedPath;
     if (!filename)
       throw new ComparisonError(409, "No file is selected for this review.");
+    this.assertSourceBinding(review, filename);
+    if (this.options.fileAccess?.manages(filename)) {
+      const bytes = await this.options.fileAccess.readBytes(filename);
+      this.assertSourceBinding(review, filename);
+      return { path: filename, content: bytes.content };
+    }
     const selected = this.inspectDestination(filename);
     if (!selected.current)
       throw new ComparisonError(
@@ -4032,6 +4839,7 @@ export class ComparisonStore {
       // external edits. The Markdown source is never written on detach.
       return;
     }
+    this.assertSourceBinding(review, filename);
     const selected = this.inspectDestination(filename);
     if (selected.path === review.destinationPath) return;
     if (selected.current) {
@@ -4487,6 +5295,7 @@ export class ComparisonStore {
       afterText: review.afterText,
       targetPath: review.targetPath,
       targetVersion: review.targetVersion,
+      sourceBindings: structuredClone(review.sourceBindings),
       segments: review.segments,
       editor: "unified",
       handoff: review.handoff,
@@ -4565,6 +5374,15 @@ export class ComparisonStore {
     baseVersion?: BaseVersion,
     active?: { operation: SyncOperation; record: OperationRecord<Comparison> },
   ): StoredComparison {
+    this.assertSourceBinding(review, filename);
+    if (
+      this.options.fileAccess?.manages(resolved) ||
+      review.sourceBindings?.[resolved]
+    )
+      throw new ComparisonError(
+        409,
+        "Save this original through the unified editor. This legacy file-write operation is unavailable for a connected source.",
+      );
     this.assertObservableDestination(resolved);
     const pageInstanceId = `legacy-${review.id}`;
     const previous = review.operationOutcomes?.[pageInstanceId];
@@ -4781,6 +5599,7 @@ export class ComparisonStore {
   private destination(review: StoredComparison): FileSnapshot {
     if (!review.targetPath)
       throw new ComparisonError(400, "This comparison has no destination");
+    this.assertSourceBinding(review, review.targetPath);
     let current: FileSnapshot;
     try {
       current = this.sourceSnapshot(review.targetPath);
@@ -4837,6 +5656,14 @@ export class ComparisonStore {
       completedAt: new Date().toISOString(),
     };
     if (completion.fileWritten) {
+      if (
+        this.options.fileAccess?.manages(current.path) ||
+        review.sourceBindings?.[current.path]
+      )
+        throw new ComparisonError(
+          409,
+          "Apply these decisions in the unified editor. Legacy apply is unavailable for a connected source.",
+        );
       this.assertObservableDestination(current.path);
       review.pendingApply = { outputHash: hash(output), completion };
       this.save(review);
@@ -4891,6 +5718,7 @@ export class ComparisonStore {
         400,
         "Comparisons have frozen snapshots and no destination to refresh",
       );
+    this.assertSourceBinding(review, review.targetPath);
     const current = this.sourceSnapshot(review.targetPath);
     if (current.path !== review.targetPath)
       throw new ComparisonError(
@@ -5016,6 +5844,48 @@ export function comparisonRouter(
     }
     next();
   });
+  router.use((req, res, next) => {
+    const id =
+      /^\/([a-f0-9-]{36})(?:\/|$)/.exec(req.path)?.[1] ??
+      (typeof req.body?.reviewId === "string" ? req.body.reviewId : null);
+    void store.prepareSources(id, { ...req.query, ...req.body }).then(
+      () => next(),
+      (error) => {
+        res.status(503).json({
+          error:
+            error instanceof Error
+              ? error.message
+              : "The original file source is unavailable.",
+        });
+      },
+    );
+  });
+  const reportError = (req: Request, res: Response, error: unknown) => {
+    if (error instanceof ComparisonLockBusy) {
+      res.status(409).json({
+        status: "retry-later",
+        retryAfter: 25,
+        error: error.message,
+        message: error.message,
+      });
+      return;
+    }
+    const status =
+      error instanceof ComparisonError ||
+      error instanceof SourceFileRequestError
+        ? error.status
+        : (error as { status?: number })?.status === 400
+          ? 400
+          : 500;
+    const message =
+      error instanceof Error ? error.message : "Comparison operation failed";
+    log(status === 409 ? "conflict" : "error", {
+      status,
+      message,
+      comparisonId: req.params.id,
+    });
+    res.status(status).json({ error: message });
+  };
   const handle =
     (action: (request: Request, response: Response) => void) =>
     (req: Request, res: Response) => {
@@ -5028,34 +5898,15 @@ export function comparisonRouter(
             () => action(req, res),
           );
       } catch (error) {
-        if (error instanceof ComparisonLockBusy) {
-          res.status(409).json({
-            status: "retry-later",
-            retryAfter: 25,
-            error: error.message,
-            message: error.message,
-          });
-          return;
-        }
-        const status =
-          error instanceof ComparisonError
-            ? error.status
-            : (error as { status?: number }).status === 400
-              ? 400
-              : 500;
-        const message =
-          error instanceof Error
-            ? error.message
-            : "Comparison operation failed";
-        log(status === 409 ? "conflict" : "error", {
-          status,
-          message,
-          comparisonId: req.params.id,
-        });
-        res.status(status).json({ error: message });
+        reportError(req, res, error);
       }
     };
   const load = (req: Request) => store.readReview(String(req.params.id));
+  const handleSource =
+    (action: (request: Request, response: Response) => Promise<void>) =>
+    (req: Request, res: Response) => {
+      void action(req, res).catch((error) => reportError(req, res, error));
+    };
   router.get(
     "/events",
     handle((req, res) => {
@@ -5144,11 +5995,14 @@ export function comparisonRouter(
   );
   router.post(
     "/operations/:operationId/resolve",
-    handle((req, res) => {
+    handleSource(async (req, res) => {
       res.json(
-        store.resolveOperation(
-          String(req.params.operationId),
-          objectBody(req.body),
+        await store.finishSourcePublication(
+          store.resolveOperation(
+            String(req.params.operationId),
+            objectBody(req.body),
+          ),
+          true,
         ),
       );
     }),
@@ -5178,11 +6032,13 @@ export function comparisonRouter(
   );
   router.post(
     "/:id/reconcile",
-    handle((req, res) => {
+    handleSource(async (req, res) => {
       res.json(
-        store.reconcile(String(req.params.id), objectBody(req.body), {
-          compactRetry: req.get("X-Roughdraft-Sync") === "compact-v2",
-        }),
+        await store.finishSourcePublication(
+          store.reconcile(String(req.params.id), objectBody(req.body), {
+            compactRetry: req.get("X-Roughdraft-Sync") === "compact-v2",
+          }),
+        ),
       );
     }),
   );
@@ -5214,8 +6070,12 @@ export function comparisonRouter(
   );
   router.post(
     "/:id/copy",
-    handle((req, res) => {
-      res.json(store.copy(String(req.params.id), objectBody(req.body)));
+    handleSource(async (req, res) => {
+      res.json(
+        await store.finishSourcePublication(
+          store.copy(String(req.params.id), objectBody(req.body)),
+        ),
+      );
     }),
   );
   router.post(
@@ -5237,28 +6097,41 @@ export function comparisonRouter(
   );
   router.post(
     "/:id/recover",
-    handle((req, res) => {
-      res.json(store.recover(String(req.params.id)));
+    handleSource(async (req, res) => {
+      res.json(
+        await store.finishSourcePublication(
+          store.recover(String(req.params.id)),
+          true,
+        ),
+      );
     }),
   );
   router.post(
     "/:id/binding",
-    handle((req, res) => {
-      res.json(store.binding(String(req.params.id), objectBody(req.body)));
+    handleSource(async (req, res) => {
+      res.json(
+        await store.finishSourcePublication(
+          store.binding(String(req.params.id), objectBody(req.body)),
+        ),
+      );
     }),
   );
   router.post(
     "/",
-    handle((req, res) => {
-      res.status(201).json(store.view(store.create(objectBody(req.body))));
+    handleSource(async (req, res) => {
+      res
+        .status(201)
+        .json(
+          store.view(await store.createSourceComparison(objectBody(req.body))),
+        );
     }),
   );
   router.post(
     "/document",
-    handle((req, res) => {
+    handleSource(async (req, res) => {
       res
         .status(201)
-        .json(store.view(store.openDocument(objectBody(req.body))));
+        .json(store.view(await store.openSourceDocument(objectBody(req.body))));
     }),
   );
   router.get(
@@ -5278,8 +6151,8 @@ export function comparisonRouter(
   );
   router.get(
     "/:id/file",
-    handle((req, res) => {
-      const file = store.currentFile(String(req.params.id));
+    handleSource(async (req, res) => {
+      const file = await store.currentFile(String(req.params.id));
       res
         .attachment(path.basename(file.path))
         .type("text/markdown")

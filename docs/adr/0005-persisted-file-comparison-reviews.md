@@ -112,3 +112,15 @@ Installations should expose an appropriate containing directory for documents
 that must follow replacement. Do not broaden access to a folder containing
 credentials merely to make an isolated file writable. This change does not add
 a host file-access helper or change the existing live merge algorithm.
+
+## Amendment: original-file source connections
+
+The mounted-file pause above remains the fallback when authoritative access is unavailable. An installation may now configure a private source-host service for arbitrary exact files or directory roots. The helper follows the original pathname, including atomic replacement, without exposing the containing directory of an exact-file grant. The container connects through a mounted socket directory, which survives socket replacement on helper restart. No file mirror or new network listener is introduced.
+
+Review records retain source identity, original path and the initial authorized resolved target. Removing or changing that connection cannot read or write an obsolete local mount, replace the saved draft on reopen, or silently retarget an existing review. Native file access keeps its direct implementation and performance. Source snapshots feed the existing notification, merge and recovery paths; comparison references stay frozen.
+
+Asynchronous publication uses a durable review intent under a short synchronous lock, then source I/O outside that lock, followed by reloading and completing the same operation under the lock. The source retains operation-specific staged identity and publication evidence. Equal current bytes do not establish ownership; a later outside edit is never identified as our publication or overwritten during recovery. Explicit resolution fences an unreceived request through its acceptance deadline. Durable acknowledgments are retried and permit bounded cleanup; unresolved work produces storage pressure instead of silent loss.
+
+Unified editing, exclusive creation, rebinding and separate copies use this boundary. Legacy file-writing routes and unsupported filesystem operations refuse source-backed paths; they never fall through to native access. Ordinary granted relative assets are supported, while source-backed site-configuration lookup is explicitly unsupported. Arbitrary outside programs do not participate in these locks, so the final OS check-to-replace race remains. The transport does not add collaborative text operations.
+
+See [source service configuration and lifecycle](../source-file-service.md) for installation responsibilities and limits.

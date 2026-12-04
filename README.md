@@ -58,6 +58,10 @@ An agent's file edits and another tab's saved feedback appear in the open review
 
 For `edit FILE --autosave none`, `comparison "FULL_REVIEW_URL" --read --json` reports `targetChanged` and `liveSourceChanged` when the source has changed since the saved review. The returned draft is the saved feedback; read the current source file too before making further edits. If Roughdraft cannot reliably detect outside replacements of a shared file, it pauses file saving and preserves your draft in recovery. You can keep editing, retry, or save a separate copy.
 
+Files can also stay at their original location when the editor runs in a container. An installation can connect to a small service on the machine holding the originals, with permission for selected files or folders. It follows outside replacements at the original path and saves there without copying the files into the container. A disconnected source pauses file saving while retaining your draft and feedback. Reconnection checks the current file before saving resumes. Allowing one file does not allow access to its neighbors.
+
+Installation configuration is described in [Original-file source service](docs/source-file-service.md). Ordinary local files need no service or additional setup. Source connections support unified editing, proposals, copies, new files and direct relative assets; older file-writing APIs and site-configuration asset lookup through a source are refused explicitly. Existing review links and feedback remain in the editor's review store. As with ordinary file editing, another program can race the final version check and replacement; this is not simultaneous character-by-character collaboration.
+
 If both sides changed the same passage or review item, saving pauses while you keep editing. **Compare changes** shows your version and the latest version before you choose:
 
 1. **Discard my changes** uses the latest version of the overlapping parts. Unrelated edits and feedback from both sides stay.

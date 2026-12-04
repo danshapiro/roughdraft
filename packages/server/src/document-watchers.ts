@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { logServerEvent } from "./diagnostics.js";
+import type { RoutedFileAccess } from "./file-access.js";
 
 export interface WatchedDocumentSnapshot {
   path: string;
@@ -50,12 +51,14 @@ interface Entry {
   operation?: { id: string; expectedVersion?: string | null };
   lastChecked: number;
   degraded: boolean;
+  stopSource?: () => void;
 }
 interface Candidate {
   snapshot: WatchedDocumentSnapshot;
   identity: string | null;
 }
 export interface DocumentWatcherOptions {
+  fileAccess?: RoutedFileAccess;
   coalesceMs?: number;
   maxWaitMs?: number;
   stabilityMs?: number;
@@ -116,8 +119,12 @@ export class DocumentWatcherRegistry {
   private readonly directories = new Map<string, DirectoryWatch>();
   private readonly unobservable: Set<string>;
   private readonly mountPoints: Set<string>;
+  private readonly fileAccess?: RoutedFileAccess;
   private readonly options: Required<
-    Omit<DocumentWatcherOptions, "unobservablePaths" | "watchDirectory">
+    Omit<
+      DocumentWatcherOptions,
+      "unobservablePaths" | "watchDirectory" | "fileAccess"
+    >
   >;
   private readonly watchDirectory: NonNullable<
     DocumentWatcherOptions["watchDirectory"]
@@ -129,6 +136,7 @@ export class DocumentWatcherRegistry {
   private generation = 0;
 
   constructor(options: DocumentWatcherOptions = {}) {
+    this.fileAccess = options.fileAccess;
     this.options = {
       coalesceMs: options.coalesceMs ?? 75,
       maxWaitMs: options.maxWaitMs ?? 250,
@@ -265,6 +273,15 @@ export class DocumentWatcherRegistry {
       degraded: false,
     };
     this.entries.set(normalized, entry);
+    if (this.fileAccess?.manages(normalized)) {
+      const candidate = this.readSync(normalized);
+      entry.snapshot = candidate.snapshot;
+      entry.identity = candidate.identity;
+      entry.stopSource = this.fileAccess.subscribe(normalized, () =>
+        this.schedule(entry),
+      );
+      return entry;
+    }
     // Install the parent watch before reading, so replacement during the initial snapshot isn't missed.
     this.addDirectory(entry, path.dirname(normalized));
     try {
@@ -366,6 +383,7 @@ export class DocumentWatcherRegistry {
     if (!shared.watcher) entry.degraded = true;
   }
   private trackResolvedParent(entry: Entry) {
+    if (this.fileAccess?.manages(entry.path)) return;
     const directories = new Set([path.dirname(entry.path)]);
     if (entry.snapshot.resolvedPath)
       directories.add(path.dirname(entry.snapshot.resolvedPath));
@@ -392,6 +410,7 @@ export class DocumentWatcherRegistry {
       this.remove(entry);
   }
   private remove(entry: Entry) {
+    entry.stopSource?.();
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = null;
     for (const directory of [...entry.directories])
@@ -474,7 +493,12 @@ export class DocumentWatcherRegistry {
       };
       entry.identity = candidate.identity;
       this.trackResolvedParent(entry);
-      if (!equalSnapshot(previous, entry.snapshot)) {
+      if (
+        !equalSnapshot(previous, entry.snapshot) ||
+        (this.fileAccess?.manages(entry.path) &&
+          (previous as { epoch?: string }).epoch !==
+            (entry.snapshot as { epoch?: string }).epoch)
+      ) {
         entry.snapshot.generation = ++this.generation;
         const event: DocumentWatchEvent = {
           path: entry.path,
@@ -565,6 +589,13 @@ export class DocumentWatcherRegistry {
     };
   }
   private readSync(filename: string): Candidate {
+    if (this.fileAccess?.manages(filename)) {
+      const snapshot = this.fileAccess.inspect(filename);
+      return {
+        snapshot,
+        identity: `${snapshot.sourceId}:${snapshot.epoch}:${snapshot.version}`,
+      };
+    }
     try {
       const resolved = fs.realpathSync(filename);
       const before = fs.statSync(resolved);
@@ -581,6 +612,10 @@ export class DocumentWatcherRegistry {
     }
   }
   private async read(filename: string): Promise<Candidate> {
+    if (this.fileAccess?.manages(filename)) {
+      await this.fileAccess.refresh([filename]);
+      return this.readSync(filename);
+    }
     try {
       const resolved = await fs.promises.realpath(filename);
       const before = await fs.promises.stat(resolved);

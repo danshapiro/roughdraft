@@ -1677,6 +1677,11 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       }
     />
   );
+  const conflictExplainsObservation =
+    liveConflict?.kind === "file" &&
+    (liveConflict.state?.disk?.availability === "unobservable" ||
+      (liveConflict.state?.disk?.availability === "available" &&
+        liveConflict.state.disk.observation === "unobservable"));
   return (
     <RevisionUiDraftContext.Provider value={uiDraftStore}>
       <TooltipProvider delay={300}>
@@ -2112,7 +2117,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             </p>
           )}
           {!attentionOpen && conflictBanner}
-          {session.fileObservationWarning && (
+          {session.fileObservationWarning && !conflictExplainsObservation && (
             <p
               role="status"
               className="comparison-conflict text-sm"

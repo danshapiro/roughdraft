@@ -78,6 +78,7 @@ export function atomicWrite(
     beforePublish?: () => void;
     allowBusyFallback?: boolean;
     onPrepared?: (identity: PreparedFileIdentity) => void;
+    onStagingPath?: (filename: string) => void;
   } = {},
 ): void {
   const requested = path.resolve(filename);
@@ -98,6 +99,7 @@ export function atomicWrite(
   };
   let created = false;
   try {
+    options.onStagingPath?.(temporary);
     const descriptor = fs.openSync(temporary, "wx", mode);
     created = true;
     try {

@@ -431,8 +431,50 @@ export async function runComparisonCommand(
       );
     }
     let payload: Record<string, string | boolean> | undefined;
+    const selectedPath = async (
+      value: string,
+      allowCreate = false,
+    ): Promise<{ path: string; create?: boolean }> => {
+      const requested = path.resolve(deps.cwd, value);
+      if (exactServer && path.extname(requested).toLowerCase() === ".md") {
+        const lookup = comparisonEndpoint(
+          exactServer,
+          "/api/source-files/inspect",
+        );
+        lookup.searchParams.set("path", requested);
+        type RemoteSource = {
+          managed?: boolean;
+          snapshot?: { exists: boolean; availability: string; error?: string };
+        };
+        let remote: RemoteSource | null = null;
+        try {
+          const response = await deps.fetchImpl(lookup, {
+            signal: AbortSignal.timeout(5000),
+          });
+          if (response.ok) remote = (await response.json()) as RemoteSource;
+        } catch {
+          /* Older servers retain ordinary local-path validation. */
+        }
+        if (remote?.managed && remote.snapshot) {
+          if (remote.snapshot.availability === "unreadable")
+            throw new Error(
+              remote.snapshot.error ??
+                "The original file source is unavailable.",
+            );
+          if (!remote.snapshot.exists && !allowCreate)
+            throw new Error("Markdown file not found at its original source.");
+          return {
+            path: requested,
+            ...(!remote.snapshot.exists ? { create: true } : {}),
+          };
+        }
+      }
+      return allowCreate
+        ? editableMarkdownPath(deps.cwd, value)
+        : { path: markdownPath(deps.cwd, value) };
+    };
     if (command === "edit") {
-      const target = editableMarkdownPath(deps.cwd, input);
+      const target = await selectedPath(input, true);
       if (
         target.create &&
         options.autosave !== undefined &&
@@ -448,22 +490,22 @@ export async function runComparisonCommand(
       payload = {
         editor: "unified",
         mode: "proposal",
-        targetPath: markdownPath(deps.cwd, input),
-        afterPath: markdownPath(deps.cwd, options.after ?? ""),
+        targetPath: (await selectedPath(input)).path,
+        afterPath: (await selectedPath(options.after ?? "")).path,
       };
     if (command === "review")
       payload = {
         editor: "unified",
         mode: "applied",
-        targetPath: markdownPath(deps.cwd, input),
-        beforePath: markdownPath(deps.cwd, options.before ?? ""),
+        targetPath: (await selectedPath(input)).path,
+        beforePath: (await selectedPath(options.before ?? "")).path,
       };
     if (command === "compare")
       payload = {
         editor: "unified",
         mode: "compare",
-        beforePath: markdownPath(deps.cwd, input),
-        afterPath: markdownPath(deps.cwd, options.positionals[1]),
+        beforePath: (await selectedPath(input)).path,
+        afterPath: (await selectedPath(options.positionals[1])).path,
       };
     if (payload) {
       Object.assign(payload, {
