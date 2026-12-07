@@ -12,6 +12,7 @@
   align-items: center;
   display: flex;
   flex: 1 1 15rem;
+  flex-wrap: nowrap;
   gap: 4px;
   min-width: 0;
 }
@@ -55,6 +56,7 @@
   display: inline-flex;
   flex: 0 0 auto;
   font-size: 12px;
+  white-space: nowrap;
 }
 .revision-file-status svg {
   height: 14px;
@@ -282,6 +284,40 @@
 
   .revision-source-text {
     font-size: 16px;
+  }
+}
+
+@media (max-width: 480px) {
+  .revision-header-inner {
+    gap: 4px 8px;
+    padding: 6px 8px;
+  }
+
+  .revision-tools {
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+
+  .revision-tool-group {
+    gap: 2px;
+  }
+
+  .revision-mode-select {
+    flex: 0 1 auto;
+    gap: 3px;
+    min-width: 44px;
+    overflow: hidden;
+    padding-inline: 7px;
+  }
+
+  .revision-more-button {
+    flex-shrink: 0;
+    padding-inline: 0;
+    width: 44px;
+  }
+
+  .revision-more-label {
+    display: none;
   }
 }
 

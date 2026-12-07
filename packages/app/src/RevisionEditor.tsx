@@ -2178,11 +2178,12 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                         variant="outline"
                         aria-label="More actions"
                         data-testid="revision-more"
+                        className="revision-more-button"
                       />
                     }
                   >
                     <MoreHorizontal />
-                    More
+                    <span className="revision-more-label">More</span>
                   </PopoverTrigger>
                   <PopoverContent
                     className="revision-more-actions"
@@ -2201,9 +2202,13 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
               >
                 <div className="revision-tool-group" />
                 {secondaryTools(true)}
-                <Button variant="outline" data-toolbar-overflow>
+                <Button
+                  variant="outline"
+                  data-toolbar-overflow
+                  className="revision-more-button"
+                >
                   <MoreHorizontal />
-                  More
+                  <span className="revision-more-label">More</span>
                 </Button>
               </div>
             </div>

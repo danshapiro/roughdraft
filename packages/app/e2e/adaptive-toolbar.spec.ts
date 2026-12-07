@@ -76,8 +76,7 @@ test.describe("toolbar adapts to the space available on a foldable", () => {
     await page.keyboard.press("Escape");
 
     await page.setViewportSize({ width: 840, height: 900 });
-    const more = page.getByTestId("revision-more");
-    if (await more.isVisible()) await more.tap();
+    await expandedToolbar(page);
     const geometry = await page.evaluate(
       (ids) => ({
         viewport: innerWidth,
@@ -110,8 +109,6 @@ test.describe("toolbar adapts to the space available on a foldable", () => {
       body: JSON.stringify(geometry, null, 2),
       contentType: "application/json",
     });
-    if (await more.isVisible()) await page.keyboard.press("Escape");
-    await expandedToolbar(page);
     await expect(page.getByTestId("revision-review-bar")).toBeVisible();
 
     await page.getByTestId("revision-format").tap();
