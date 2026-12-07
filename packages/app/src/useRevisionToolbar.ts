@@ -42,13 +42,13 @@ export function useRevisionToolbar() {
         return rtl ? origin.right - last.left : last.right - origin.left;
       };
       let visible = actions.length;
-      if (primaryWidth + prefixWidth(visible) > available + 0.5) {
+      if (primaryWidth + prefixWidth(visible) > available - 0.5) {
         visible = 0;
         const moreWidth = overflow.getBoundingClientRect().width;
         for (let count = 1; count < actions.length; count++) {
           if (
             primaryWidth + prefixWidth(count) + gap + moreWidth <=
-            available + 0.5
+            available - 0.5
           )
             visible = count;
         }

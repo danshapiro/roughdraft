@@ -105,6 +105,34 @@ async function touchControls(container: Locator) {
     .toEqual([]);
 }
 
+async function headerRowCount(header: Locator) {
+  return header.evaluate((element) => {
+    const controls = [
+      element.firstElementChild?.firstElementChild,
+      ...element.getElementsByTagName("button"),
+    ].filter((node): node is HTMLElement => {
+      if (!(node instanceof HTMLElement)) return false;
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden") {
+        return false;
+      }
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    const rowCenters: number[] = [];
+    for (const control of controls) {
+      const rect = control.getBoundingClientRect();
+      const centerY = rect.top + rect.height / 2;
+      if (
+        !rowCenters.some((rowCenter) => Math.abs(rowCenter - centerY) <= 12)
+      ) {
+        rowCenters.push(centerY);
+      }
+    }
+    return rowCenters.length;
+  });
+}
+
 async function noPageOverflow(page: Page) {
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
@@ -141,15 +169,28 @@ test.describe("mobile and foldable review", () => {
     const header = page.getByTestId("revision-header");
     await expect(page.getByTestId("revision-pending")).toHaveText("2");
     await touchControls(header);
+    await touchControls(page.getByTestId("revision-review-bar"));
     await touchControls(page.getByTestId("document-review-rail"));
     await readableText(richTextEditor(page));
+    const editorBoxBefore = await richTextEditor(page).boundingBox();
+    const railBoxFolded = await page
+      .getByTestId("document-review-rail")
+      .boundingBox();
+    expect(editorBoxBefore).toBeTruthy();
+    expect(railBoxFolded).toBeTruthy();
+    if (editorBoxBefore && railBoxFolded) {
+      expect(railBoxFolded.y).toBeGreaterThanOrEqual(
+        editorBoxBefore.y + editorBoxBefore.height - 2,
+      );
+    }
     const bounds = await header.boundingBox();
     expect
       .soft(
         bounds?.height,
         "The sticky toolbar must leave space for the document",
       )
-      .toBeLessThanOrEqual(240);
+      .toBeLessThanOrEqual(120);
+    expect(await headerRowCount(header)).toBeLessThanOrEqual(2);
     const editor = await richTextEditor(page).boundingBox();
     expect
       .soft(editor?.width, "Phone margins should leave a useful text column")
@@ -177,6 +218,48 @@ test.describe("mobile and foldable review", () => {
     await expect(page.getByTestId("revision-pending")).toHaveText("2");
   });
 
+  test("the mobile header stays within two rows across modes, views, and narrow phones @smoke", async ({
+    page,
+    request,
+  }) => {
+    const targetPath = writeProjectFile(project, "mobile-header.md", before);
+    await openReview(page, request, { targetPath });
+    const header = page.getByTestId("revision-header");
+
+    const verifyHeaderFitsTwoRows = async () => {
+      await expect(page.getByTestId("revision-more")).toBeVisible();
+      await touchControls(header);
+      await noPageOverflow(page);
+      expect(await headerRowCount(header)).toBeLessThanOrEqual(2);
+      const bounds = await header.boundingBox();
+      expect(bounds?.height ?? 0).toBeLessThanOrEqual(120);
+    };
+
+    await verifyHeaderFitsTwoRows();
+
+    await page.getByTestId("revision-mode").tap();
+    await page.getByTestId("revision-mode-suggest").tap();
+    await verifyHeaderFitsTwoRows();
+
+    await page.getByTestId("revision-view").tap();
+    await page.getByTestId("revision-view-rejected").tap();
+    await verifyHeaderFitsTwoRows();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await verifyHeaderFitsTwoRows();
+
+    await page.getByTestId("revision-view").tap();
+    await page.getByTestId("revision-view-changes").tap();
+    await verifyHeaderFitsTwoRows();
+
+    await page.setViewportSize({ width: 320, height: 640 });
+    await verifyHeaderFitsTwoRows();
+
+    await page.getByTestId("revision-mode").tap();
+    await page.getByTestId("revision-mode-edit").tap();
+    await verifyHeaderFitsTwoRows();
+  });
+
   test("unfolding preserves a pending suggestion, text selection and the original file @smoke", async ({
     page,
     request,
@@ -197,6 +280,18 @@ test.describe("mobile and foldable review", () => {
     );
     await readableText(richTextEditor(page));
     await touchControls(page.getByTestId("revision-header"));
+    await touchControls(page.getByTestId("revision-review-bar"));
+    const unfoldedEditorBox = await richTextEditor(page).boundingBox();
+    const unfoldedRailBox = await page
+      .getByTestId("document-review-rail")
+      .boundingBox();
+    expect(unfoldedEditorBox).toBeTruthy();
+    expect(unfoldedRailBox).toBeTruthy();
+    if (unfoldedEditorBox && unfoldedRailBox) {
+      expect(unfoldedRailBox.x).toBeGreaterThanOrEqual(
+        unfoldedEditorBox.x + unfoldedEditorBox.width - 2,
+      );
+    }
     await noPageOverflow(page);
     await page.setViewportSize({ width: 1100, height: 760 });
     await touchControls(page.getByTestId("revision-header"));

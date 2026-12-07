@@ -903,15 +903,15 @@
   transform: translateX(var(--review-layout-shift-x));
 }
 
-@media (min-width: 1100px) {
+@media (min-width: 700px) {
   .review-layout-grid {
     display: grid;
-    /* comments present: document on the left, fixed-width rail on the right */
-    --review-rail-width: 18rem;
+    /* Try harder to keep comments and suggestions inline on the right-hand side. */
+    --review-rail-width: clamp(13rem, 29vw, 17.5rem);
     grid-template-columns: minmax(0, 46.5rem) var(--review-rail-width);
     justify-content: center;
     align-items: start;
-    column-gap: 2rem;
+    column-gap: 0.75rem;
   }
 
   /* no comments: rail collapses to nothing and the document re-centers */
@@ -927,6 +927,20 @@
   .review-layout-grid > .review-layout-rail {
     grid-column: 2;
     min-width: 0;
+  }
+}
+
+@media (min-width: 900px) {
+  .review-layout-grid {
+    --review-rail-width: clamp(15rem, 27vw, 18rem);
+    column-gap: 1.25rem;
+  }
+}
+
+@media (min-width: 1100px) {
+  .review-layout-grid {
+    --review-rail-width: 18rem;
+    column-gap: 2rem;
   }
 }
 
@@ -997,6 +1011,7 @@
   .comment-content {
     font-size: 16px;
     line-height: 1.5;
+    overflow-wrap: anywhere;
   }
 
   .comment-thread-body-with-delete {
@@ -1009,14 +1024,35 @@
   }
 }
 
-@media (max-width: 1023px) {
-  .document-workspace {
+.comment-content {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1099px) and (min-width: 601px) {
+  .document-workspace,
+  .comparison-page {
     padding-inline: 16px;
   }
 
   .document-content-card,
   .revision-markdown {
     padding: 24px;
+  }
+
+  .comment-rail-card {
+    padding: 10px 12px;
+  }
+}
+
+@media (max-width: 899px) and (min-width: 601px) {
+  .document-workspace,
+  .comparison-page {
+    padding-inline: 12px;
+  }
+
+  .document-content-card,
+  .revision-markdown {
+    padding: 20px;
   }
 }
 

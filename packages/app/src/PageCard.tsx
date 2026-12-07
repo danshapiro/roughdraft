@@ -1,10 +1,3 @@
-import { pendingProposalMark } from "./pending-proposal-mark";
-import {
-  createReviewStatePlugin,
-  reviewDocumentJSON,
-  reviewState,
-  setReviewState,
-} from "./revision-review-state";
 import { reviewHistoryProposalIds } from "@roughdraft/rfm";
 import { Extension, type JSONContent } from "@tiptap/core";
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history";
@@ -55,6 +48,7 @@ import {
   editorStateToCriticMarkdown,
   getCommentDescendantIds,
 } from "./critic-markup";
+import { MarkdownCodeEditor } from "./DeferredMarkdownCodeEditor";
 import {
   type CriticChangeRailItem,
   DocumentReviewRail,
@@ -76,15 +70,19 @@ import {
 } from "./editor-extensions";
 import { LinkAffordances } from "./LinkAffordances";
 import { cn } from "./lib/utils";
-import { MarkdownCodeEditor } from "./DeferredMarkdownCodeEditor";
-import { markdownSourceGuard } from "./markdown-source-guard";
 import { splitYamlDocumentMetadata, toHtml } from "./markdown";
+import { markdownSourceGuard } from "./markdown-source-guard";
+import { pendingProposalMark } from "./pending-proposal-mark";
 import { resolveSuggestionsSource } from "./resolve-suggestion";
 import {
   applySuggestionDecisions,
   type ReviewDecision,
   reviewShortcut,
 } from "./review-decisions";
+import {
+  collectSelectedReviewChangeIds,
+  findChangeIdFromElement,
+} from "./review-selection";
 import {
   cleanRevisionNode,
   cleanSourceFromNode,
@@ -117,6 +115,7 @@ import {
   documentProposalIdentities,
   literalFrontmatterReviewIds,
 } from "./revision-proposal-identities";
+import type { ReferenceChange } from "./revision-reference";
 import { rebaseRemoteMetadata } from "./revision-remote-metadata";
 import {
   parseRemoteRevision,
@@ -127,6 +126,12 @@ import {
   rebaseRemoteTransaction,
 } from "./revision-remote-steps";
 import { serializeRevisionNode } from "./revision-review-cache";
+import {
+  createReviewStatePlugin,
+  reviewDocumentJSON,
+  reviewState,
+  setReviewState,
+} from "./revision-review-state";
 import type { RevisionRemoteAdapter } from "./revision-session";
 import {
   mergeSourceHistoryComments,
@@ -206,6 +211,8 @@ interface PageCardEditorSurfaceProps {
   forceResetKey?: string | null;
 }
 
+const WIDE_REVIEW_MEDIA_QUERY = "(min-width: 700px)";
+
 interface RichTextEditorSurfaceProps {
   page: Page;
   activeDocumentPath: string | null;
@@ -218,6 +225,7 @@ interface RichTextEditorSurfaceProps {
   backend: StorageBackend;
   onEditorReady?: (editor: Editor | null) => void;
   onCommentRailPresenceChange?: (hasCommentRailSpace: boolean) => void;
+  reserveReviewColumn?: boolean;
   controlledReview?: ControlledDocumentReview;
   beforeNavigate?: () => Promise<boolean>;
   editableReview?: EditableReviewSurface;
@@ -227,6 +235,11 @@ interface EditableReviewSurface {
   suggestions: CriticChangeRailItem[];
   disabled?: boolean;
   activeChangeId?: string | null;
+  activeChangeFocusNonce?: number;
+  onActiveChangeIdChange?: (changeId: string | null) => void;
+  referenceChanges?: readonly ReferenceChange[];
+  pendingChangeIds?: ReadonlySet<string>;
+  orderedChangeIds?: readonly string[];
   decisions: string[];
   materializedReferences?: string[];
   reviewed?: ReviewedChange[];
@@ -238,6 +251,7 @@ interface EditableReviewSurface {
   // Return true to handle or defer the action; false uses the native command.
   onAccept: (changeId: string, applyNative: () => void) => boolean;
   onReject: (changeId: string, applyNative: () => void) => boolean;
+  onDecideMany?: (changeIds: string[], decision: ReviewDecision) => boolean;
   onBlockedSuggestionEdit: () => void;
   markdownFlushRef?: RefObject<(() => void) | null>;
   sourceUpdateRef?: RefObject<
@@ -861,7 +875,7 @@ export function shouldDismissCommentThread(target: EventTarget | null) {
   if (!(target instanceof Element)) return true;
 
   return !target.closest(
-    '[data-comment-thread-container="true"], [data-suggestion-thread-container="true"], .comment-anchor[data-comment-ids], .critic-change[data-critic-change-id]',
+    '[data-comment-thread-container="true"], [data-suggestion-thread-container="true"], .comment-anchor[data-comment-ids], .critic-change[data-critic-change-id], [data-critic-block], [data-review-bar="true"], [data-testid="editor-context-menu"]',
   );
 }
 
@@ -879,6 +893,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
   backend,
   onEditorReady,
   onCommentRailPresenceChange,
+  reserveReviewColumn,
   controlledReview,
   beforeNavigate,
   editableReview,
@@ -898,7 +913,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
   const hoveredCommentIdRef = useRef<string | null>(null);
   const [isWideReview, setIsWideReview] = useState(() =>
     typeof window.matchMedia === "function"
-      ? window.matchMedia("(min-width: 1100px)").matches
+      ? window.matchMedia(WIDE_REVIEW_MEDIA_QUERY).matches
       : true,
   );
   useEffect(() => {
@@ -907,7 +922,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       typeof window.matchMedia !== "function"
     )
       return;
-    const query = window.matchMedia("(min-width: 1100px)");
+    const query = window.matchMedia(WIDE_REVIEW_MEDIA_QUERY);
     const update = () => setIsWideReview(query.matches);
     update();
     query.addEventListener("change", update);
@@ -1023,6 +1038,8 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
         : suggestion;
     });
   }, [suppliedSuggestions, criticChanges, isEditableReview, comments]);
+  const reviewSuggestionsRef = useRef(reviewSuggestions);
+  reviewSuggestionsRef.current = reviewSuggestions;
   const frontmatterRef = useRef<string | null>(parsedContent.frontmatter);
   const endmatterRef = useRef<string | null>(parsedContent.endmatter);
   const sourceCommentsRef = useRef<Map<string, CriticComment> | null>(null);
@@ -1037,9 +1054,16 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
   useEffect(() => {
     onCommentRailPresenceChange?.(
-      comments.size > 0 || reviewSuggestions.length > 0,
+      comments.size > 0 ||
+        reviewSuggestions.length > 0 ||
+        Boolean(draftSuggestion),
     );
-  }, [comments.size, reviewSuggestions.length, onCommentRailPresenceChange]);
+  }, [
+    comments.size,
+    draftSuggestion,
+    reviewSuggestions.length,
+    onCommentRailPresenceChange,
+  ]);
 
   const refreshCriticChanges = useCallback(() => {
     if (criticChangeFrameRef.current !== null || markdownTimer.current !== null)
@@ -2854,7 +2878,40 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     setSelectedChangeId((current) =>
       getPreferredCriticChangeId(activeChangeIds, current),
     );
+    const preferred = getPreferredCriticChangeId(
+      activeChangeIds,
+      selectedChangeIdRef.current,
+    );
+    if (preferred) {
+      editableReviewRef.current?.onActiveChangeIdChange?.(preferred);
+    }
   }, [activeChangeIds]);
+
+  const prevEditableActiveChangeRef = useRef<{
+    id: string | null;
+    nonce: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!isEditableReview) return;
+    const nextId = editableReview?.activeChangeId ?? null;
+    const nextNonce = editableReview?.activeChangeFocusNonce ?? 0;
+    const previous = prevEditableActiveChangeRef.current;
+    if (previous && previous.id === nextId && previous.nonce === nextNonce) {
+      return;
+    }
+    prevEditableActiveChangeRef.current = { id: nextId, nonce: nextNonce };
+    setSelectedChangeId(nextId);
+    if (nextId && selectedCommentIdRef.current) {
+      const attached = reviewSuggestionsRef.current
+        .find((item) => item.changeId === nextId)
+        ?.commentIds.includes(selectedCommentIdRef.current);
+      if (!attached) setSelectedCommentId(null);
+    }
+  }, [
+    editableReview?.activeChangeFocusNonce,
+    editableReview?.activeChangeId,
+    isEditableReview,
+  ]);
 
   useEffect(() => {
     if (!editor || isControlled || isEditableReview) return;
@@ -3020,6 +3077,10 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       }
     };
     const handleClick = (event: MouseEvent) => {
+      const clickedChangeId =
+        event.target instanceof Node
+          ? findChangeIdFromElement(event.target, root)
+          : null;
       const comment = findAnchor(
         event.target,
         ".comment-anchor[data-comment-ids]",
@@ -3028,13 +3089,21 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
         parseCommentIds(comment?.dataset.commentIds),
         selectedCommentIdRef.current,
       );
-      if (id) setSelectedCommentId(id);
-      const change = findAnchor(
-        event.target,
-        ".critic-change[data-critic-change-id]",
-      );
-      if (change?.dataset.criticChangeId)
-        setSelectedChangeId(change.dataset.criticChangeId);
+      if (id) {
+        setSelectedCommentId(id);
+        if (!clickedChangeId) {
+          const attached = selectedChangeIdRef.current
+            ? reviewSuggestionsRef.current
+                .find((item) => item.changeId === selectedChangeIdRef.current)
+                ?.commentIds.includes(id)
+            : false;
+          if (!attached) setSelectedChangeId(null);
+        }
+      }
+      if (clickedChangeId) {
+        setSelectedChangeId(clickedChangeId);
+        editableReviewRef.current?.onActiveChangeIdChange?.(clickedChangeId);
+      }
     };
     root.addEventListener("mouseover", handleMouseOver);
     root.addEventListener("mouseout", handleMouseOut);
@@ -3468,6 +3537,43 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     }
   }
 
+  const decideSuggestions = useCallback(
+    (changeIds: string[], decision: ReviewDecision) => {
+      const ids = [...new Set(changeIds)];
+      if (!ids.length) return;
+      const controlled = controlledReviewRef.current;
+      if (controlled) {
+        if (controlled.canDecide && !controlled.disabled) {
+          for (const id of ids) {
+            if (decision === "accept") controlled.onAccept(id);
+            else controlled.onReject(id);
+          }
+        }
+        return;
+      }
+      const currentEditor = editorRef.current;
+      if (!currentEditor) return;
+      const live = editableReviewRef.current;
+      if (!live) {
+        decideNativeSuggestions(ids, decision);
+        return;
+      }
+      if (live.disabled) return;
+      const singleId = ids.length === 1 ? ids[0] : undefined;
+      if (singleId !== undefined) {
+        decideSuggestion(singleId, decision);
+        return;
+      }
+      if (live.onDecideMany?.(ids, decision)) {
+        const resolved = new Set(ids);
+        setSelectedChangeId((id) => (id && resolved.has(id) ? null : id));
+        setHoveredChangeId((id) => (id && resolved.has(id) ? null : id));
+        refreshCriticChanges();
+      }
+    },
+    [decideNativeSuggestions, decideSuggestion, refreshCriticChanges],
+  );
+
   const acceptSuggestion = useCallback(
     (changeId: string) => decideSuggestion(changeId, "accept"),
     [decideSuggestion],
@@ -3595,11 +3701,18 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
   const selectComment = useCallback((commentId: string) => {
     setSelectedCommentId(commentId);
+    const attached = selectedChangeIdRef.current
+      ? reviewSuggestionsRef.current
+          .find((item) => item.changeId === selectedChangeIdRef.current)
+          ?.commentIds.includes(commentId)
+      : false;
+    if (!attached) setSelectedChangeId(null);
   }, []);
 
   const selectSuggestion = useCallback((changeId: string) => {
     setSelectedChangeId(changeId);
     setSelectedCommentId(null);
+    editableReviewRef.current?.onActiveChangeIdChange?.(changeId);
   }, []);
 
   const focusComment = useCallback((commentId: string) => {
@@ -3607,6 +3720,12 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     if (!currentEditor) return;
 
     setSelectedCommentId(commentId);
+    const attached = selectedChangeIdRef.current
+      ? reviewSuggestionsRef.current
+          .find((item) => item.changeId === selectedChangeIdRef.current)
+          ?.commentIds.includes(commentId)
+      : false;
+    if (!attached) setSelectedChangeId(null);
 
     const range = findCommentRange(currentEditor, commentId);
     if (range) {
@@ -3630,6 +3749,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
     setSelectedChangeId(changeId);
     setSelectedCommentId(null);
+    editableReviewRef.current?.onActiveChangeIdChange?.(changeId);
 
     const range = getCriticChangeRange(currentEditor, changeId);
     if (!range) {
@@ -3650,11 +3770,30 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     );
   }, []);
 
-  const hasReviewRail = comments.size > 0 || reviewSuggestions.length > 0;
+  const hasReviewRail =
+    comments.size > 0 ||
+    reviewSuggestions.length > 0 ||
+    Boolean(draftSuggestion);
   // Comparison versions share one reading column, even without visible cards.
-  const hasReviewColumn = isControlled || isEditableReview || hasReviewRail;
+  const hasReviewColumn =
+    reserveReviewColumn ?? (isControlled || isEditableReview || hasReviewRail);
   const documentShellRef =
     useReviewLayoutShiftAnimation<HTMLDivElement>(hasReviewColumn);
+  useEffect(() => {
+    void isWideReview;
+    if (!isControlled && !isEditableReview) return;
+    const frame = requestAnimationFrame(() => {
+      measureLayout();
+      refreshCriticChanges();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [
+    isControlled,
+    isEditableReview,
+    isWideReview,
+    measureLayout,
+    refreshCriticChanges,
+  ]);
   useEffect(() => {
     const shell = documentShellRef.current;
     if (!shell || !editor) return;
@@ -3693,6 +3832,31 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     return () => shell.removeEventListener("keydown", onKeyDown);
   }, [decideSuggestion, documentShellRef, editor]);
 
+  const editablePendingChangeIds = editableReview?.pendingChangeIds;
+  const pendingChangeIds = useMemo(
+    () =>
+      editablePendingChangeIds ??
+      (isControlled
+        ? undefined
+        : new Set(reviewSuggestions.map((item) => item.changeId))),
+    [editablePendingChangeIds, isControlled, reviewSuggestions],
+  );
+  const getSelectedChangeIds = useCallback(
+    (currentEditor: Editor) =>
+      collectSelectedReviewChangeIds({
+        doc: currentEditor.state.doc,
+        selection: currentEditor.state.selection,
+        referenceChanges: editableReviewRef.current?.referenceChanges,
+        pendingIds: pendingChangeIds,
+        domSelection: window.getSelection(),
+        editorDom: currentEditor.view.dom as HTMLElement,
+        orderedIds: editableReviewRef.current?.orderedChangeIds,
+      }),
+    [pendingChangeIds],
+  );
+  const canDecideFromMenu =
+    !isControlled && interactionMode !== "viewing" && !editableReview?.disabled;
+
   const activeComments = activeCommentIds
     .map((commentId) => comments.get(commentId))
     .filter((comment): comment is CriticComment => Boolean(comment));
@@ -3719,7 +3883,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     "document-comment-fallback mb-4",
     isControlled || isEditableReview || layout === "embedded-demo"
       ? "hidden"
-      : "min-[1100px]:hidden",
+      : "min-[700px]:hidden",
   );
   const reviewRailClass = cn(
     "document-comment-rail",
@@ -3727,7 +3891,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       ? "block px-4 pb-4 min-[900px]:p-0"
       : isControlled || isEditableReview
         ? "review-layout-rail block pb-6"
-        : "review-layout-rail hidden min-[1100px]:block",
+        : "review-layout-rail hidden min-[700px]:block",
   );
 
   return (
@@ -3809,6 +3973,18 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
                 editor={isControlled ? null : editor}
                 backend={backend}
                 resolveLinkUrl={resolveLinkUrl}
+                pendingChangeIds={pendingChangeIds}
+                getSelectedChangeIds={getSelectedChangeIds}
+                onAcceptChanges={
+                  canDecideFromMenu
+                    ? (ids) => decideSuggestions(ids, "accept")
+                    : undefined
+                }
+                onRejectChanges={
+                  canDecideFromMenu
+                    ? (ids) => decideSuggestions(ids, "reject")
+                    : undefined
+                }
                 onAddComment={
                   isControlled || interactionMode === "viewing"
                     ? undefined
@@ -3956,7 +4132,7 @@ const CodeEditorSurface = memo(function CodeEditorSurface({
     "document-comment-rail pointer-events-none invisible",
     layout === "embedded-demo"
       ? "block px-4 pb-4 min-[900px]:p-0"
-      : "review-layout-rail hidden min-[1100px]:block",
+      : "review-layout-rail hidden min-[700px]:block",
   );
   const documentShellRef =
     useReviewLayoutShiftAnimation<HTMLDivElement>(hasCommentRailSpace);

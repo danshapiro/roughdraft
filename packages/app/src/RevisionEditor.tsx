@@ -1,9 +1,4 @@
 import {
-  reviewDocumentJSON,
-  reviewState,
-  setReviewState,
-} from "./revision-review-state";
-import {
   closeHistory,
   isHistoryTransaction,
   redoDepth,
@@ -14,8 +9,6 @@ import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
 import { DecorationSet } from "@tiptap/pm/view";
 import type { Editor } from "@tiptap/react";
 import {
-  ArrowDown,
-  ArrowUp,
   Check,
   Copy,
   Download,
@@ -67,11 +60,13 @@ import {
   editorStateToCriticMarkdown,
 } from "./critic-markup";
 import { MarkdownCodeEditor } from "./DeferredMarkdownCodeEditor";
-import { splitYamlDocumentMetadata } from "./markdown";
 import {
   criticChangeHighlightPluginKey,
   explicitReviewEdit,
+  readCriticBlockChange,
 } from "./editor-extensions";
+import { cn } from "./lib/utils";
+import { splitYamlDocumentMetadata } from "./markdown";
 import {
   type DocumentInteractionMode,
   RichTextEditorSurface,
@@ -80,14 +75,18 @@ import { RevisionConflictBanner } from "./RevisionConflictBanner";
 import { RevisionDownloadDialog } from "./RevisionDownloadDialog";
 import { RevisionOutdatedFeedback } from "./RevisionOutdatedFeedback";
 import { RevisionRecoveryDialog } from "./RevisionRecoveryDialog";
+import { RevisionReviewBar } from "./RevisionReviewBar";
 import { RevisionSaveCopyDialog } from "./RevisionSaveCopyDialog";
 import {
   applySuggestionDecisions,
   type ReviewDecision,
   reviewShortcut,
-  reviewShortcutLabel,
 } from "./review-decisions";
-import { decideReviewChanges, suggestionDetail } from "./revision-bulk";
+import {
+  decideReviewChanges,
+  decideSelectedReviewChanges,
+  suggestionDetail,
+} from "./revision-bulk";
 import {
   cleanRevisionNode,
   cleanSourceFromNode,
@@ -130,13 +129,13 @@ import {
   withDocumentMetadata,
 } from "./revision-metadata";
 import { outcomeDocument } from "./revision-outcomes";
+import { preparePendingCandidateDraft } from "./revision-pending-candidate";
 import { measureRevision, measureRevisionAsync } from "./revision-performance";
 import {
   type RevisionView,
   useRevisionPreferences,
 } from "./revision-preferences";
 import { prepareRevisionEditorDraft } from "./revision-prepare";
-import { preparePendingCandidateDraft } from "./revision-pending-candidate";
 import {
   containsReviewIdentity,
   resolvePrivateCommentAnchor,
@@ -152,6 +151,11 @@ import {
   revertReferenceChange,
 } from "./revision-reference";
 import { serializeRevisionNode } from "./revision-review-cache";
+import {
+  reviewDocumentJSON,
+  reviewState,
+  setReviewState,
+} from "./revision-review-state";
 import type { RevisionRemoteAdapter } from "./revision-session";
 import {
   type InspectedDestination,
@@ -613,8 +617,19 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const [sendOpen, setSendOpen] = useState(false);
   const [comment, setComment] = useState("");
   const [activeChange, setActiveChange] = useState<string | null>(null);
+  const [activeChangeFocusNonce, setActiveChangeFocusNonce] = useState(0);
+  const lastActiveIndexRef = useRef(0);
+  const pendingScrollToActiveRef = useRef(false);
+  const decidedIdRef = useRef<string | null>(null);
+  const [hasReviewRail, setHasReviewRail] = useState(
+    () =>
+      reviewComments.length > 0 ||
+      initial.mode !== "document" ||
+      /\{\+\+|\{--|\{~~|\{>>|\{==/.test(source.markdown),
+  );
   const documentRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
+  const reviewBarRef = useRef<HTMLDivElement | null>(null);
   const camera = useComparisonReadingPosition(
     documentRef,
     headerRef,
@@ -1247,6 +1262,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           closeHistory(transaction).setMeta(explicitReviewEdit, true),
         );
         live.view.dispatch(closeHistory(live.state.tr));
+        lastActiveIndexRef.current = 0;
         setActiveChange(null);
         setActionError("");
       } catch (error) {
@@ -1254,6 +1270,61 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       }
     },
     [baseSide, reference, beginNativeDecision, finishNativeDecision],
+  );
+
+  const decideMany = useCallback(
+    (changeIds: string[], decision: ReviewDecision): boolean => {
+      const live = ownEditor.current;
+      if (!live) return false;
+      const ids = [...new Set(changeIds)];
+      if (!ids.length) return false;
+      const singleId = ids.length === 1 ? ids[0] : undefined;
+      if (singleId !== undefined) {
+        return deciding(singleId, decision === "accept");
+      }
+      try {
+        markdownFlushRef.current?.();
+        const selectedSet = new Set(ids);
+        const nativeIds = [
+          ...suggestionPositions(live.state.doc).keys(),
+        ].filter((id) => selectedSet.has(id));
+        const spelling = nativeIds.length
+          ? beginNativeDecision(nativeIds, decision)
+          : null;
+        const other =
+          reference === null ? null : referenceDocument(live.schema, reference);
+        const cachedRefs = referenceKey.getState(live.state) ?? noChanges;
+        const transaction = decideSelectedReviewChanges(
+          live.state,
+          other,
+          baseSide,
+          decision,
+          selectedSet,
+          true,
+          cachedRefs,
+        );
+        if (!transaction.docChanged) return false;
+        finishNativeDecision(spelling, transaction);
+        const hasRefs = cachedRefs.some(
+          (change) =>
+            !change.overlapsSuggestion &&
+            (selectedSet.has(change.item.changeId) ||
+              referenceChangeIds(change).some((id) => selectedSet.has(id))),
+        );
+        live.view.dispatch(
+          closeHistory(transaction)
+            .setMeta(referenceDecision, hasRefs)
+            .setMeta(explicitReviewEdit, true),
+        );
+        live.view.dispatch(closeHistory(live.state.tr));
+        setActionError("");
+        return true;
+      } catch (error) {
+        setActionError(error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    },
+    [baseSide, beginNativeDecision, deciding, finishNativeDecision, reference],
   );
 
   const renderedChanges = editor
@@ -1279,43 +1350,6 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     sendOpen ||
     Boolean(disk) ||
     copyLocked;
-  const reviewSurface = useMemo(
-    () => ({
-      suggestions: visibleChanges,
-      disabled: decisionsDisabled,
-      activeChangeId: activeChange,
-      decisions,
-      reviewed: source.reviewed,
-      materializedReferences: source.materializedReferences,
-      sourceUpdateRef,
-      remoteUpdateRef,
-      uiDraftStore,
-      cleanMarkdown: draft.cleanMarkdown,
-      copyLocked,
-      markdownFlushRef,
-      onMarkdownQueued,
-      comments: commentMap,
-      onCommentsChange: updateComments,
-      onAccept: (id: string) => deciding(id, true),
-      onReject: (id: string) => deciding(id, false),
-      onBlockedSuggestionEdit: () => setBlocked(true),
-    }),
-    [
-      activeChange,
-      commentMap,
-      deciding,
-      decisions,
-      decisionsDisabled,
-      onMarkdownQueued,
-      source.reviewed,
-      source.materializedReferences,
-      uiDraftStore,
-      draft.cleanMarkdown,
-      copyLocked,
-      updateComments,
-      visibleChanges,
-    ],
-  );
   const editorDoc = editor?.state.doc;
   const workingSource =
     (editorDoc && reviewState(editorDoc).sourceMetadata?.markdown) ??
@@ -1397,6 +1431,87 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       .map(([id]) => id);
   }, [decisions, editorDoc, renderedChanges, metadataPending]);
   const count = navigation.length;
+  const explicitActiveIndex = activeChange
+    ? navigation.indexOf(activeChange)
+    : -1;
+  const effectiveActiveIndex =
+    explicitActiveIndex >= 0
+      ? explicitActiveIndex
+      : count > 0
+        ? Math.min(Math.max(0, lastActiveIndexRef.current), count - 1)
+        : -1;
+  const effectiveActiveChange =
+    effectiveActiveIndex >= 0
+      ? (navigation[effectiveActiveIndex] ?? null)
+      : null;
+  if (effectiveActiveIndex >= 0) {
+    lastActiveIndexRef.current = effectiveActiveIndex;
+  }
+  const handleActiveChangeSelect = useCallback(
+    (id: string | null) => {
+      if (!id) return;
+      const index = navigation.indexOf(id);
+      if (index < 0) return;
+      lastActiveIndexRef.current = index;
+      setActiveChange(id);
+    },
+    [navigation],
+  );
+  const pendingChangeIds = useMemo(() => new Set(navigation), [navigation]);
+  const hasReviewColumn =
+    hasReviewRail ||
+    reviewComments.length > 0 ||
+    count > 0 ||
+    visibleChanges.length > 0;
+  const reviewSurface = useMemo(
+    () => ({
+      suggestions: visibleChanges,
+      disabled: decisionsDisabled,
+      activeChangeId: effectiveActiveChange,
+      activeChangeFocusNonce,
+      onActiveChangeIdChange: handleActiveChangeSelect,
+      referenceChanges: renderedChanges,
+      pendingChangeIds,
+      orderedChangeIds: navigation,
+      decisions,
+      reviewed: source.reviewed,
+      materializedReferences: source.materializedReferences,
+      sourceUpdateRef,
+      remoteUpdateRef,
+      uiDraftStore,
+      cleanMarkdown: draft.cleanMarkdown,
+      copyLocked,
+      markdownFlushRef,
+      onMarkdownQueued,
+      comments: commentMap,
+      onCommentsChange: updateComments,
+      onAccept: (id: string) => deciding(id, true),
+      onReject: (id: string) => deciding(id, false),
+      onDecideMany: decideMany,
+      onBlockedSuggestionEdit: () => setBlocked(true),
+    }),
+    [
+      commentMap,
+      activeChangeFocusNonce,
+      copyLocked,
+      decideMany,
+      deciding,
+      decisions,
+      decisionsDisabled,
+      draft.cleanMarkdown,
+      effectiveActiveChange,
+      handleActiveChangeSelect,
+      navigation,
+      onMarkdownQueued,
+      pendingChangeIds,
+      renderedChanges,
+      source.materializedReferences,
+      source.reviewed,
+      uiDraftStore,
+      updateComments,
+      visibleChanges,
+    ],
+  );
   const persistedDraft = session.draft ?? seed;
   const reviewSaved =
     !markdownQueued &&
@@ -1416,36 +1531,117 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     !session.targetChanged;
   const filename = pathLeaf(destination ?? (sourcePath || "Untitled.md"));
 
-  function navigate(direction: -1 | 1) {
-    const index = activeChange ? navigation.indexOf(activeChange) : -1;
-    const id =
-      navigation[
-        index < 0
-          ? direction === 1
-            ? 0
-            : count - 1
-          : (index + direction + count) % count
-      ];
-    if (!id) return;
+  const findChangeElement = useCallback((id: string): HTMLElement | null => {
+    const root = documentRef.current;
+    if (!root) return null;
     const anchors = [
-      ...(documentRef.current?.querySelectorAll<HTMLElement>(
-        "[data-critic-change-id]",
-      ) ?? []),
-    ];
-    const target =
-      anchors.find((anchor) => anchor.dataset.criticChangeId === id) ??
-      documentRef.current?.querySelector<HTMLElement>(
-        `[data-review-rail-anchor="${CSS.escape(id)}"]`,
-      );
-    if (!target) return;
+      ...root.querySelectorAll<HTMLElement>("[data-critic-change-id]"),
+    ].filter((anchor) => anchor.dataset.criticChangeId === id);
+    const visibleAnchor =
+      anchors.find((anchor) => anchor.getBoundingClientRect().height > 0) ??
+      anchors[0];
+    if (visibleAnchor) return visibleAnchor;
+    const blockAnchor = [
+      ...root.querySelectorAll<HTMLElement>("[data-critic-block]"),
+    ].find((element) => readCriticBlockChange(element)?.changeId === id);
+    if (blockAnchor) return blockAnchor;
+    return root.querySelector<HTMLElement>(
+      `[data-review-rail-anchor="${CSS.escape(id)}"]`,
+    );
+  }, []);
+
+  const isElementInReadingBand = useCallback((element: HTMLElement | null) => {
+    if (!element) return false;
+    const rect = element.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    const headerBottom =
+      (headerRef.current?.getBoundingClientRect().bottom ?? 0) + 8;
+    const barTop =
+      (reviewBarRef.current?.getBoundingClientRect().top ??
+        window.innerHeight) - 12;
+    if (rect.height > Math.max(0, barTop - headerBottom)) {
+      return rect.top >= headerBottom && rect.top <= barTop;
+    }
+    return rect.top >= headerBottom && rect.bottom <= barTop;
+  }, []);
+
+  const scrollToChange = useCallback(
+    (id: string, options?: { onlyIfOutsideBand?: boolean }) => {
+      const target = findChangeElement(id);
+      if (!target) return;
+      if (options?.onlyIfOutsideBand && isElementInReadingBand(target)) return;
+      const top =
+        target.getBoundingClientRect().top +
+        window.scrollY -
+        (headerRef.current?.offsetHeight ?? 0) -
+        16;
+      window.scrollTo({ top: Math.max(0, top), behavior: "instant" });
+    },
+    [findChangeElement, isElementInReadingBand],
+  );
+
+  function navigate(direction: -1 | 1) {
+    if (!count) return;
+    let targetIndex: number;
+    const firstChange = navigation[0];
+    if (
+      direction === 1 &&
+      activeChange === null &&
+      firstChange !== undefined &&
+      !isElementInReadingBand(findChangeElement(firstChange))
+    ) {
+      targetIndex = 0;
+    } else {
+      targetIndex = (effectiveActiveIndex + direction + count) % count;
+    }
+    const id = navigation[targetIndex];
+    if (!id) return;
+    lastActiveIndexRef.current = targetIndex;
     setActiveChange(id);
-    const top =
-      target.getBoundingClientRect().top +
-      window.scrollY -
-      (headerRef.current?.offsetHeight ?? 0) -
-      16;
-    window.scrollTo({ top: Math.max(0, top), behavior: "instant" });
+    setActiveChangeFocusNonce((current) => current + 1);
+    scrollToChange(id);
   }
+
+  function jumpToCurrentChange() {
+    if (!effectiveActiveChange) return;
+    setActiveChange(effectiveActiveChange);
+    setActiveChangeFocusNonce((current) => current + 1);
+    scrollToChange(effectiveActiveChange);
+  }
+
+  function decideCurrent(decision: ReviewDecision) {
+    if (!effectiveActiveChange || decisionsDisabled) return;
+    const currentId = effectiveActiveChange;
+    const nextIndex =
+      effectiveActiveIndex + 1 < count ? effectiveActiveIndex : 0;
+    lastActiveIndexRef.current = nextIndex;
+    pendingScrollToActiveRef.current = true;
+    decidedIdRef.current = currentId;
+    if (!deciding(currentId, decision === "accept")) {
+      pendingScrollToActiveRef.current = false;
+      decidedIdRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    if (!pendingScrollToActiveRef.current) return;
+    if (decidedIdRef.current && navigation.includes(decidedIdRef.current)) {
+      return;
+    }
+    pendingScrollToActiveRef.current = false;
+    decidedIdRef.current = null;
+    if (!effectiveActiveChange) {
+      setActiveChange(null);
+      return;
+    }
+    setActiveChange(effectiveActiveChange);
+    setActiveChangeFocusNonce((current) => current + 1);
+    const id = effectiveActiveChange;
+    const frame = requestAnimationFrame(() =>
+      scrollToChange(id, { onlyIfOutsideBand: true }),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [effectiveActiveChange, navigation, scrollToChange]);
 
   function revealReopenedPassage() {
     const passage = reopenedPassage.current;
@@ -1650,6 +1846,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       </>
     );
   };
+  const showReviewBar = formatted && !previewing && count > 0;
   const conflictBanner = liveConflict && (
     <RevisionConflictBanner
       conflict={liveConflict}
@@ -1972,88 +2169,6 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                   <Redo2 />
                 </TipButton>
               </div>
-              <div
-                data-toolbar-primary
-                className="revision-tool-group revision-navigation"
-                aria-label="Change navigation"
-                role="group"
-                onKeyDown={(event) => {
-                  const decision = reviewShortcut(event.nativeEvent);
-                  const id = activeChange;
-                  if (
-                    !decision ||
-                    !id ||
-                    !navigation.includes(id) ||
-                    decisionsDisabled
-                  )
-                    return;
-                  event.preventDefault();
-                  if (event.repeat || deciding(id, decision === "accept"))
-                    return;
-                  editor?.view.dispatch(closeHistory(editor.state.tr));
-                  if (decision === "accept")
-                    editor?.commands.acceptCriticChange(id);
-                  else editor?.commands.rejectCriticChange(id);
-                  editor?.view.dispatch(closeHistory(editor.state.tr));
-                }}
-              >
-                <TipButton
-                  tip="Previous change"
-                  aria-label="Previous change"
-                  data-testid="revision-previous-change"
-                  variant="ghost"
-                  size="icon"
-                  disabled={!formatted || previewing || !count}
-                  onClick={() => navigate(-1)}
-                >
-                  <ArrowUp />
-                </TipButton>
-                <span
-                  className="tabular-nums text-xs text-muted-foreground"
-                  data-testid="revision-pending"
-                  title="Unreviewed changes and pending suggestions"
-                >
-                  {count || ""}
-                </span>
-                <TipButton
-                  tip="Next change"
-                  aria-label="Next change"
-                  data-testid="revision-next-change"
-                  variant="ghost"
-                  size="icon"
-                  disabled={!formatted || previewing || !count}
-                  onClick={() => navigate(1)}
-                >
-                  <ArrowDown />
-                </TipButton>
-                {formatted &&
-                  !previewing &&
-                  interaction !== "viewing" &&
-                  count > 0 && (
-                    <>
-                      <TipButton
-                        tip={`Accept pending changes. Current change: ${reviewShortcutLabel("accept")}`}
-                        variant="outline"
-                        size="sm"
-                        disabled={decisionsDisabled}
-                        data-testid="revision-accept-all"
-                        onClick={() => decideAll("accept")}
-                      >
-                        Accept all
-                      </TipButton>
-                      <TipButton
-                        tip={`Reject pending changes. Current change: ${reviewShortcutLabel("reject")}`}
-                        variant="outline"
-                        size="sm"
-                        disabled={decisionsDisabled}
-                        data-testid="revision-reject-all"
-                        onClick={() => decideAll("reject")}
-                      >
-                        Reject all
-                      </TipButton>
-                    </>
-                  )}
-              </div>
               {secondaryTools()}
               {compactTools && (
                 <Popover open={moreOpen} onOpenChange={setMoreOpen}>
@@ -2063,11 +2178,12 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                         variant="outline"
                         aria-label="More actions"
                         data-testid="revision-more"
+                        className="revision-more-button"
                       />
                     }
                   >
                     <MoreHorizontal />
-                    More
+                    <span className="revision-more-label">More</span>
                   </PopoverTrigger>
                   <PopoverContent
                     className="revision-more-actions"
@@ -2086,16 +2202,23 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
               >
                 <div className="revision-tool-group" />
                 {secondaryTools(true)}
-                <Button variant="outline" data-toolbar-overflow>
+                <Button
+                  variant="outline"
+                  data-toolbar-overflow
+                  className="revision-more-button"
+                >
                   <MoreHorizontal />
-                  More
+                  <span className="revision-more-label">More</span>
                 </Button>
               </div>
             </div>
           </div>
         </header>
         <main
-          className="revision-page comparison-page"
+          className={cn(
+            "revision-page comparison-page",
+            showReviewBar && "revision-page--with-review-bar",
+          )}
           data-testid="revision-page"
         >
           {(recoveryError || (actionError && !sendOpen)) && (
@@ -2221,6 +2344,8 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                 }}
                 backend={backend}
                 onEditorReady={receiveEditor}
+                onCommentRailPresenceChange={setHasReviewRail}
+                reserveReviewColumn={hasReviewColumn}
                 editableReview={reviewSurface}
               />
               {(commentHistory.current.past.length > 0 ||
@@ -2285,6 +2410,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                     onMarkdownChange={() => {}}
                     interactionMode="viewing"
                     backend={previewBackend}
+                    reserveReviewColumn={hasReviewColumn}
                     controlledReview={{
                       doc: preview.doc,
                       suggestions: [],
@@ -2307,7 +2433,12 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             {!formatted && (
               <>
                 <div hidden={previewing}>
-                  <div className="review-layout-grid">
+                  <div
+                    className={cn(
+                      "review-layout-grid",
+                      !hasReviewColumn && "review-layout-grid--centered",
+                    )}
+                  >
                     <div
                       className="review-layout-main revision-markdown"
                       data-comparison-anchor="unit-0"
@@ -2365,7 +2496,12 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                   </div>
                 </div>
                 {previewing && (
-                  <div className="review-layout-grid">
+                  <div
+                    className={cn(
+                      "review-layout-grid",
+                      !hasReviewColumn && "review-layout-grid--centered",
+                    )}
+                  >
                     <div
                       className="review-layout-main revision-markdown"
                       data-comparison-anchor="unit-0"
@@ -2387,6 +2523,32 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           </div>
           <RevisionOutdatedFeedback draft={draft} />
         </main>
+        {showReviewBar ? (
+          <RevisionReviewBar
+            barRef={reviewBarRef}
+            currentIndex={effectiveActiveIndex}
+            total={count}
+            canDecide={interaction !== "viewing"}
+            disabled={decisionsDisabled}
+            onPrevious={() => navigate(-1)}
+            onNext={() => navigate(1)}
+            onJumpToCurrent={jumpToCurrentChange}
+            onAcceptCurrent={() => decideCurrent("accept")}
+            onRejectCurrent={() => decideCurrent("reject")}
+            onAcceptAll={() => decideAll("accept")}
+            onRejectAll={() => decideAll("reject")}
+            onShortcutKeyDown={(event) => {
+              const decision = reviewShortcut(event.nativeEvent);
+              if (!decision || decisionsDisabled) return;
+              event.preventDefault();
+              if (!event.repeat) decideCurrent(decision);
+            }}
+          />
+        ) : (
+          <span className="sr-only" data-testid="revision-pending">
+            {count || ""}
+          </span>
+        )}
         <Dialog
           open={historyOpen}
           onOpenChange={setHistoryOpen}

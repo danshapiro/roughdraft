@@ -252,14 +252,13 @@ test.describe("the single revision editor", () => {
       { beforePath, afterPath },
       { autosave: afterPath },
     );
-    const next = page.getByTestId("revision-next-change");
+    const position = page.getByTestId("revision-change-position");
     const modifier = process.platform === "darwin" ? "Meta" : "Control";
-    await next.click();
+    await position.click();
     await page.keyboard.press(`${modifier}+Alt+A`);
     await expect(page.getByTestId("revision-pending")).toHaveText("1");
     expect(contents(afterPath)).toBe(newText);
 
-    await next.click();
     await page.keyboard.press(`${modifier}+Alt+R`);
     await expect
       .poll(() => contents(afterPath))
