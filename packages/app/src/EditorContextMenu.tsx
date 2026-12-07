@@ -1,14 +1,9 @@
 import type { Editor } from "@tiptap/react";
 import { useEditorState } from "@tiptap/react";
-import type { CSSProperties, ReactNode } from "react";
-import { createPortal } from "react-dom";
-import { Button } from "./components/ui/button";
-import { Input } from "./components/ui/input";
-import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bold,
-  Code2,
   Check,
+  Code2,
   ExternalLink,
   Italic,
   Link2,
@@ -19,22 +14,41 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import type { CSSProperties, ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
 import {
   getAddCommentShortcutLabel,
   matchesAddCommentShortcut,
 } from "./comment-shortcuts";
+import { Button } from "./components/ui/button";
+import { Input } from "./components/ui/input";
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "./components/ui/tooltip";
 import { toHtml } from "./markdown";
+import {
+  findChangeIdFromElement,
+  resolveContextMenuChangeIds,
+} from "./review-selection";
 import type { StorageBackend } from "./storage";
 
 interface EditorContextMenuProps {
   editor: Editor | null;
   backend: StorageBackend;
   resolveLinkUrl?: (path: string) => string | null;
+  pendingChangeIds?: ReadonlySet<string>;
+  getSelectedChangeIds?: (editor: Editor) => string[];
+  onAcceptChanges?: (changeIds: string[]) => void;
+  onRejectChanges?: (changeIds: string[]) => void;
   onAddComment?: () => void;
   onSuggestDeletion?: () => void;
   onSuggestReplacement?: () => void;
@@ -45,11 +59,13 @@ interface EditorContextMenuProps {
 interface MenuPosition {
   x: number;
   y: number;
+  changeIds: string[];
 }
 
 interface SelectionActionPosition {
   left: number;
   top: number;
+  changeIds: string[];
 }
 
 interface LinkPopoverState {
@@ -210,6 +226,10 @@ export function EditorContextMenu({
   editor,
   backend,
   resolveLinkUrl,
+  pendingChangeIds,
+  getSelectedChangeIds,
+  onAcceptChanges,
+  onRejectChanges,
   onAddComment,
   onSuggestDeletion,
   onSuggestReplacement,
@@ -254,10 +274,6 @@ export function EditorContextMenu({
       isOrderedListActive: currentEditor?.isActive("orderedList") ?? false,
       isBlockquoteActive: currentEditor?.isActive("blockquote") ?? false,
       isLinkActive: currentEditor?.isActive("link") ?? false,
-      activeCriticChangeId:
-        (currentEditor?.getAttributes("criticChange").changeId as
-          | string
-          | null) ?? null,
       canToggleBold:
         currentEditor?.can().chain().focus().toggleBold().run() ?? false,
       canToggleItalic:
@@ -279,7 +295,6 @@ export function EditorContextMenu({
     isOrderedListActive: false,
     isBlockquoteActive: false,
     isLinkActive: false,
-    activeCriticChangeId: null,
     canToggleBold: false,
     canToggleItalic: false,
     canToggleCode: false,
@@ -295,6 +310,9 @@ export function EditorContextMenu({
   const closeLinkPopover = useCallback(() => {
     setLinkPopoverState(null);
   }, []);
+
+  const getSelectedChangeIdsRef = useRef(getSelectedChangeIds);
+  getSelectedChangeIdsRef.current = getSelectedChangeIds;
 
   const updateSelectionActionPosition = useCallback(() => {
     if (
@@ -326,12 +344,40 @@ export function EditorContextMenu({
 
     const nextLeft = boundingRect.left + boundingRect.width / 2;
     const nextTop = boundingRect.top - 14;
+    const changeIds = getSelectedChangeIdsRef.current?.(editor) ?? [];
 
-    setSelectionActionPosition({
-      left: nextLeft,
-      top: nextTop,
-    });
+    setSelectionActionPosition((current) =>
+      current &&
+      current.left === nextLeft &&
+      current.top === nextTop &&
+      current.changeIds.length === changeIds.length &&
+      current.changeIds.every((id, index) => id === changeIds[index])
+        ? current
+        : { left: nextLeft, top: nextTop, changeIds },
+    );
   }, [editor, onSuggestInsertion]);
+
+  useEffect(() => {
+    void pendingChangeIds;
+    if (editor?.isFocused && !editor.state.selection.empty) {
+      updateSelectionActionPosition();
+    }
+  }, [editor, pendingChangeIds, updateSelectionActionPosition]);
+
+  useLayoutEffect(() => {
+    if (!position || !menuRef.current) return;
+    const rect = menuRef.current.getBoundingClientRect();
+    const left = Math.max(
+      8,
+      Math.min(position.x, window.innerWidth - rect.width - 8),
+    );
+    const top = Math.max(
+      8,
+      Math.min(position.y, window.innerHeight - rect.height - 8),
+    );
+    menuRef.current.style.left = `${left}px`;
+    menuRef.current.style.top = `${top}px`;
+  }, [position]);
 
   const updateLinkPopover = useCallback(() => {
     setLinkPopoverState((current) => {
@@ -660,7 +706,28 @@ export function EditorContextMenu({
       onContextMenu={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        setPosition({ x: event.clientX, y: event.clientY });
+        const clickedChangeId = findChangeIdFromElement(
+          event.target as Node,
+          containerRef.current,
+        );
+        const hasDomSelection = Boolean(
+          containerRef.current &&
+            getContainedSelectionRange(containerRef.current),
+        );
+        const hasSelection = Boolean(
+          editor && (!editor.state.selection.empty || hasDomSelection),
+        );
+        const selectedChangeIds =
+          editor && hasSelection ? (getSelectedChangeIds?.(editor) ?? []) : [];
+        const caretChangeIds =
+          editor && !hasSelection ? (getSelectedChangeIds?.(editor) ?? []) : [];
+        const changeIds = resolveContextMenuChangeIds({
+          clickedChangeId,
+          selectedChangeIds,
+          caretChangeIds,
+          pendingIds: pendingChangeIds,
+        });
+        setPosition({ x: event.clientX, y: event.clientY, changeIds });
       }}
     >
       {children}
@@ -740,55 +807,49 @@ export function EditorContextMenu({
                     onClick={openLinkPopover}
                   />
                 </div>
-                {selectionMenuState.activeCriticChangeId ? (
-                  <div className="grid grid-cols-2 gap-1">
+                {renderedSelectionMenu.changeIds.length > 0 &&
+                onAcceptChanges &&
+                onRejectChanges ? (
+                  <div className="mt-1 grid grid-cols-2 gap-1">
                     <button
                       type="button"
                       data-testid="selection-menu-action-accept-suggestion"
-                      className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-emerald-700 transition hover:bg-emerald-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
+                      className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-emerald-700 dark:text-emerald-300 transition hover:bg-emerald-50 dark:hover:bg-emerald-950/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
                       onMouseDown={(event) => {
                         event.preventDefault();
                         event.stopPropagation();
                       }}
                       onClick={() => {
-                        if (selectionMenuState.activeCriticChangeId) {
-                          editor
-                            ?.chain()
-                            .focus()
-                            .acceptCriticChange(
-                              selectionMenuState.activeCriticChangeId,
-                            )
-                            .run();
-                        }
+                        onAcceptChanges(renderedSelectionMenu.changeIds);
                         setSelectionActionPosition(null);
                       }}
                     >
                       <Check className="size-4" />
-                      <span>Accept</span>
+                      <span>
+                        {renderedSelectionMenu.changeIds.length === 1
+                          ? "Accept"
+                          : `Accept ${renderedSelectionMenu.changeIds.length}`}
+                      </span>
                     </button>
                     <button
                       type="button"
                       data-testid="selection-menu-action-reject-suggestion"
-                      className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-rose-700 transition hover:bg-rose-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
+                      className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-rose-700 dark:text-rose-300 transition hover:bg-rose-50 dark:hover:bg-rose-950/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
                       onMouseDown={(event) => {
                         event.preventDefault();
                         event.stopPropagation();
                       }}
                       onClick={() => {
-                        if (selectionMenuState.activeCriticChangeId) {
-                          editor
-                            ?.chain()
-                            .focus()
-                            .rejectCriticChange(
-                              selectionMenuState.activeCriticChangeId,
-                            )
-                            .run();
-                        }
+                        onRejectChanges(renderedSelectionMenu.changeIds);
                         setSelectionActionPosition(null);
                       }}
                     >
                       <X className="size-4" />
-                      <span>Reject</span>
+                      <span>
+                        {renderedSelectionMenu.changeIds.length === 1
+                          ? "Reject"
+                          : `Reject ${renderedSelectionMenu.changeIds.length}`}
+                      </span>
                     </button>
                   </div>
                 ) : null}
@@ -920,6 +981,56 @@ export function EditorContextMenu({
           className="fixed z-[200] min-w-44 rounded-2xl border border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-slate-800/95 p-1.5 shadow-[0_18px_48px_rgba(15,23,42,0.16)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.4)] backdrop-blur-xl"
           style={{ left: position.x, top: position.y }}
         >
+          {position.changeIds.length > 0 &&
+          onAcceptChanges &&
+          onRejectChanges ? (
+            <>
+              <button
+                type="button"
+                data-testid="editor-context-menu-action-accept-suggestion"
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium text-emerald-700 dark:text-emerald-300 transition hover:bg-emerald-50 dark:hover:bg-emerald-950/60"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
+                onClick={() => {
+                  onAcceptChanges(position.changeIds);
+                  close();
+                }}
+              >
+                <Check className="size-4 shrink-0" />
+                <span>
+                  {position.changeIds.length === 1
+                    ? "Accept change"
+                    : `Accept ${position.changeIds.length} changes`}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="editor-context-menu-action-reject-suggestion"
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium text-rose-700 dark:text-rose-300 transition hover:bg-rose-50 dark:hover:bg-rose-950/60"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
+                onClick={() => {
+                  onRejectChanges(position.changeIds);
+                  close();
+                }}
+              >
+                <X className="size-4 shrink-0" />
+                <span>
+                  {position.changeIds.length === 1
+                    ? "Reject change"
+                    : `Reject ${position.changeIds.length} changes`}
+                </span>
+              </button>
+              <div
+                className="my-1 h-px bg-slate-100 dark:bg-slate-700"
+                aria-hidden="true"
+              />
+            </>
+          ) : null}
           <button
             type="button"
             data-testid="editor-context-menu-action-add-comment"
@@ -971,52 +1082,6 @@ export function EditorContextMenu({
           >
             Suggest replacement
           </button>
-          {selectionMenuState.activeCriticChangeId ? (
-            <>
-              <div
-                className="my-1 h-px bg-slate-100 dark:bg-slate-700"
-                aria-hidden="true"
-              />
-              <button
-                type="button"
-                data-testid="editor-context-menu-action-accept-suggestion"
-                className="block w-full rounded-xl px-3 py-2 text-left text-sm text-emerald-700 transition hover:bg-emerald-50"
-                onClick={() => {
-                  if (selectionMenuState.activeCriticChangeId) {
-                    editor
-                      ?.chain()
-                      .focus()
-                      .acceptCriticChange(
-                        selectionMenuState.activeCriticChangeId,
-                      )
-                      .run();
-                  }
-                  close();
-                }}
-              >
-                Accept suggestion
-              </button>
-              <button
-                type="button"
-                data-testid="editor-context-menu-action-reject-suggestion"
-                className="block w-full rounded-xl px-3 py-2 text-left text-sm text-rose-700 transition hover:bg-rose-50"
-                onClick={() => {
-                  if (selectionMenuState.activeCriticChangeId) {
-                    editor
-                      ?.chain()
-                      .focus()
-                      .rejectCriticChange(
-                        selectionMenuState.activeCriticChangeId,
-                      )
-                      .run();
-                  }
-                  close();
-                }}
-              >
-                Reject suggestion
-              </button>
-            </>
-          ) : null}
           <button
             type="button"
             data-testid="editor-context-menu-action-paste"

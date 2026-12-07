@@ -1,4 +1,3 @@
-import { reviewState, setReviewState } from "./revision-review-state";
 import type { Node } from "@tiptap/pm/model";
 import { EditorState, type Transaction } from "@tiptap/pm/state";
 import { ReplaceStep } from "@tiptap/pm/transform";
@@ -21,10 +20,18 @@ import {
 import { suggestionPositions } from "./revision-projection";
 import {
   type BaseSide,
+  type ReferenceChange,
   referenceChangeIds,
   referenceChanges,
   revertReferenceChange,
 } from "./revision-reference";
+import { reviewState, setReviewState } from "./revision-review-state";
+
+interface BulkDecisionTarget {
+  selectedIds?: ReadonlySet<string>;
+  scope: "all" | "metadata";
+  cachedReferences?: readonly ReferenceChange[];
+}
 
 export function suggestionDetail(doc: Node, id: string) {
   let from = doc.content.size;
@@ -55,27 +62,72 @@ export function suggestionDetail(doc: Node, id: string) {
   return { from, to, oldText, newText };
 }
 
-/** Shared semantics for real bulk decisions and detached outcome previews. */
-export function decideReviewChanges(
+function applyBulkDecisions(
   state: EditorState,
   reference: Node | null,
   base: BaseSide,
   decision: ReviewDecision,
   record: boolean,
-  scope: "all" | "metadata" = "all",
+  target: BulkDecisionTarget,
 ): Transaction {
   const tr = state.tr;
   const ignored = new Set<string>(
     record ? (reviewState(state.doc).kept ?? []) : [],
   );
+  const { selectedIds, scope, cachedReferences } = target;
+  const matchesSelected = (id: string) => !selectedIds || selectedIds.has(id);
+  const matchesReference = (change: ReferenceChange) =>
+    !selectedIds ||
+    selectedIds.has(change.item.changeId) ||
+    referenceChangeIds(change).some((id) => selectedIds.has(id));
+
   const natives =
-    scope === "metadata" ? [] : [...suggestionPositions(state.doc).keys()];
-  const initialReferences =
-    reference && scope !== "metadata"
-      ? referenceChanges(reference, state.doc, base).filter(
-          (change) => !ignored.has(change.item.changeId),
-        )
-      : [];
+    scope === "metadata"
+      ? []
+      : [...suggestionPositions(state.doc).keys()].filter(matchesSelected);
+  const baseReferences =
+    scope === "metadata"
+      ? []
+      : (cachedReferences ??
+        (reference ? referenceChanges(reference, state.doc, base) : []));
+  const initialReferences = baseReferences.filter(
+    (change) =>
+      !ignored.has(change.item.changeId) &&
+      (!selectedIds ||
+        (!change.overlapsSuggestion && matchesReference(change))),
+  );
+  const selectedRefMemberIds = new Set(
+    initialReferences.flatMap(referenceChangeIds),
+  );
+
+  const source = reviewState(state.doc).sourceMetadata?.markdown;
+  const otherSource =
+    reference && reviewState(reference).sourceMetadata?.markdown;
+  const beforeMetadata = documentMetadata(source ?? "");
+  const otherMetadata = documentMetadata(otherSource ?? "");
+  const frontmatterInContent = Boolean(
+    state.doc.attrs.frontmatterInContent ||
+      state.doc.firstChild?.type.name === "yamlFrontmatter" ||
+      reference?.firstChild?.type.name === "yamlFrontmatter",
+  );
+  const metadataPending =
+    source !== undefined &&
+    otherSource !== undefined &&
+    (frontmatterInContent
+      ? beforeMetadata.endmatter !== otherMetadata.endmatter
+      : !sameMetadata(beforeMetadata, otherMetadata)) &&
+    !ignored.has("document-metadata") &&
+    matchesSelected("document-metadata");
+
+  if (
+    selectedIds &&
+    natives.length === 0 &&
+    initialReferences.length === 0 &&
+    !metadataPending
+  ) {
+    return tr;
+  }
+
   const passages = [
     ...initialReferences.map((change) => ({
       ...change,
@@ -95,16 +147,27 @@ export function decideReviewChanges(
     if (!applySuggestionDecisions(tr, natives, decision))
       throw new Error("A suggestion moved. Review it before deciding.");
   };
-  if (decision === "reject") nativeDecisions();
-  const refs =
+  if (decision === "reject" && natives.length > 0) nativeDecisions();
+  const findMatchingLiveReferences = () =>
     reference && scope !== "metadata"
       ? referenceChanges(reference, tr.doc, base)
           .filter(
             (change) =>
-              !change.overlapsSuggestion && !ignored.has(change.item.changeId),
+              !change.overlapsSuggestion &&
+              !ignored.has(change.item.changeId) &&
+              (!selectedIds ||
+                referenceChangeIds(change).some((id) =>
+                  selectedRefMemberIds.has(id),
+                )),
           )
           .sort((a, b) => b.from - a.from || b.to - a.to)
       : [];
+  const refs =
+    selectedIds && initialReferences.length === 0
+      ? []
+      : selectedIds && !(natives.length > 0 && decision === "reject")
+        ? [...initialReferences].sort((a, b) => b.from - a.from || b.to - a.to)
+        : findMatchingLiveReferences();
   for (const change of refs) {
     if ((decision === "accept") === (base === "new")) {
       if (record)
@@ -115,32 +178,27 @@ export function decideReviewChanges(
           ]),
         ]);
     } else {
-      const next = revertReferenceChange(
+      let next = revertReferenceChange(
         EditorState.create({ doc: tr.doc }),
         change,
       );
+      if (!next && selectedIds && reference) {
+        const changeMembers = new Set(referenceChangeIds(change));
+        const liveMatch = findMatchingLiveReferences().find((candidate) =>
+          referenceChangeIds(candidate).some((id) => changeMembers.has(id)),
+        );
+        if (liveMatch) {
+          next = revertReferenceChange(
+            EditorState.create({ doc: tr.doc }),
+            liveMatch,
+          );
+        }
+      }
       if (!next) throw new Error("A passage moved. Review it before deciding.");
       append(next);
     }
   }
-  if (decision === "accept") nativeDecisions();
-  const source = reviewState(state.doc).sourceMetadata?.markdown;
-  const otherSource =
-    reference && reviewState(reference).sourceMetadata?.markdown;
-  const beforeMetadata = documentMetadata(source ?? "");
-  const otherMetadata = documentMetadata(otherSource ?? "");
-  const frontmatterInContent = Boolean(
-    state.doc.attrs.frontmatterInContent ||
-      state.doc.firstChild?.type.name === "yamlFrontmatter" ||
-      reference?.firstChild?.type.name === "yamlFrontmatter",
-  );
-  const metadataPending =
-    source !== undefined &&
-    otherSource !== undefined &&
-    (frontmatterInContent
-      ? beforeMetadata.endmatter !== otherMetadata.endmatter
-      : !sameMetadata(beforeMetadata, otherMetadata)) &&
-    !ignored.has("document-metadata");
+  if (decision === "accept" && natives.length > 0) nativeDecisions();
   const selectedMetadata =
     (decision === "accept") === (base === "new")
       ? beforeMetadata
@@ -148,7 +206,7 @@ export function decideReviewChanges(
   const afterMetadata = frontmatterInContent
     ? { ...selectedMetadata, frontmatter: beforeMetadata.frontmatter }
     : selectedMetadata;
-  if (metadataPending) {
+  if (metadataPending && source !== undefined) {
     const markdown = withDocumentMetadata(source, afterMetadata);
     const parsed = criticMarkdownToEditorState(markdown);
     setReviewState(tr, "sourceMetadata", {
@@ -233,4 +291,35 @@ export function decideReviewChanges(
       metadata: { before: beforeMetadata, after: afterMetadata },
     });
   return setReviewState(tr, "reviewed", [...previous, ...reviewed]);
+}
+
+/** Shared semantics for real bulk decisions and detached outcome previews. */
+export function decideReviewChanges(
+  state: EditorState,
+  reference: Node | null,
+  base: BaseSide,
+  decision: ReviewDecision,
+  record: boolean,
+  scope: "all" | "metadata" = "all",
+): Transaction {
+  return applyBulkDecisions(state, reference, base, decision, record, {
+    scope,
+  });
+}
+
+/** Decide an explicit subset of selected native suggestions and reference diffs atomically. */
+export function decideSelectedReviewChanges(
+  state: EditorState,
+  reference: Node | null,
+  base: BaseSide,
+  decision: ReviewDecision,
+  selectedIds: ReadonlySet<string>,
+  record: boolean,
+  cachedReferences?: readonly ReferenceChange[],
+): Transaction {
+  return applyBulkDecisions(state, reference, base, decision, record, {
+    scope: "all",
+    selectedIds,
+    cachedReferences,
+  });
 }

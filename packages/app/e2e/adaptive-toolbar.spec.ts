@@ -96,11 +96,14 @@ test.describe("toolbar adapts to the space available on a foldable", () => {
         "revision-view",
         "revision-undo",
         "revision-redo",
+        ...secondaryActions,
         "revision-previous-change",
+        "revision-change-position",
         "revision-next-change",
+        "revision-accept-current",
+        "revision-reject-current",
         "revision-accept-all",
         "revision-reject-all",
-        ...secondaryActions,
       ],
     );
     await testInfo.attach("unfolded-toolbar-geometry", {
@@ -109,12 +112,15 @@ test.describe("toolbar adapts to the space available on a foldable", () => {
     });
     if (await more.isVisible()) await page.keyboard.press("Escape");
     await expandedToolbar(page);
+    await expect(page.getByTestId("revision-review-bar")).toBeVisible();
 
     await page.getByTestId("revision-format").tap();
     await expect(page.getByTestId("revision-markdown")).toContainText(
       "updated wording",
     );
+    await expect(page.getByTestId("revision-review-bar")).toBeHidden();
     await page.getByTestId("revision-format").tap();
+    await expect(page.getByTestId("revision-review-bar")).toBeVisible();
     await page.setViewportSize({ width: 390, height: 420 });
     await expect(page.getByTestId("revision-more")).toBeVisible();
     await expect(page.getByTestId("revision-pending")).toHaveText("1");
@@ -122,18 +128,26 @@ test.describe("toolbar adapts to the space available on a foldable", () => {
     expect(fs.readFileSync(filename, "utf8")).toBe(markdown);
     await page.setViewportSize({ width: 840, height: 900 });
     await expandedToolbar(page);
+    await expect(page.getByTestId("revision-review-bar")).toBeVisible();
   });
 
-  test("reviewing the last suggestion releases space for actions without a resize @smoke", async ({
+  test("switching between Suggest and Edit adapts header actions without a resize and resolving hides the floating bar @smoke", async ({
     page,
     request,
   }) => {
-    await page.setViewportSize({ width: 700, height: 900 });
+    await page.setViewportSize({ width: 545, height: 900 });
     await openReview(page, request, project);
+    await expandedToolbar(page);
+    await expect(page.getByTestId("revision-review-bar")).toBeVisible();
+    await page.getByTestId("revision-mode").tap();
+    await page.getByTestId("revision-mode-suggest").tap();
     await expect(page.getByTestId("revision-more")).toBeVisible();
+    await page.getByTestId("revision-mode").tap();
+    await page.getByTestId("revision-mode-edit").tap();
+    await expandedToolbar(page);
     await page.getByTestId("revision-accept-all").tap();
     await expect(page.getByTestId("revision-pending")).toHaveText("");
-    await expandedToolbar(page);
+    await expect(page.getByTestId("revision-review-bar")).toBeHidden();
     await expect(richTextEditor(page)).toContainText("the updated wording");
   });
 
@@ -154,7 +168,7 @@ test.describe("toolbar adapts to the space available on a foldable", () => {
       path.join(fixtures, "editing-review-linked.md"),
       path.join(project, "editing-review-linked.md"),
     );
-    await page.setViewportSize({ width: 840, height: 900 });
+    await page.setViewportSize({ width: 535, height: 900 });
     await openReview(
       page,
       request,
@@ -181,7 +195,7 @@ test.describe("toolbar adapts to the space available on a foldable", () => {
     await page.getByTestId("revision-more").tap();
     await expect(overflow.getByTestId("revision-download")).toBeVisible();
     await page.keyboard.press("Escape");
-    await page.setViewportSize({ width: 1000, height: 900 });
+    await page.setViewportSize({ width: 840, height: 900 });
     await expandedToolbar(page);
   });
 });

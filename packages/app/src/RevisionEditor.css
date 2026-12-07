@@ -113,12 +113,77 @@
   border-inline-start: 1px solid var(--border);
   padding-inline-start: 4px;
 }
-.revision-navigation span {
-  min-width: 1ch;
-  text-align: center;
-}
 .revision-page {
   padding-top: 20px;
+}
+.revision-page.revision-page--with-review-bar {
+  padding-bottom: 112px;
+}
+.revision-review-bar {
+  position: fixed;
+  left: 50%;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: color-mix(in oklch, var(--background) 94%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16);
+}
+.dark .revision-review-bar {
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+.revision-review-bar-nav,
+.revision-review-bar-current,
+.revision-review-bar-bulk {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.revision-review-bar-position {
+  gap: 2px;
+  padding-inline: 6px;
+}
+.revision-review-bar-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+@media (max-width: 639px) {
+  .revision-page.revision-page--with-review-bar {
+    padding-bottom: 156px;
+  }
+  .revision-review-bar {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px;
+    border-radius: 14px;
+  }
+  .revision-review-bar--can-decide {
+    width: min(calc(100vw - 16px), 420px);
+  }
+  .revision-review-bar-divider {
+    display: none;
+  }
+  .revision-review-bar-current {
+    order: -1;
+    flex: 1 0 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .revision-review-bar-bulk button {
+    padding-inline: 6px;
+  }
 }
 .revision-markdown {
   max-width: 46.5rem;
@@ -215,26 +280,26 @@
     gap: 4px;
   }
 
-  .revision-navigation {
-    flex-wrap: nowrap;
-    order: 1;
-  }
-
-  .revision-header-inner[data-visible-tools]:not([data-visible-tools="0"])
-    .revision-navigation {
-    order: 0;
-  }
-
-  .revision-navigation span {
-    font-size: 14px;
-  }
-
   .revision-source-text {
     font-size: 16px;
   }
+}
 
+@media (max-width: 1099px) and (min-width: 900px) {
   .revision-markdown {
-    padding: 20px 12px;
+    padding: 24px;
+  }
+}
+
+@media (max-width: 899px) and (min-width: 601px) {
+  .revision-markdown {
+    padding: 20px;
+  }
+}
+
+@media (max-width: 600px) {
+  .revision-markdown {
+    padding: 20px 16px;
   }
 }
 

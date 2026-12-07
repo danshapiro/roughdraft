@@ -141,8 +141,20 @@ test.describe("mobile and foldable review", () => {
     const header = page.getByTestId("revision-header");
     await expect(page.getByTestId("revision-pending")).toHaveText("2");
     await touchControls(header);
+    await touchControls(page.getByTestId("revision-review-bar"));
     await touchControls(page.getByTestId("document-review-rail"));
     await readableText(richTextEditor(page));
+    const editorBoxBefore = await richTextEditor(page).boundingBox();
+    const railBoxFolded = await page
+      .getByTestId("document-review-rail")
+      .boundingBox();
+    expect(editorBoxBefore).toBeTruthy();
+    expect(railBoxFolded).toBeTruthy();
+    if (editorBoxBefore && railBoxFolded) {
+      expect(railBoxFolded.y).toBeGreaterThanOrEqual(
+        editorBoxBefore.y + editorBoxBefore.height - 2,
+      );
+    }
     const bounds = await header.boundingBox();
     expect
       .soft(
@@ -197,6 +209,18 @@ test.describe("mobile and foldable review", () => {
     );
     await readableText(richTextEditor(page));
     await touchControls(page.getByTestId("revision-header"));
+    await touchControls(page.getByTestId("revision-review-bar"));
+    const unfoldedEditorBox = await richTextEditor(page).boundingBox();
+    const unfoldedRailBox = await page
+      .getByTestId("document-review-rail")
+      .boundingBox();
+    expect(unfoldedEditorBox).toBeTruthy();
+    expect(unfoldedRailBox).toBeTruthy();
+    if (unfoldedEditorBox && unfoldedRailBox) {
+      expect(unfoldedRailBox.x).toBeGreaterThanOrEqual(
+        unfoldedEditorBox.x + unfoldedEditorBox.width - 2,
+      );
+    }
     await noPageOverflow(page);
     await page.setViewportSize({ width: 1100, height: 760 });
     await touchControls(page.getByTestId("revision-header"));
