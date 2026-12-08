@@ -144,8 +144,32 @@ function applyBulkDecisions(
     for (const step of next.steps) tr.step(step);
   };
   const nativeDecisions = () => {
+    const visibleReferenceIds = (changes: readonly ReferenceChange[]) =>
+      changes
+        .filter((change) => !change.overlapsSuggestion)
+        .flatMap(referenceChangeIds);
+    const beforeIds =
+      record && reference && scope !== "metadata"
+        ? new Set(
+            visibleReferenceIds(
+              tr.doc.content.eq(state.doc.content)
+                ? baseReferences
+                : referenceChanges(reference, tr.doc, base),
+            ),
+          )
+        : null;
     if (!applySuggestionDecisions(tr, natives, decision))
       throw new Error("A suggestion moved. Review it before deciding.");
+    if (beforeIds && reference) {
+      const addedIds = visibleReferenceIds(
+        referenceChanges(reference, tr.doc, base),
+      ).filter((id) => !beforeIds.has(id));
+      if (addedIds.length > 0) {
+        setReviewState(tr, "kept", [
+          ...new Set([...(reviewState(tr.doc).kept ?? []), ...addedIds]),
+        ]);
+      }
+    }
   };
   if (decision === "reject" && natives.length > 0) nativeDecisions();
   const findMatchingLiveReferences = () =>

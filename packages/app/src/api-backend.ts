@@ -1,3 +1,8 @@
+import {
+  getParentDirectory,
+  getPathLeaf,
+  isAbsoluteFilesystemPath,
+} from "./app-navigation";
 import { browserPath } from "./browser-base-path";
 import {
   type BackendInfo,
@@ -54,6 +59,16 @@ export class ApiBackend implements StorageBackend {
   }
 
   async getMarkdownFileAtPath(absolutePath: string): Promise<Page> {
+    const projectPath = isAbsoluteFilesystemPath(absolutePath)
+      ? getParentDirectory(absolutePath)
+      : undefined;
+    if (projectPath) {
+      const reader = new ApiBackend({
+        ...this.info,
+        projectPath,
+      });
+      return reader.getMarkdownFile(getPathLeaf(absolutePath) ?? absolutePath);
+    }
     const normalized = absolutePath.replace(/\\/g, "/");
     const split = normalized.lastIndexOf("/");
     if (split < 0) return this.getMarkdownFile(normalized);

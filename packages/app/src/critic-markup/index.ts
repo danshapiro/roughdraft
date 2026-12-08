@@ -545,13 +545,24 @@ function serializeReviewEndmatter(
   return `---\n${stringifyYaml(data)}`;
 }
 
-export function createNextCommentId(
-  existingComments: Iterable<Pick<CriticComment, "id">>,
-): string {
-  let maxId = 0;
+interface CriticIdCounters {
+  minChangeId?: number;
+  minCommentId?: number;
+  onImplicitChangeId?: () => void;
+  onImplicitCommentId?: () => void;
+}
 
-  for (const comment of existingComments) {
-    const match = comment.id.match(/^c(\d+)$/);
+function maxNumericId<T>(
+  existing: Iterable<T>,
+  pickId: (item: T) => string,
+  prefix: "c" | "s",
+  minId = 0,
+): number {
+  let maxId = minId;
+  const pattern = prefix === "c" ? /^c(\d+)$/ : /^s(\d+)$/;
+
+  for (const item of existing) {
+    const match = pickId(item).match(pattern);
     if (!match) continue;
 
     const parsed = Number.parseInt(match[1] || "0", 10);
@@ -560,35 +571,34 @@ export function createNextCommentId(
     }
   }
 
-  return `c${maxId + 1}`;
+  return maxId;
+}
+
+export function createNextCommentId(
+  existingComments: Iterable<Pick<CriticComment, "id">>,
+  minId = 0,
+): string {
+  return `c${maxNumericId(existingComments, (comment) => comment.id, "c", minId) + 1}`;
 }
 
 export function createNextChangeId(
   existingChanges: Iterable<Pick<CriticChangeAttrs, "changeId">>,
+  minId = 0,
 ): string {
-  let maxId = 0;
-
-  for (const change of existingChanges) {
-    const match = change.changeId.match(/^s(\d+)$/);
-    if (!match) continue;
-
-    const parsed = Number.parseInt(match[1] || "0", 10);
-    if (parsed > maxId) {
-      maxId = parsed;
-    }
-  }
-
-  return `s${maxId + 1}`;
+  return `s${maxNumericId(existingChanges, (change) => change.changeId, "s", minId) + 1}`;
 }
 
 function createCommentWithContext(
   partial?: Partial<CriticComment>,
   existingComments: Iterable<Pick<CriticComment, "id">> = [],
+  minId = 0,
+  onImplicitId?: () => void,
 ): CriticComment {
   const authorType = partial?.authorType ?? "user";
+  if (partial?.id === undefined) onImplicitId?.();
 
   return {
-    id: partial?.id ?? createNextCommentId(existingComments),
+    id: partial?.id ?? createNextCommentId(existingComments, minId),
     content: partial?.content ?? "",
     createdAt: partial?.createdAt ?? new Date().toISOString(),
     authorType,
@@ -602,12 +612,15 @@ function createChangeWithContext(
   kind: CriticChangeKind,
   partial?: Partial<CriticChangeAttrs>,
   existingChanges: Iterable<Pick<CriticChangeAttrs, "changeId">> = [],
+  minId = 0,
+  onImplicitId?: () => void,
 ): CriticChangeAttrs {
   const authorType = partial?.authorType ?? "user";
+  if (partial?.changeId === undefined) onImplicitId?.();
 
   return {
     kind,
-    changeId: partial?.changeId ?? createNextChangeId(existingChanges),
+    changeId: partial?.changeId ?? createNextChangeId(existingChanges, minId),
     createdAt: partial?.createdAt ?? new Date().toISOString(),
     authorType,
     authorId: partial?.authorId ?? (authorType === "ai" ? null : "user"),
@@ -781,6 +794,7 @@ function tokenizeCriticCommentAnchor(
   src: string,
   existingComments: Iterable<Pick<CriticComment, "id">>,
   endmatter?: ParsedEndmatter,
+  counters?: CriticIdCounters,
 ):
   | {
       token: CriticCommentToken;
@@ -826,6 +840,8 @@ function tokenizeCriticCommentAnchor(
         content: commentBody(commentText, referenceMetadataText, endmatter),
       },
       [...existingComments, ...parsedComments],
+      counters?.minCommentId ?? 0,
+      counters?.onImplicitCommentId,
     );
     parsedComments.push(comment);
     raw += nextMatch[0];
@@ -877,6 +893,7 @@ function tokenizeCriticCommentBlocks(
   offset: number,
   existingComments: Iterable<Pick<CriticComment, "id">>,
   endmatter?: ParsedEndmatter,
+  counters?: CriticIdCounters,
 ) {
   let raw = "";
   let nextOffset = offset;
@@ -906,6 +923,8 @@ function tokenizeCriticCommentBlocks(
         content: commentBody(commentText, referenceMetadataText, endmatter),
       },
       [...existingComments, ...parsedComments],
+      counters?.minCommentId ?? 0,
+      counters?.onImplicitCommentId,
     );
     parsedComments.push(comment);
     raw += nextMatch[0];
@@ -922,6 +941,7 @@ function tokenizeCriticStandaloneComment(
   src: string,
   existingComments: Iterable<Pick<CriticComment, "id">>,
   endmatter?: ParsedEndmatter,
+  counters?: CriticIdCounters,
 ):
   | {
       token: CriticStandaloneCommentToken;
@@ -933,6 +953,7 @@ function tokenizeCriticStandaloneComment(
     0,
     existingComments,
     endmatter,
+    counters,
   );
 
   if (result.comments.length === 0) return undefined;
@@ -954,6 +975,7 @@ function tokenizeCriticChange(
   existingComments: Iterable<Pick<CriticComment, "id">>,
   endmatter?: ParsedEndmatter,
   block = false,
+  counters?: CriticIdCounters,
 ):
   | {
       token: CriticChangeToken;
@@ -970,11 +992,14 @@ function tokenizeCriticChange(
       additionMatch[0].length + metadata.raw.length,
       existingComments,
       endmatter,
+      counters,
     );
     const change = createChangeWithContext(
       "addition",
       parseChangeMetadata(metadata.metadataText, endmatter),
       existingChanges,
+      counters?.minChangeId ?? 0,
+      counters?.onImplicitChangeId,
     );
 
     return {
@@ -1000,11 +1025,14 @@ function tokenizeCriticChange(
       deletionMatch[0].length + metadata.raw.length,
       existingComments,
       endmatter,
+      counters,
     );
     const change = createChangeWithContext(
       "deletion",
       parseChangeMetadata(metadata.metadataText, endmatter),
       existingChanges,
+      counters?.minChangeId ?? 0,
+      counters?.onImplicitChangeId,
     );
 
     return {
@@ -1033,11 +1061,14 @@ function tokenizeCriticChange(
       substitutionMatch[0].length + metadata.raw.length,
       existingComments,
       endmatter,
+      counters,
     );
     const change = createChangeWithContext(
       "substitution-old",
       parseChangeMetadata(metadata.metadataText, endmatter),
       existingChanges,
+      counters?.minChangeId ?? 0,
+      counters?.onImplicitChangeId,
     );
 
     return {
@@ -1089,6 +1120,7 @@ function renderCriticCodeText(
   comments: Map<string, CriticComment>,
   endmatter?: ParsedEndmatter,
   legacyCodeComments = false,
+  counters?: CriticIdCounters,
 ) {
   let result = "";
   let offset = 0;
@@ -1106,6 +1138,7 @@ function renderCriticCodeText(
     let nextOffset = offset + anchorMatch[0].length;
     const parsedComments: CriticComment[] = [];
     let encodedCode = false;
+    let usedImplicit = false;
 
     while (nextOffset < text.length) {
       const commentMatch = text
@@ -1138,6 +1171,10 @@ function renderCriticCodeText(
           content: commentBody(commentText, referenceMetadataText, endmatter),
         },
         [...comments.values(), ...parsedComments],
+        counters?.minCommentId ?? 0,
+        () => {
+          usedImplicit = true;
+        },
       );
       parsedComments.push(comment);
       nextOffset += commentMatch[0].length;
@@ -1156,6 +1193,7 @@ function renderCriticCodeText(
       offset = nextOffset;
       continue;
     }
+    if (usedImplicit) counters?.onImplicitCommentId?.();
     for (const comment of parsedComments) {
       comments.set(comment.id, comment);
     }
@@ -1174,12 +1212,19 @@ function renderCriticCodeBlock(
   comments: Map<string, CriticComment>,
   endmatter?: ParsedEndmatter,
   legacyCodeComments = false,
+  counters?: CriticIdCounters,
 ) {
   const language = (token.lang || "").match(/\S+/)?.[0];
   const classAttr = language ? ` class="language-${escapeHtml(language)}"` : "";
   const content = token.escaped
     ? token.text
-    : renderCriticCodeText(token.text, comments, endmatter, legacyCodeComments);
+    : renderCriticCodeText(
+        token.text,
+        comments,
+        endmatter,
+        legacyCodeComments,
+        counters,
+      );
 
   return `<pre><code${classAttr}>${content}</code></pre>\n`;
 }
@@ -1785,9 +1830,21 @@ function markBlockChangeContent(
 function createCriticMarked(
   markdownOptions?: CriticMarkdownOptions,
   endmatter?: ParsedEndmatter,
+  idOptions?: Pick<CriticIdCounters, "minChangeId" | "minCommentId">,
 ) {
   const comments = new Map<string, CriticComment>();
   const changes = new Map<string, CriticChangeAttrs>();
+  const implicit = { changes: false, comments: false };
+  const counters: CriticIdCounters = {
+    minChangeId: idOptions?.minChangeId,
+    minCommentId: idOptions?.minCommentId,
+    onImplicitChangeId: () => {
+      implicit.changes = true;
+    },
+    onImplicitCommentId: () => {
+      implicit.comments = true;
+    },
+  };
   const renderer = createMarkedRenderer(markdownOptions);
   renderer.code = (token) =>
     renderCriticCodeBlock(
@@ -1795,6 +1852,7 @@ function createCriticMarked(
       comments,
       endmatter,
       markdownOptions?.legacyCodeComments,
+      counters,
     );
   const parser = new Marked({
     gfm: true,
@@ -1836,6 +1894,7 @@ function createCriticMarked(
             comments.values(),
             endmatter,
             true,
+            counters,
           );
           if (!result) return undefined;
           for (const comment of result.comments)
@@ -1918,6 +1977,7 @@ function createCriticMarked(
             src,
             comments.values(),
             endmatter,
+            counters,
           );
           if (!result) return undefined;
 
@@ -1945,6 +2005,7 @@ function createCriticMarked(
             src,
             comments.values(),
             endmatter,
+            counters,
           );
           if (!result) return undefined;
 
@@ -1977,6 +2038,8 @@ function createCriticMarked(
             changes.values(),
             comments.values(),
             endmatter,
+            false,
+            counters,
           );
           if (!result) return undefined;
 
@@ -2027,7 +2090,7 @@ function createCriticMarked(
     ],
   });
 
-  return { parser, comments, changes };
+  return { parser, comments, changes, implicit };
 }
 
 export function criticMarkdownHasReviewRail(
@@ -2264,17 +2327,47 @@ export function criticMarkdownBodyToEditorState(
     frontmatter: string | null;
     endmatter: string | null;
     review: ParsedEndmatter;
+    minChangeId?: number;
+    minCommentId?: number;
+    skipEndmatterFeedback?: boolean;
   },
   options?: CriticMarkdownOptions,
-): ReturnType<typeof criticMarkdownToEditorState> {
-  const { frontmatter, endmatter, review } = context;
-  const { parser, comments } = createCriticMarked(options, review);
+): ReturnType<typeof criticMarkdownToEditorState> & {
+  maxChangeId: number;
+  maxCommentId: number;
+  usedImplicitIds: boolean;
+} {
+  const {
+    frontmatter,
+    endmatter,
+    review,
+    minChangeId,
+    minCommentId,
+    skipEndmatterFeedback,
+  } = context;
+  const { parser, comments, changes, implicit } = createCriticMarked(
+    options,
+    review,
+    { minChangeId, minCommentId },
+  );
   const html = parser.parse(protectRichTextRoundTripMarkdown(body)) as string;
   const doc = markBlockChangeContent(parseHtml(html)) as JSONContent & {
     yamlFrontmatter?: string;
     yamlEndmatter?: string;
   };
-  addEndmatterFeedback(comments, review);
+  const maxChangeId = maxNumericId(
+    changes.keys(),
+    (id) => id,
+    "s",
+    minChangeId ?? 0,
+  );
+  const maxCommentId = maxNumericId(
+    comments.keys(),
+    (id) => id,
+    "c",
+    minCommentId ?? 0,
+  );
+  if (!skipEndmatterFeedback) addEndmatterFeedback(comments, review);
   if (frontmatter) {
     doc.yamlFrontmatter = frontmatter;
   }
@@ -2282,7 +2375,15 @@ export function criticMarkdownBodyToEditorState(
     doc.yamlEndmatter = endmatter;
   }
 
-  return { doc, comments, frontmatter, endmatter };
+  return {
+    doc,
+    comments,
+    frontmatter,
+    endmatter,
+    maxChangeId,
+    maxCommentId,
+    usedImplicitIds: implicit.changes || implicit.comments,
+  };
 }
 
 function collectCriticChangesFromDoc(

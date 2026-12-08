@@ -537,4 +537,121 @@ test.describe("responsive review rail, floating bar, and context menu actions", 
       ctxMenu.getByTestId("editor-context-menu-action-accept-suggestion"),
     ).toHaveCount(0);
   });
+
+  test("bulk accept across mixed reference and native changes keeps exposed text without creating a pending diff @smoke", async ({
+    page,
+    request,
+  }) => {
+    const before = [
+      "Alpha old.",
+      "",
+      "Middle steady drop line.",
+      "",
+      "Omega old.",
+      "",
+    ].join("\n");
+    const after = [
+      "Alpha new.",
+      "",
+      "Middle {++extra ++}{#s1}steady line.",
+      "",
+      "Omega new.",
+      "",
+    ].join("\n");
+
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await openComparison(
+      page,
+      request,
+      before,
+      after,
+      project,
+      "mixed-exposed",
+    );
+
+    await expect(page.getByTestId("revision-pending")).toHaveText("4");
+    await expect(
+      page.getByTestId("comment-rail-s1-action-accept"),
+    ).toBeVisible();
+
+    const selectionCenter = await selectAcrossRichText(page, "Alpha", "extra");
+    const ctxMenu = page.getByTestId("editor-context-menu");
+    await page.mouse.click(selectionCenter.x, selectionCenter.y, {
+      button: "right",
+    });
+    await expect(ctxMenu).toBeVisible();
+    await expect(
+      ctxMenu.getByTestId("editor-context-menu-action-accept-suggestion"),
+    ).toContainText("Accept 2 changes");
+    await ctxMenu
+      .getByTestId("editor-context-menu-action-accept-suggestion")
+      .click();
+
+    await expect(page.getByTestId("revision-pending")).toHaveText("2");
+    await expect(richTextEditor(page)).toContainText("Middle extra steady");
+    await expect(page.getByTestId("comment-rail-s1-action-accept")).toHaveCount(
+      0,
+    );
+
+    await page.getByTestId("revision-undo").click();
+    await expect(page.getByTestId("revision-pending")).toHaveText("4");
+    await expect(
+      page.getByTestId("comment-rail-s1-action-accept"),
+    ).toBeVisible();
+
+    const reselectCenter = await selectAcrossRichText(page, "Alpha", "extra");
+    await page.mouse.click(reselectCenter.x, reselectCenter.y, {
+      button: "right",
+    });
+    await expect(ctxMenu).toBeVisible();
+    await ctxMenu
+      .getByTestId("editor-context-menu-action-accept-suggestion")
+      .click();
+    await expect(page.getByTestId("revision-pending")).toHaveText("2");
+
+    await page.getByTestId("revision-reviewed").click();
+    const history = page.getByTestId("revision-reviewed-dialog");
+    await expect(history).toBeVisible();
+    await history
+      .getByTestId("revision-reviewed-entry")
+      .filter({ hasText: "extra" })
+      .getByTestId("revision-reopen-change")
+      .click();
+    await expect(history).toBeHidden();
+
+    await expect(page.getByTestId("revision-pending")).toHaveText("3");
+    await expect(
+      page.getByTestId("comment-rail-s1-action-accept"),
+    ).toBeVisible();
+  });
+
+  test("un-IDd multi-paragraph CriticMarkup keeps distinct suggestion and comment IDs across paragraphs @smoke", async ({
+    page,
+    request,
+  }) => {
+    const markdown = [
+      "First {~~old1~>new1~~} item.",
+      "",
+      "Second {++add2++} and {--del3--} item.",
+      "",
+      "Third {~~old4~>new4~~}{>>comment one<<} item.",
+      "",
+      "Fourth {++add5++}{>>comment two<<} item.",
+      "",
+    ].join("\n");
+
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await openDocumentReview(page, request, markdown, project, "unid-multi.md");
+
+    await expect(page.getByTestId("revision-pending")).toHaveText("5");
+    const rail = page.getByTestId("document-review-rail");
+    await expect(rail).toContainText("comment one");
+    await expect(rail).toContainText("comment two");
+
+    // Accepting the first suggestion only resolves 1 of 5 distinct suggestions.
+    await page.getByTestId("comment-rail-s1-action-accept").click();
+    await expect(page.getByTestId("revision-pending")).toHaveText("4");
+    await expect(rail).toContainText("comment one");
+    await expect(rail).toContainText("comment two");
+  });
 });

@@ -136,4 +136,84 @@ describe("app navigation", () => {
     expect(url.searchParams.get("editor")).toBe("unified");
     expect(url.hash).toBe("#section");
   });
+
+  it("reads Windows drive-root, UNC, and POSIX markdown paths from the path query parameter", () => {
+    window.history.replaceState(null, "", "/?path=C%3A%5Cdoc.md");
+    expect(getRequestedPathState()).toEqual({
+      rawPath: "C:\\doc.md",
+      projectPath: "C:\\",
+      documentPath: "doc.md",
+    });
+
+    window.history.replaceState(
+      null,
+      "",
+      "/?path=%5C%5Cserver%5Cshare%5Cdir%5Cdoc.md",
+    );
+    expect(getRequestedPathState()).toEqual({
+      rawPath: "\\\\server\\share\\dir\\doc.md",
+      projectPath: "\\\\server\\share\\dir",
+      documentPath: "doc.md",
+    });
+
+    window.history.replaceState(null, "", "/?path=%2Ftmp%2Fa%2Fdoc.md");
+    expect(getRequestedPathState()).toEqual({
+      rawPath: "/tmp/a/doc.md",
+      projectPath: "/tmp/a",
+      documentPath: "doc.md",
+    });
+  });
+
+  it.each([
+    {
+      label: "Windows directory path",
+      projectPath: "C:\\Users\\dan\\docs",
+      currentDocumentPath: "doc.md",
+      href: "notes.md",
+      expectedLocation: "/?path=C%3A%5CUsers%5Cdan%5Cdocs%5Cnotes.md",
+    },
+    {
+      label: "Windows relative parent traversal",
+      projectPath: "C:\\Users\\dan\\docs",
+      currentDocumentPath: "doc.md",
+      href: "../notes.md#heading",
+      expectedLocation: "/?path=C%3A%5CUsers%5Cdan%5Cnotes.md#heading",
+    },
+    {
+      label: "Windows drive root",
+      projectPath: "C:\\",
+      currentDocumentPath: "doc.md",
+      href: "notes.md",
+      expectedLocation: "/?path=C%3A%5Cnotes.md",
+    },
+    {
+      label: "Windows UNC share directory",
+      projectPath: "\\\\server\\share\\dir",
+      currentDocumentPath: "doc.md",
+      href: "notes.md",
+      expectedLocation: "/?path=%5C%5Cserver%5Cshare%5Cdir%5Cnotes.md",
+    },
+    {
+      label: "POSIX path",
+      projectPath: "/tmp/a",
+      currentDocumentPath: "doc.md",
+      href: "notes.md",
+      expectedLocation: "/?path=%2Ftmp%2Fa%2Fnotes.md",
+    },
+  ])("builds Roughdraft routes for linked markdown documents on $label", ({
+    projectPath,
+    currentDocumentPath,
+    href,
+    expectedLocation,
+  }) => {
+    window.history.replaceState(null, "", "/");
+
+    expect(
+      buildLocationForLinkedMarkdownDocument({
+        projectPath,
+        currentDocumentPath,
+        href,
+      }),
+    ).toBe(expectedLocation);
+  });
 });

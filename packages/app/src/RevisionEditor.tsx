@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiBackend } from "./api-backend";
+import { getParentDirectory, isAbsoluteFilesystemPath } from "./app-navigation";
 import { useComparisonReadingPosition } from "./comparison-reading-position";
 import type {
   ComparisonReviewComment,
@@ -366,12 +367,6 @@ function pathLeaf(path: string) {
   return path.split(/[\\/]/).pop() || "Untitled.md";
 }
 
-function documentProject(path: string) {
-  return path.startsWith("/")
-    ? path.slice(0, path.lastIndexOf("/")) || "/"
-    : undefined;
-}
-
 function TipButton({
   tip,
   children,
@@ -659,10 +654,10 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     "";
   const beforePath = initial.beforePath ?? initial.baseOptions?.old ?? null;
   const afterPath = initial.afterPath ?? initial.baseOptions?.new ?? null;
-  const beforeLabel = initial.beforeLabel.startsWith("/")
+  const beforeLabel = isAbsoluteFilesystemPath(initial.beforeLabel)
     ? pathLeaf(initial.beforeLabel)
     : initial.beforeLabel;
-  const afterLabel = initial.afterLabel.startsWith("/")
+  const afterLabel = isAbsoluteFilesystemPath(initial.afterLabel)
     ? pathLeaf(initial.afterLabel)
     : initial.afterLabel;
   const buttonHandoff = session.handoff !== "chat";
@@ -672,7 +667,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         kind: "local-files",
         label: "Local files",
         detail: sourcePath,
-        projectPath: documentProject(sourcePath),
+        projectPath: getParentDirectory(sourcePath),
       }),
     [sourcePath],
   );
@@ -686,7 +681,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         kind: "local-files",
         label: "Local files",
         detail: previewPath,
-        projectPath: documentProject(previewPath),
+        projectPath: getParentDirectory(previewPath),
       }),
     [previewPath],
   );
