@@ -41,7 +41,7 @@ Unified review commands accept an explicit `--server URL`. This selects an exist
 
 The status response identifies each running app instance, advertises file-comparison capability, and optionally supplies a trusted canonical public address. A public frontend may proxy another local API address, but a successful review handoff must verify the saved review and its server through the final public address. A display-only public-address override cannot establish that relationship.
 
-The repository's `pnpm preview` owns preparation and retention of development review runtimes through `devservers`. Runtimes and review documents are preserved outside disposable worktrees. Connecting to or keeping such a preview does not authorize production installation or service changes.
+The repository's `pnpm preview` owns preparation and retention of one shared durable development preview server per slot through `devservers` (`roughdraft-preview` by default, or `roughdraft-preview-<slot>` via `--slot <name>`). Opening another document reuses the running server and shared `comparisons/` store without restarting; `--fresh` starts a new comparison record on the same shared server. Document inputs and relative assets live in content-addressed immutable snapshot directories (`documents/`), built app bundles live under `releases/` behind an atomically swapped relative `current` symlink so rebuilds upgrade the slot in place with bounded pruning while preserving existing reviews and documents outside disposable worktrees. Connecting to or keeping such a preview does not authorize production installation or service changes.
 
 ## Durable original-file access amendment
 
