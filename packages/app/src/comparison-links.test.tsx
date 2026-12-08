@@ -136,3 +136,118 @@ test.each([
   }
   expect(review).toEqual(initial);
 });
+
+test("a mounted comparison resolves relative images and document links from a Windows targetPath", async () => {
+  const beforeText =
+    "# Windows review\n\nOriginal copy.\n\n![badge](img.png)\n\n[Notes](notes.md#sec)\n";
+  const review: ComparisonReviewData = {
+    ...proposal(),
+    targetPath: "C:\\Users\\dan\\docs\\doc.md",
+    beforeLabel: "C:\\Users\\dan\\docs\\before.md",
+    afterLabel: "C:\\Users\\dan\\docs\\doc.md",
+    beforeText,
+    afterText: beforeText.replace("Original", "Proposed"),
+    segments: [
+      {
+        id: "windows-target-change",
+        kind: "change",
+        before: beforeText,
+        after: beforeText.replace("Original", "Proposed"),
+        oldStart: 1,
+        newStart: 1,
+        decision: "pending",
+        comment: "",
+      },
+    ],
+  };
+
+  await act(async () =>
+    root.render(
+      <TooltipProvider>
+        <ComparisonReview
+          id={review.id}
+          initialReview={Promise.resolve(review)}
+        />
+      </TooltipProvider>,
+    ),
+  );
+
+  const surface = container.querySelector<HTMLElement>(
+    '[data-testid="comparison-native-document"]',
+  );
+  if (!surface) throw new Error("The real comparison editor did not mount");
+
+  const image = surface.querySelector<HTMLImageElement>('img[alt="badge"]'); // selector-check-ignore: authored Markdown image is the behavior under test.
+  expect(image).not.toBeNull();
+  const imageUrl = new URL(
+    image?.getAttribute("src") ?? "",
+    window.location.origin,
+  );
+  expect(imageUrl.pathname).toBe(`${prefix}api/files`);
+  expect(imageUrl.searchParams.get("projectPath")).toBe("C:\\Users\\dan\\docs");
+  expect(imageUrl.searchParams.get("path")).toBe("img.png");
+
+  const link = surface.querySelector<HTMLAnchorElement>(
+    'a[data-markdown-src="notes.md#sec"]',
+  ); // selector-check-ignore: authored Markdown link is the behavior under test.
+  expect(link).not.toBeNull();
+  const linkUrl = new URL(
+    link?.getAttribute("href") ?? "",
+    window.location.origin,
+  );
+  expect(linkUrl.searchParams.get("path")).toBe(
+    "C:\\Users\\dan\\docs\\notes.md",
+  );
+  expect(linkUrl.hash).toBe("#sec");
+});
+
+test("a mounted comparison resolves relative images when a Windows path is supplied via afterLabel without targetPath", async () => {
+  const beforeText =
+    "# Windows label review\n\nOriginal.\n\n![badge](img.png)\n";
+  const review: ComparisonReviewData = {
+    ...proposal(),
+    targetPath: null,
+    beforeLabel: "C:\\Users\\dan\\docs\\before.md",
+    afterLabel: "C:\\Users\\dan\\docs\\doc.md",
+    beforeText,
+    afterText: beforeText.replace("Original", "Proposed"),
+    segments: [
+      {
+        id: "windows-label-change",
+        kind: "change",
+        before: beforeText,
+        after: beforeText.replace("Original", "Proposed"),
+        oldStart: 1,
+        newStart: 1,
+        decision: "pending",
+        comment: "",
+      },
+    ],
+  };
+
+  await act(async () =>
+    root.render(
+      <TooltipProvider>
+        <ComparisonReview
+          id={review.id}
+          initialReview={Promise.resolve(review)}
+        />
+      </TooltipProvider>,
+    ),
+  );
+
+  const surface = container.querySelector<HTMLElement>(
+    '[data-testid="comparison-native-document"]',
+  );
+  if (!surface) throw new Error("The real comparison editor did not mount");
+
+  const image = surface.querySelector<HTMLImageElement>('img[alt="badge"]'); // selector-check-ignore: authored Markdown image is the behavior under test.
+  expect(image).not.toBeNull();
+  const imageUrl = new URL(
+    image?.getAttribute("src") ?? "",
+    window.location.origin,
+  );
+  expect(imageUrl.pathname).toBe(`${prefix}api/files`);
+  expect(imageUrl.searchParams.get("projectPath")).toBe("C:\\Users\\dan\\docs");
+  expect(imageUrl.searchParams.get("path")).toBe("img.png");
+});

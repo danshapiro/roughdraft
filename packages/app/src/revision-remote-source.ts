@@ -20,6 +20,9 @@ export interface ParsedSource {
   frontmatter: string | null;
   endmatter: string | null;
   registryIds?: Set<string>;
+  maxChangeId?: number;
+  maxCommentId?: number;
+  usedImplicitIds?: boolean;
   sourceBlocks?: Array<{
     from: number;
     to: number;
@@ -254,14 +257,25 @@ export function parseRemoteRevision(
   const nodes: Node[] = [];
   const sourceRanges: NonNullable<ParsedSource["sourceBlocks"]> = [];
   const comments = new Map<string, CriticComment>();
+  const yamlComments = new Map<string, CriticComment>();
   const used = new Set<string>();
   if (frontmatter) {
     const yaml = criticFrontmatterToEditorState(frontmatter, endmatter);
     nodes.push(state.schema.nodeFromJSON(yaml.node));
     sourceRanges.push({ from: 0, to: frontmatter.length, index: 0, count: 1 });
-    for (const [id, comment] of yaml.comments) comments.set(id, comment);
+    for (const [id, comment] of yaml.comments) yamlComments.set(id, comment);
   }
   const plainParagraph = state.schema.nodes.paragraph?.create();
+  let maxChangeId = 0;
+  let maxCommentId = 0;
+  for (const id of yamlComments.keys()) {
+    const match = id.match(/^c(\d+)$/);
+    if (match)
+      maxCommentId = Math.max(
+        maxCommentId,
+        Number.parseInt(match[1] || "0", 10),
+      );
+  }
   for (const span of blocks.spans) {
     const raw = body.slice(span.from, span.to);
     const live = state.doc.maybeChild(nodes.length);
@@ -290,9 +304,14 @@ export function parseRemoteRevision(
           null,
       ]),
     );
-    const key = `${context}\0${registryKey}\0${raw}`;
-    used.add(key);
-    let parsed = cache.get(key);
+    const baseKey = `${context}\0${registryKey}\0${raw}`;
+    const counterKey = `${baseKey}\0${maxChangeId}\0${maxCommentId}`;
+    let parsed = cache.get(baseKey);
+    let cacheKey = baseKey;
+    if (!parsed) {
+      parsed = cache.get(counterKey);
+      if (parsed) cacheKey = counterKey;
+    }
     if (!parsed) {
       const source = `${frontmatter ? `${frontmatter}\n` : ""}${raw}\n${blocks.definitions ? `\n${blocks.definitions}\n` : ""}${endmatter ? `\n${endmatter}` : ""}`;
       // Terminal newlines are part of preserved code/endnote source attributes.
@@ -300,7 +319,14 @@ export function parseRemoteRevision(
       const framedBody = `${raw}${blocks.definitions ? `\n\n${blocks.definitions}\n` : ""}`;
       const result = criticMarkdownBodyToEditorState(
         endmatter ? framedBody.replace(/\s*$/, "\n") : framedBody,
-        { frontmatter, endmatter, review: registry.metadata },
+        {
+          frontmatter,
+          endmatter,
+          review: registry.metadata,
+          minChangeId: maxChangeId,
+          minCommentId: maxCommentId,
+          skipEndmatterFeedback: true,
+        },
         {
           ...editableMarkdownOptions,
           endnoteDefinitions: blocks.endnoteDefinitions,
@@ -310,10 +336,13 @@ export function parseRemoteRevision(
       parsed = {
         ...result,
         doc: state.schema.nodeFromJSON(result.doc),
-        registryIds: new Set(registry.metadata.comments.keys()),
       };
-      cache.set(key, parsed);
+      cacheKey = result.usedImplicitIds ? counterKey : baseKey;
+      cache.set(cacheKey, parsed);
     }
+    used.add(cacheKey);
+    maxChangeId = Math.max(maxChangeId, parsed.maxChangeId ?? 0);
+    maxCommentId = Math.max(maxCommentId, parsed.maxCommentId ?? 0);
     sourceRanges.push({
       from: (frontmatter?.length ?? 0) + span.from,
       to: (frontmatter?.length ?? 0) + span.to,
@@ -323,10 +352,9 @@ export function parseRemoteRevision(
     parsed.doc.forEach((node) => {
       nodes.push(node);
     });
-    for (const [id, comment] of parsed.comments)
-      if (ids.has(id) || !parsed.registryIds?.has(id))
-        comments.set(id, comment);
+    for (const [id, comment] of parsed.comments) comments.set(id, comment);
   }
+  for (const [id, comment] of yamlComments) comments.set(id, comment);
   for (const [id, comment] of registry.comments)
     if (!comments.has(id)) comments.set(id, comment);
   let bytes = 0;

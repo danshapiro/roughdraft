@@ -5,7 +5,9 @@ import { ApiBackend } from "./api-backend";
 import { requestComparison } from "./comparison-bootstrap";
 import {
   buildLocationForLinkedMarkdownDocument,
+  getParentDirectory,
   getPathLeaf,
+  isAbsoluteFilesystemPath,
 } from "./app-navigation";
 import {
   buildComparisonDocument,
@@ -71,7 +73,7 @@ function NativeComparisonDocument({
   const contextPath =
     review.targetPath ??
     [review.afterLabel, review.beforeLabel].find((label) =>
-      label.startsWith("/"),
+      isAbsoluteFilesystemPath(label),
     ) ??
     null;
   const documentPath = getPathLeaf(contextPath);
@@ -81,9 +83,7 @@ function NativeComparisonDocument({
         kind: "local-files",
         label: "Markdown comparison",
         detail: contextPath ?? "Frozen versions",
-        projectPath: contextPath
-          ? contextPath.slice(0, contextPath.lastIndexOf("/")) || "/"
-          : undefined,
+        projectPath: getParentDirectory(contextPath),
       }),
     [contextPath],
   );

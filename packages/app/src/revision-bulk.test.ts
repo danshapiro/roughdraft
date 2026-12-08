@@ -194,4 +194,115 @@ describe("decideSelectedReviewChanges", () => {
     expect(undoneState.doc.content.eq(fullAfter.content)).toBe(true);
     expect(reviewedChanges(undoneState.doc)).toEqual([]);
   });
+
+  it("records newly exposed reference diffs in kept when accepting mixed reference and native changes", () => {
+    const fullBefore = doc(
+      "Alpha old.\n\nMiddle steady drop line.\n\nOmega old.",
+    );
+    const fullAfter = doc(
+      "Alpha new.\n\nMiddle {++extra ++}{#s1}steady {--drop --}{#s2}line.\n\nOmega new.",
+    );
+    const fullRefs = referenceChanges(fullBefore, fullAfter, "new");
+    const [firstFullRef, secondFullRef] = fullRefs;
+    expect(fullRefs).toHaveLength(2);
+    if (!firstFullRef || !secondFullRef) {
+      throw new Error("Expected 2 reference changes");
+    }
+
+    const fullState = EditorState.create({
+      doc: fullAfter,
+      plugins: [history(), createReviewStatePlugin()],
+    });
+
+    const selected = new Set([firstFullRef.item.changeId, "s1"]);
+    const acceptTr = decideSelectedReviewChanges(
+      fullState,
+      fullBefore,
+      "new",
+      "accept",
+      selected,
+      true,
+      fullRefs,
+    );
+    const accepted = fullState.apply(acceptTr);
+    expect(accepted.doc.textContent).toBe(
+      "Alpha new.Middle extra steady drop line.Omega new.",
+    );
+
+    const remainingIds = new Set<string>();
+    accepted.doc.descendants((node) => {
+      for (const mark of node.marks) {
+        if (mark.type.name === "criticChange") {
+          remainingIds.add(String(mark.attrs.changeId));
+        }
+      }
+    });
+    expect(remainingIds).toEqual(new Set(["s2"]));
+
+    const remainingAfterAccept = referenceChanges(
+      fullBefore,
+      accepted.doc,
+      "new",
+    ).filter(
+      (change) =>
+        !(reviewState(accepted.doc).kept ?? []).includes(change.item.changeId),
+    );
+    expect(remainingAfterAccept).toHaveLength(1);
+    expect(remainingAfterAccept[0]?.item.changeId).toBe(
+      secondFullRef.item.changeId,
+    );
+    expect(remainingAfterAccept[0]?.item.oldText).toBe("old");
+    expect(remainingAfterAccept[0]?.item.newText).toBe("new");
+
+    let undoneState = accepted;
+    expect(
+      undo(accepted, (tr) => {
+        undoneState = accepted.apply(tr);
+      }),
+    ).toBe(true);
+    expect(undoneState.doc.content.eq(fullAfter.content)).toBe(true);
+    expect(reviewState(undoneState.doc).kept ?? []).toEqual([]);
+    expect(reviewedChanges(undoneState.doc)).toEqual([]);
+
+    // Accepting a deletion suggestion together with a reference change must not
+    // leave a newly exposed deletion reference diff undecided either.
+    const selectedDeletion = new Set([firstFullRef.item.changeId, "s2"]);
+    const acceptDeleteTr = decideSelectedReviewChanges(
+      fullState,
+      fullBefore,
+      "new",
+      "accept",
+      selectedDeletion,
+      true,
+      fullRefs,
+    );
+    const acceptedDelete = fullState.apply(acceptDeleteTr);
+    expect(acceptedDelete.doc.textContent).toBe(
+      "Alpha new.Middle extra steady line.Omega new.",
+    );
+    const remainingAfterDelete = referenceChanges(
+      fullBefore,
+      acceptedDelete.doc,
+      "new",
+    ).filter(
+      (change) =>
+        !(reviewState(acceptedDelete.doc).kept ?? []).includes(
+          change.item.changeId,
+        ),
+    );
+    expect(remainingAfterDelete).toHaveLength(1);
+    expect(remainingAfterDelete[0]?.item.changeId).toBe(
+      secondFullRef.item.changeId,
+    );
+
+    let undoneDeleteState = acceptedDelete;
+    expect(
+      undo(acceptedDelete, (tr) => {
+        undoneDeleteState = acceptedDelete.apply(tr);
+      }),
+    ).toBe(true);
+    expect(undoneDeleteState.doc.content.eq(fullAfter.content)).toBe(true);
+    expect(reviewState(undoneDeleteState.doc).kept ?? []).toEqual([]);
+    expect(reviewedChanges(undoneDeleteState.doc)).toEqual([]);
+  });
 });

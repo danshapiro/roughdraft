@@ -11,8 +11,44 @@ export const ROUGHDRAFT_FLAVORED_MARKDOWN_PATH =
   "/roughdraft-flavored-markdown";
 export const PREVIEW_PATH = "/preview";
 
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:[\\/]/;
+const WINDOWS_UNC_PREFIX = /^\\\\[^\\]+[\\/][^\\]+/;
+
 function normalizePathSeparators(value: string) {
   return value.replace(/\\/g, "/");
+}
+
+/** True for POSIX, Windows drive, or UNC filesystem paths (not protocol URLs). */
+export function isAbsoluteFilesystemPath(value?: string | null): boolean {
+  const path = value?.trim();
+  if (!path) return false;
+  return (
+    (path.startsWith("/") && !path.startsWith("//")) ||
+    WINDOWS_DRIVE_PREFIX.test(path) ||
+    WINDOWS_UNC_PREFIX.test(path)
+  );
+}
+
+/** Return the parent directory of an absolute POSIX or Windows filesystem path. */
+export function getParentDirectory(value?: string | null): string | undefined {
+  const path = value?.trim();
+  if (!path || !isAbsoluteFilesystemPath(path)) return undefined;
+
+  const uncShare = path.match(/^(\\\\[^\\]+[\\/][^\\]+)(.*)$/);
+  if (uncShare) {
+    const shareRoot = uncShare[1] ?? path;
+    const remainder = uncShare[2] ?? "";
+    if (!remainder || /^[\\/]$/.test(remainder)) return shareRoot;
+    const lastSep = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    return lastSep <= shareRoot.length ? shareRoot : path.slice(0, lastSep);
+  }
+
+  if (WINDOWS_DRIVE_PREFIX.test(path)) {
+    const lastSep = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    return lastSep <= 2 ? path.slice(0, 3) : path.slice(0, lastSep);
+  }
+
+  return path.slice(0, path.lastIndexOf("/")) || "/";
 }
 
 export function isReservedAppPath(pathname: string) {
@@ -67,7 +103,8 @@ export function getRequestedPathState(): RequestedPathState {
     normalizedPath.lastIndexOf("\\"),
   );
   const projectPath =
-    lastSlashIndex >= 0 ? rawPath.slice(0, lastSlashIndex) || "/" : ".";
+    getParentDirectory(rawPath) ??
+    (lastSlashIndex >= 0 ? rawPath.slice(0, lastSlashIndex) || "/" : ".");
   const documentPath = rawPath.slice(lastSlashIndex + 1);
 
   return { rawPath, projectPath, documentPath };
@@ -192,7 +229,13 @@ export function buildLocationForLinkedMarkdownDocument({
     linkedPath.documentPath.replace(/%(?![\da-f]{2})/gi, "%25"),
     fileUrlForAbsolutePath(currentAbsolutePath),
   );
-  const targetPath = decodeFileUrlPath(targetUrl.pathname);
+  const decodedPath = decodeFileUrlPath(targetUrl.pathname);
+  const driveAwarePath = WINDOWS_DRIVE_PREFIX.test(projectPath)
+    ? decodedPath.replace(/^\/([A-Za-z]:(?:\/|$))/, "$1")
+    : decodedPath;
+  const targetPath = projectPath.includes("\\")
+    ? driveAwarePath.replace(/\//g, "\\")
+    : driveAwarePath;
   const url = new URL(window.location.href);
 
   url.pathname = browserPath("/");
