@@ -19,7 +19,7 @@ Without an explicit server, the command starts or reuses this checkout's Roughdr
 
 If a preview or integration already supplied a server, pass `--server "EXACT_SERVER_URL"` to create the review there. An exact target fails if unavailable; it never starts a different server or changes ports. `--port` is a startup preference, not an exact destination. Never replace the server address in a returned review URL or join a new address with an old ID. A public-address override must pass the CLI's saved-review and server checks before handoff.
 
-For changes to the Roughdraft repository itself, use `pnpm --silent preview --json` to build, preserve, open, and verify the real README review in one operation. Use `--document` or `--title` when appropriate. Return its `url` unchanged and keep its `readCommand` argument array for retrieving feedback through the preserved runtime. Do not assemble a custom runtime or move review records between servers. Existing kept reviews remain available until the user accepts them.
+For changes to the Roughdraft repository itself, use `pnpm --silent preview --json` to build, open, and verify the real README review on the shared preview server in one operation (use `--slot <name>` only when an isolated parallel server is intentionally needed, or `--fresh` for a new comparison record). Use `--document` or `--title` when appropriate. Return its `url` unchanged and keep its `readCommand` argument array for retrieving feedback through the shared runtime. Do not assemble a custom runtime or move review records between servers. Existing kept reviews remain available until the user accepts them.
 
 When the user returns, retrieve the latest saved review:
 

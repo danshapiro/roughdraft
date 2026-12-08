@@ -156,16 +156,17 @@ To review changes to Roughdraft itself, run:
 pnpm preview
 ```
 
-This builds the updated app, keeps an independent preview available, and opens the real README in the unified editor. Edits and feedback stay in the saved review by default. It returns the complete checked URL, which can be opened on the desktop or phone. Run it again to reopen the same review when its build and inputs have not changed; a changed build gets a separate preview so existing feedback remains available.
+This builds the updated app and maintains one shared durable preview server across documents (`roughdraft-preview` by default), opening the real README in the unified editor with feedback saved in the shared server review store. Opening a different document reuses the already-running preview server with no restart; rebuilding upgrades that shared server in place while keeping existing reviews, comments, and immutable document snapshots intact and pruning older unused releases automatically. Pass `--fresh` to open a brand-new comparison record for the same document, or `--slot <name>` only when an isolated parallel preview server is genuinely needed. Run it again with the same inputs to reopen the existing review.
 
 Choose another document or a more specific title when useful:
 
 ```bash
 pnpm preview --document ./README.md --title "Review Roughdraft editing and review links"
+pnpm preview --document ./docs/spec/fixtures/editing-review.md --slot feature-x
 pnpm --silent preview --json
 ```
 
-The preview command uses the installed `devservers` helper and preserves its runtime, linked Markdown and referenced local assets outside the task worktree. Unsupported absolute local links or images above a document’s folder are reported before a preview starts. Return its URL unchanged. For agents, `pnpm --silent preview --json` also supplies a `readCommand` argument array; retain and execute it to retrieve feedback through the preserved runtime and its connection settings. The full URL remains the review handle. Production installation rollouts remain separate.
+The preview command uses the installed `devservers` helper and preserves the shared runtime, release history (bounded), immutable document snapshots, linked Markdown, and referenced local assets outside the task worktree. Unsupported absolute local links or images above a document’s folder are reported before a preview starts. Return its URL unchanged. For agents, `pnpm --silent preview --json` also supplies a `readCommand` argument array; retain and execute it to retrieve feedback through the shared runtime and its connection settings. The full URL remains the review handle. Production installation rollouts remain separate.
 
 When editing files in a Hugo checkout, Roughdraft resolves site-root image paths using the nearest `hugo.toml` or `hugo.json`, its `baseURL` path and its `staticDir` (normally `static`). For example, a site published under `/blog/` can load `/blog/images/chart.png` from `static/images/chart.png`. Document-relative images still resolve beside their Markdown file. The saved Markdown keeps its original image paths; images outside an installation's allowed folders stay unavailable.
 

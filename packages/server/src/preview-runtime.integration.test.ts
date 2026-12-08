@@ -1,4 +1,6 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import net from "node:net";
@@ -20,6 +22,33 @@ const repoRoot = path.resolve(
 );
 const roots: string[] = [];
 const children: ChildProcess[] = [];
+const managedPids: number[] = [];
+
+async function isPidAlive(pid: number): Promise<boolean> {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function stopPid(pid: number): Promise<void> {
+  if (!(await isPidAlive(pid))) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (!(await isPidAlive(pid))) return;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {}
+}
 
 async function fixture() {
   await fs.mkdir(path.join(repoRoot, ".test-tmp"), { recursive: true });
@@ -94,6 +123,264 @@ async function fakeDevservers(root: string, url: string) {
   return { bin, callsFile };
 }
 
+async function createFakeDevserversHarness(root: string) {
+  const bin = path.join(root, "devservers-harness.mjs");
+  const callsFile = path.join(root, "managed-calls.jsonl");
+  const stateFile = path.join(root, "fake-devservers-state.json");
+  const pidsFile = path.join(root, "fake-devservers-pids.jsonl");
+  const logFile = path.join(root, "fake-devservers-child.log");
+
+  const computeId = (cwd: string, name: string) => {
+    const resolved = path.resolve(cwd);
+    const slug =
+      `${path.basename(resolved).toLowerCase()}-${name.toLowerCase()}`
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 34) || "preview";
+    const hash = crypto
+      .createHash("sha256")
+      .update(JSON.stringify([resolved, name]))
+      .digest("hex")
+      .slice(0, 12);
+    return `${slug}-${hash}`;
+  };
+
+  const script = `#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+
+const callsFile = ${JSON.stringify(callsFile)};
+const stateFile = ${JSON.stringify(stateFile)};
+const pidsFile = ${JSON.stringify(pidsFile)};
+const logFile = ${JSON.stringify(logFile)};
+
+const rawArgs = process.argv.slice(2);
+fs.appendFileSync(callsFile, JSON.stringify(rawArgs) + "\\n");
+
+const sepIndex = rawArgs.indexOf("--");
+const flags = sepIndex >= 0 ? rawArgs.slice(0, sepIndex) : rawArgs;
+const launchArgv = sepIndex >= 0 ? rawArgs.slice(sepIndex + 1) : null;
+const action = flags[0];
+
+function readState() {
+  try {
+    return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  } catch {
+    return { servers: {} };
+  }
+}
+
+function writeState(data) {
+  fs.writeFileSync(stateFile, JSON.stringify(data, null, 2));
+}
+
+function computeId(cwd, name) {
+  const resolved = path.resolve(cwd);
+  const slug = (path.basename(resolved).toLowerCase() + "-" + name.toLowerCase())
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 34) || "preview";
+  const hash = crypto
+    .createHash("sha256")
+    .update(JSON.stringify([resolved, name]))
+    .digest("hex")
+    .slice(0, 12);
+  return slug + "-" + hash;
+}
+
+function flagValue(name) {
+  const index = flags.indexOf(name);
+  return index >= 0 ? flags[index + 1] : undefined;
+}
+
+function isAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error && error.code === "EPERM";
+  }
+}
+
+async function stopPid(pid) {
+  if (!isAlive(pid)) return;
+  try { process.kill(pid, "SIGTERM"); } catch { return; }
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    if (!isAlive(pid)) return;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  try { process.kill(pid, "SIGKILL"); } catch {}
+}
+
+async function allocatePort() {
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+async function spawnServer(record) {
+  const logFd = fs.openSync(logFile, "a");
+  const child = spawn(record.argv[0], record.argv.slice(1), {
+    cwd: record.cwd,
+    env: { ...process.env, PORT: String(record.port) },
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+  });
+  child.unref();
+  fs.closeSync(logFd);
+  fs.appendFileSync(pidsFile, String(child.pid) + "\\n");
+  record.pid = child.pid;
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    if (!isAlive(child.pid)) {
+      throw new Error("Harness child exited early for " + record.id);
+    }
+    try {
+      const response = await fetch(record.url + "api/status", {
+        signal: AbortSignal.timeout(500),
+      });
+      if (response.ok) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error("Timed out waiting for harness child " + record.id);
+}
+
+const state = readState();
+
+if (action === "start") {
+  const cwd = path.resolve(flagValue("--cwd") || process.cwd());
+  const name = flagValue("--name") || "main";
+  const id = computeId(cwd, name);
+  const existing = state.servers[id];
+  if (existing && JSON.stringify(existing.argv) !== JSON.stringify(launchArgv)) {
+    process.stderr.write("Conflicting recipe for " + id + "; use devservers update " + id + " or --name\\n");
+    process.exit(1);
+  }
+  const record = existing ?? {
+    id,
+    cwd,
+    name,
+    argv: launchArgv,
+    port: await allocatePort(),
+    pid: null,
+  };
+  record.url = "http://127.0.0.1:" + record.port + "/";
+  if (!isAlive(record.pid)) {
+    await spawnServer(record);
+  }
+  state.servers[id] = record;
+  writeState(state);
+  console.log(JSON.stringify({
+    id,
+    url: record.url,
+    state: "active",
+    main_pid: record.pid,
+    review: true,
+    review_hold: true,
+    expires_at: null,
+    access: { state: "ready" },
+  }));
+} else if (action === "restart" || action === "update") {
+  const id = flags[1];
+  const record = state.servers[id];
+  if (!record) {
+    process.stderr.write("Unknown preview: " + id + "\\n");
+    process.exit(1);
+  }
+  if (action === "update" && launchArgv && launchArgv.length > 0) {
+    record.argv = launchArgv;
+  }
+  await stopPid(record.pid);
+  if (!record.port) record.port = await allocatePort();
+  record.url = "http://127.0.0.1:" + record.port + "/";
+  await spawnServer(record);
+  state.servers[id] = record;
+  writeState(state);
+  console.log(JSON.stringify({
+    id,
+    url: record.url,
+    state: "active",
+    main_pid: record.pid,
+    review: true,
+    review_hold: true,
+    expires_at: null,
+  }));
+} else if (action === "keep" || action === "check") {
+  const id = flags[1];
+  const record = state.servers[id];
+  if (!record) {
+    process.stderr.write("Unknown preview: " + id + "\\n");
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    id,
+    url: record.url,
+    state: "active",
+    main_pid: record.pid,
+    review: true,
+    review_hold: true,
+    expires_at: null,
+    access: { state: "ready" },
+  }));
+} else {
+  process.stderr.write("Unsupported action: " + action + "\\n");
+  process.exit(1);
+}
+`;
+  await fs.writeFile(bin, script, { mode: 0o755 });
+
+  return {
+    bin,
+    callsFile,
+    stateFile,
+    pidsFile,
+    async calls(): Promise<string[][]> {
+      const content = await fs.readFile(callsFile, "utf8").catch(() => "");
+      return content
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as string[]);
+    },
+    async pids(): Promise<number[]> {
+      const content = await fs.readFile(pidsFile, "utf8").catch(() => "");
+      return content
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => Number(line))
+        .filter((pid) => Number.isInteger(pid) && pid > 0);
+    },
+    async seedConflictingRecipe(cwd: string, name = "review") {
+      const id = computeId(cwd, name);
+      const port = await freePort();
+      let state: { servers: Record<string, unknown> } = { servers: {} };
+      try {
+        state = JSON.parse(await fs.readFile(stateFile, "utf8"));
+      } catch {}
+      state.servers[id] = {
+        id,
+        cwd: path.resolve(cwd),
+        name,
+        argv: ["/nonexistent/node", "/nonexistent/launch.mjs"],
+        port,
+        pid: null,
+        url: `http://127.0.0.1:${port}/`,
+      };
+      await fs.writeFile(stateFile, JSON.stringify(state, null, 2));
+      return id;
+    },
+  };
+}
+
 afterEach(async () => {
   for (const child of children.splice(0)) {
     if (child.exitCode === null) {
@@ -101,6 +388,21 @@ afterEach(async () => {
       child.kill("SIGTERM");
       await exited;
     }
+  }
+  for (const root of roots) {
+    try {
+      const content = fsSync.readFileSync(
+        path.join(root, "fake-devservers-pids.jsonl"),
+        "utf8",
+      );
+      for (const line of content.split("\n").filter(Boolean)) {
+        const pid = Number(line);
+        if (Number.isInteger(pid) && pid > 0) managedPids.push(pid);
+      }
+    } catch {}
+  }
+  for (const pid of managedPids.splice(0)) {
+    await stopPid(pid);
   }
   await Promise.all(
     roots
@@ -110,10 +412,12 @@ afterEach(async () => {
 });
 
 describe("durable preview", () => {
-  it("parses explicit documents and before references without defaulting autosave to the source", () => {
+  it("parses explicit documents, before references, slots, and fresh flags cleanly", () => {
     expect(parsePreviewArgs([], repoRoot)).toMatchObject({
       documentPath: path.join(repoRoot, "README.md"),
       autosave: "none",
+      slot: "default",
+      fresh: false,
     });
     expect(
       parsePreviewArgs(
@@ -126,6 +430,9 @@ describe("durable preview", () => {
           "Read me",
           "--autosave",
           "saved.md",
+          "--slot",
+          "feature-x",
+          "--fresh",
           "--json",
           "--no-open",
         ],
@@ -135,6 +442,8 @@ describe("durable preview", () => {
       beforeRef: "main",
       title: "Read me",
       autosave: path.join(repoRoot, "saved.md"),
+      slot: "feature-x",
+      fresh: true,
       json: true,
       noOpen: true,
     });
@@ -143,6 +452,15 @@ describe("durable preview", () => {
     ).toThrow(/before/);
     expect(() => parsePreviewArgs(["--document"], repoRoot)).toThrow(
       /document/,
+    );
+    expect(() => parsePreviewArgs(["--slot", "../bad"], repoRoot)).toThrow(
+      /slot/i,
+    );
+    expect(() => parsePreviewArgs(["--slot", "bad/slot"], repoRoot)).toThrow(
+      /slot/i,
+    );
+    expect(() => parsePreviewArgs(["--slot", "bad slot"], repoRoot)).toThrow(
+      /slot/i,
     );
   });
 
@@ -159,6 +477,9 @@ describe("durable preview", () => {
     const prepared = await preparePreviewRuntime({ ...options, beforePath });
     const movedRuntime = path.join(options.root, "preserved");
     await fs.rename(prepared.runtimeDir, movedRuntime);
+    expect(await fs.readlink(path.join(movedRuntime, "current"))).toBe(
+      path.join("releases", prepared.buildHash),
+    );
     await fs.rm(options.documentPath);
     await fs.rm(options.frontendDir, { recursive: true });
     const guard = path.join(options.root, "runtime-guard.mjs");
@@ -180,7 +501,10 @@ describe("durable preview", () => {
     ).rejects.toThrow(/outside preserved runtime/);
     const { url } = await start(movedRuntime, guardedEnv);
     expect(await (await fetch(url)).text()).toContain("Roughdraft fixture");
-    const cli = path.join(movedRuntime, "packages/server/bin/roughdraft.mjs");
+    const cli = path.join(
+      movedRuntime,
+      path.relative(prepared.runtimeDir, prepared.cliPath),
+    );
     const after = path.join(
       movedRuntime,
       path.relative(prepared.runtimeDir, prepared.documentPath),
@@ -244,9 +568,18 @@ describe("durable preview", () => {
     );
     const repeat = await preparePreviewRuntime(options);
     expect(repeat.runtimeDir).toBe(first.runtimeDir);
+    expect(repeat.buildHash).toBe(first.buildHash);
+    expect(repeat.docHash).toBe(first.docHash);
+    expect(repeat.reviewKey).toBe(first.reviewKey);
+    expect(repeat.buildChanged).toBe(false);
     await fs.writeFile(options.documentPath, "# Changed source\n");
     const changed = await preparePreviewRuntime(options);
-    expect(changed.runtimeDir).not.toBe(first.runtimeDir);
+    expect(changed.runtimeDir).toBe(first.runtimeDir);
+    expect(changed.buildHash).toBe(first.buildHash);
+    expect(changed.buildChanged).toBe(false);
+    expect(changed.docHash).not.toBe(first.docHash);
+    expect(changed.reviewKey).not.toBe(first.reviewKey);
+    expect(changed.documentPath).not.toBe(first.documentPath);
     expect(await fs.readFile(first.documentPath, "utf8")).toContain(
       "Real document",
     );
@@ -282,6 +615,8 @@ describe("durable preview", () => {
     expect(repeated.url).toBe(first.url);
     expect(repeated.runtimeDir).toBe(prepared.runtimeDir);
     expect(repeated.autosave).toBe("none");
+    expect(repeated.reusedReview).toBe(true);
+    expect(repeated.restartedServer).toBe(false);
     const saved = JSON.parse(await fs.readFile(comparisonFile, "utf8"));
     expect(saved.comment).toBe("Reviewer's existing notes");
     const calls = (await fs.readFile(callsFile, "utf8"))
@@ -291,7 +626,9 @@ describe("durable preview", () => {
     expect(calls.filter((args) => args[0] === "keep")).toHaveLength(2);
     expect(calls.filter((args) => args[0] === "check")).toHaveLength(2);
     expect(
-      calls.some((args) => ["stop", "replace", "update"].includes(args[0])),
+      calls.some((args) =>
+        ["stop", "replace", "update", "restart"].includes(args[0]),
+      ),
     ).toBe(false);
     expect(await fs.readFile(options.documentPath, "utf8")).toContain(
       "Real document",
@@ -309,18 +646,19 @@ describe("durable preview", () => {
       devserversCommand: bin,
     };
     const shellPath = path.join(
-      prepared.runtimeDir,
+      prepared.releaseDir,
       "packages/app/dist/index.html",
     );
     const shell = await fs.readFile(shellPath);
     await fs.writeFile(shellPath, "<html>Temporary broken public route</html>");
     await expect(runPreview(config)).rejects.toThrow(/could not be verified/);
-    const partial = JSON.parse(
+    const reviews = JSON.parse(
       await fs.readFile(
-        path.join(prepared.runtimeDir, "state/preview.json"),
+        path.join(prepared.runtimeDir, "state/reviews.json"),
         "utf8",
       ),
     );
+    const partial = reviews.entries[prepared.reviewKey];
     expect(partial.created).toBe(true);
     expect(partial.comparisonId).toBeTruthy();
     expect(partial.url).toBeUndefined();
@@ -402,8 +740,9 @@ describe("durable preview", () => {
     );
     await expect(preparePreviewRuntime(options)).rejects.toThrow(/missing.png/);
   }, 30000);
-  it("keeps identically named documents from different source folders in separate reviews", async () => {
+  it("keeps identically named documents from different source folders in separate reviews on the shared server", async () => {
     const options = await fixture();
+    const harness = await createFakeDevserversHarness(options.root);
     const another = path.join(options.root, "another", "guide.md");
     await fs.mkdir(path.dirname(another));
     await fs.copyFile(options.documentPath, another);
@@ -412,7 +751,28 @@ describe("durable preview", () => {
       ...options,
       documentPath: another,
     });
-    expect(second.runtimeDir).not.toBe(first.runtimeDir);
+    expect(second.runtimeDir).toBe(first.runtimeDir);
+    expect(second.docHash).not.toBe(first.docHash);
+    expect(second.reviewKey).not.toBe(first.reviewKey);
+
+    const runA = await runPreview({
+      ...options,
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+    });
+    const runB = await runPreview({
+      ...options,
+      documentPath: another,
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+    });
+    expect(runB.runtimeDir).toBe(runA.runtimeDir);
+    expect(runB.devserverId).toBe(runA.devserverId);
+    expect(runB.serverUrl).toBe(runA.serverUrl);
+    expect(runB.comparisonId).not.toBe(runA.comparisonId);
+    expect(runB.restartedServer).toBe(false);
   }, 30000);
 
   it("prints a structured error for malformed JSON-mode invocations", async () => {
@@ -535,10 +895,7 @@ describe("durable preview", () => {
         devserversCommand: bin,
         env: original,
       });
-      const cli = path.join(
-        ready.runtimeDir,
-        "packages/server/bin/roughdraft.mjs",
-      );
+      const cli = path.join(ready.runtimeDir, "bin/roughdraft.mjs");
       const read = await execute(
         process.execPath,
         [cli, "comparison", ready.url, "--read", "--json"],
@@ -561,4 +918,339 @@ describe("durable preview", () => {
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
     }
   }, 15000);
+
+  it("serves multiple documents on one shared preview server without starting a second server or restarting", async () => {
+    const options = await fixture();
+    const harness = await createFakeDevserversHarness(options.root);
+    const docsDirA = path.join(options.root, "docs/a");
+    const docsDirB = path.join(options.root, "docs/b");
+    await fs.mkdir(path.join(docsDirA, "images"), { recursive: true });
+    await fs.mkdir(path.join(docsDirB, "images"), { recursive: true });
+    const docA = path.join(docsDirA, "guide.md");
+    const docB = path.join(docsDirB, "notes.md");
+    await fs.writeFile(
+      docA,
+      "# Document Alpha\n\n![Alpha][a]\n\n[a]: images/img-a.svg\n",
+    );
+    await fs.writeFile(
+      path.join(docsDirA, "images/img-a.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg"><title>Alpha asset</title></svg>',
+    );
+    await fs.writeFile(docB, "# Document Beta\n\n![Beta](images/img-b.svg)\n");
+    await fs.writeFile(
+      path.join(docsDirB, "images/img-b.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg"><title>Beta asset</title></svg>',
+    );
+
+    const first = await runPreview({
+      ...options,
+      documentPath: docA,
+      title: "Doc A",
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+    });
+    const compFileA = path.join(
+      first.runtimeDir,
+      "state/comparisons",
+      `${first.comparisonId}.json`,
+    );
+    const reviewA = JSON.parse(await fs.readFile(compFileA, "utf8"));
+    reviewA.comment = "Alpha reviewer note";
+    await fs.writeFile(compFileA, JSON.stringify(reviewA));
+
+    const second = await runPreview({
+      ...options,
+      documentPath: docB,
+      title: "Doc B",
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+    });
+
+    expect(second.runtimeDir).toBe(first.runtimeDir);
+    expect(second.devserverId).toBe(first.devserverId);
+    expect(second.serverUrl).toBe(first.serverUrl);
+    expect(second.reusedServer).toBe(true);
+    expect(second.restartedServer).toBe(false);
+    expect(second.comparisonId).not.toBe(first.comparisonId);
+
+    const calls = await harness.calls();
+    expect(
+      calls.some((args) =>
+        ["restart", "replace", "stop", "update"].includes(args[0]),
+      ),
+    ).toBe(false);
+    expect(new Set(await harness.pids()).size).toBe(1);
+
+    const readA = await execute(
+      first.readCommand[0],
+      first.readCommand.slice(1),
+      {
+        cwd: options.root,
+      },
+    );
+    const readB = await execute(
+      second.readCommand[0],
+      second.readCommand.slice(1),
+      { cwd: options.root },
+    );
+    expect(JSON.parse(readA.stdout).comparison).toMatchObject({
+      id: first.comparisonId,
+      comment: "Alpha reviewer note",
+    });
+    expect(JSON.parse(readB.stdout).comparison.id).toBe(second.comparisonId);
+
+    const imageA = await fetch(
+      `${first.serverUrl}api/files?${new URLSearchParams({
+        projectPath: path.dirname(first.documentPath),
+        path: "images/img-a.svg",
+      })}`,
+    );
+    expect(imageA.status).toBe(200);
+    expect(await imageA.text()).toContain("Alpha asset");
+
+    const imageB = await fetch(
+      `${second.serverUrl}api/files?${new URLSearchParams({
+        projectPath: path.dirname(second.documentPath),
+        path: "images/img-b.svg",
+      })}`,
+    );
+    expect(imageB.status).toBe(200);
+    expect(await imageB.text()).toContain("Beta asset");
+  }, 30000);
+
+  it("updates the shared preview server in place on a new build while preserving existing reviews and pruning old releases", async () => {
+    const options = await fixture();
+    const harness = await createFakeDevserversHarness(options.root);
+    const docsDirA = path.join(options.root, "docs/a");
+    const docsDirB = path.join(options.root, "docs/b");
+    await fs.mkdir(docsDirA, { recursive: true });
+    await fs.mkdir(docsDirB, { recursive: true });
+    const docA = path.join(docsDirA, "doc-a.md");
+    const docB = path.join(docsDirB, "doc-b.md");
+    await fs.writeFile(docA, "# Doc A\n\n![A](img-a.svg)\n");
+    await fs.writeFile(
+      path.join(docsDirA, "img-a.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg"><title>Doc A image</title></svg>',
+    );
+    await fs.writeFile(docB, "# Doc B\n\nSecond document.\n");
+
+    const setFrontendVersion = (version: string) =>
+      fs.writeFile(
+        path.join(options.frontendDir, "index.html"),
+        `<!doctype html><html><head><title>Roughdraft</title></head><body><div id="root">${version}</div><script type="module" src="/app.js"></script></body></html>`,
+      );
+
+    await setFrontendVersion("build-v1");
+    const v1 = await runPreview({
+      ...options,
+      documentPath: docA,
+      title: "Review Doc A",
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+      maxRetainedReleases: 2,
+    });
+    expect(await (await fetch(v1.serverUrl)).text()).toContain("build-v1");
+
+    const compFileA = path.join(
+      v1.runtimeDir,
+      "state/comparisons",
+      `${v1.comparisonId}.json`,
+    );
+    const savedA = JSON.parse(await fs.readFile(compFileA, "utf8"));
+    savedA.comment = "Preserved across v1->v4 upgrades";
+    await fs.writeFile(compFileA, JSON.stringify(savedA));
+
+    await setFrontendVersion("build-v2");
+    const v2 = await runPreview({
+      ...options,
+      documentPath: docB,
+      title: "Review Doc B",
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+      maxRetainedReleases: 2,
+    });
+    expect(v2.devserverId).toBe(v1.devserverId);
+    expect(v2.serverUrl).toBe(v1.serverUrl);
+    expect(v2.reusedServer).toBe(true);
+    expect(v2.restartedServer).toBe(true);
+    expect(v2.buildHash).not.toBe(v1.buildHash);
+    expect(await (await fetch(v2.serverUrl)).text()).toContain("build-v2");
+
+    const callsAfterV2 = await harness.calls();
+    expect(callsAfterV2.filter((args) => args[0] === "restart")).toHaveLength(
+      1,
+    );
+
+    const readAAfterUpgrade = await execute(
+      v1.readCommand[0],
+      v1.readCommand.slice(1),
+      { cwd: options.root },
+    );
+    expect(JSON.parse(readAAfterUpgrade.stdout).comparison).toMatchObject({
+      id: v1.comparisonId,
+      comment: "Preserved across v1->v4 upgrades",
+    });
+
+    const imageAAfterUpgrade = await fetch(
+      `${v2.serverUrl}api/files?${new URLSearchParams({
+        projectPath: path.dirname(v1.documentPath),
+        path: "img-a.svg",
+      })}`,
+    );
+    expect(imageAAfterUpgrade.status).toBe(200);
+    expect(await imageAAfterUpgrade.text()).toContain("Doc A image");
+
+    // Seed an unreferenced orphan doc directory to verify orphan cleanup too.
+    const orphanDocDir = path.join(v1.runtimeDir, "documents/0000000000000000");
+    await fs.mkdir(orphanDocDir, { recursive: true });
+    await fs.writeFile(path.join(orphanDocDir, "orphan.md"), "# Orphan\n");
+
+    await setFrontendVersion("build-v3");
+    await runPreview({
+      ...options,
+      documentPath: docB,
+      title: "Review Doc B",
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+      maxRetainedReleases: 2,
+    });
+
+    await setFrontendVersion("build-v4");
+    const v4 = await runPreview({
+      ...options,
+      documentPath: docB,
+      title: "Review Doc B",
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+      maxRetainedReleases: 2,
+    });
+    expect(await (await fetch(v4.serverUrl)).text()).toContain("build-v4");
+
+    const releases = await fs.readdir(path.join(v4.runtimeDir, "releases"));
+    expect(releases).toHaveLength(2);
+    expect(releases).toContain(v4.buildHash);
+
+    const docs = await fs.readdir(path.join(v4.runtimeDir, "documents"));
+    expect(docs).toContain(v1.docHash);
+    expect(docs).toContain(v2.docHash);
+    expect(docs).not.toContain("0000000000000000");
+  }, 45000);
+
+  it("supports --slot for isolated parallel servers and --fresh for a new review record on the same document", async () => {
+    const options = await fixture();
+    const harness = await createFakeDevserversHarness(options.root);
+    const defaultRun = await runPreview({
+      ...options,
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+    });
+    const slotRun = await runPreview({
+      ...options,
+      slot: "auth-rework",
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+    });
+    expect(slotRun.runtimeDir).toBe(
+      path.join(options.runtimeBaseDir, "roughdraft-preview-auth-rework"),
+    );
+    expect(slotRun.runtimeDir).not.toBe(defaultRun.runtimeDir);
+    expect(slotRun.devserverId).not.toBe(defaultRun.devserverId);
+    expect(slotRun.serverUrl).not.toBe(defaultRun.serverUrl);
+
+    const freshRun = await runPreview({
+      ...options,
+      fresh: true,
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+    });
+    expect(freshRun.runtimeDir).toBe(defaultRun.runtimeDir);
+    expect(freshRun.devserverId).toBe(defaultRun.devserverId);
+    expect(freshRun.comparisonId).not.toBe(defaultRun.comparisonId);
+    expect(freshRun.reusedReview).toBe(false);
+
+    const readOriginal = await execute(
+      defaultRun.readCommand[0],
+      defaultRun.readCommand.slice(1),
+      { cwd: options.root },
+    );
+    const readFresh = await execute(
+      freshRun.readCommand[0],
+      freshRun.readCommand.slice(1),
+      { cwd: options.root },
+    );
+    expect(JSON.parse(readOriginal.stdout).comparison.id).toBe(
+      defaultRun.comparisonId,
+    );
+    expect(JSON.parse(readFresh.stdout).comparison.id).toBe(
+      freshRun.comparisonId,
+    );
+  }, 30000);
+
+  it("extracts a single-line default title after stripping YAML frontmatter", async () => {
+    const options = await fixture();
+    const docWithYaml = path.join(options.root, "yaml-doc.md");
+    await fs.writeFile(
+      docWithYaml,
+      "---\ntitle: Roughdraft editing and comment review\nstatus: ready for review\nowner: Product team\n---\n\n# Real   Heading\n",
+    );
+    const preparedHeading = await preparePreviewRuntime({
+      ...options,
+      title: undefined,
+      documentPath: docWithYaml,
+    });
+    expect(preparedHeading.title).toBe("Review Real Heading");
+    expect(preparedHeading.title).not.toContain("\n");
+
+    const docYamlOnlyNoHeading = path.join(options.root, "yaml-no-heading.md");
+    await fs.writeFile(
+      docYamlOnlyNoHeading,
+      "---\ntitle: Internal frontmatter\nstatus: draft\n---\n\nJust body prose.\n",
+    );
+    const preparedFallback = await preparePreviewRuntime({
+      ...options,
+      title: undefined,
+      documentPath: docYamlOnlyNoHeading,
+    });
+    expect(preparedFallback.title).toBe("Review yaml-no-heading.md");
+    expect(preparedFallback.title).not.toContain("Internal frontmatter");
+  }, 30000);
+
+  it("recovers from a devservers recipe conflict via devservers update", async () => {
+    const options = await fixture();
+    const harness = await createFakeDevserversHarness(options.root);
+    const prepared = await preparePreviewRuntime(options);
+    const seededId = await harness.seedConflictingRecipe(
+      prepared.runtimeDir,
+      "review",
+    );
+
+    const result = await runPreview({
+      ...options,
+      skipBuild: true,
+      noOpen: true,
+      devserversCommand: harness.bin,
+    });
+
+    expect(result.devserverId).toBe(seededId);
+    expect(result.restartedServer).toBe(true);
+    const calls = await harness.calls();
+    expect(
+      calls.some((args) => args[0] === "update" && args[1] === seededId),
+    ).toBe(true);
+    const read = await execute(
+      result.readCommand[0],
+      result.readCommand.slice(1),
+      { cwd: options.root },
+    );
+    expect(JSON.parse(read.stdout).comparison.id).toBe(result.comparisonId);
+  }, 30000);
 });
