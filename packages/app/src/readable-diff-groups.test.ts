@@ -49,6 +49,59 @@ function markedText(nodes: JSONContent[]): string[] {
 }
 
 describe("readable groups of nearby prose changes", () => {
+  it("reviews a rewritten frontmatter description as one replacement", () => {
+    const description = (value: string) =>
+      doc(`---\nname: local-machine-config-dev\ndescription: ${value}.\n---`);
+    const oldText =
+      "Start or restart Studio local development after machine configuration edits, staging validated data from the local gf-laser-control checkout without Azure access or rewriting the image bootstrap pin. Use whenever starting local Studio with machine configuration changes";
+    const newText =
+      "Use when starting or restarting Creative Studio locally after editing laser settings in gf-laser-control, or checking that Studio loads those settings and the matching laser control software";
+    const before = description(oldText);
+    const after = description(newText);
+    const changes = referenceChanges(before, after);
+    expect(changes).toHaveLength(1);
+    expect(changes[0].item).toMatchObject({ oldText, newText });
+    expect(
+      revertReferenceChange(
+        EditorState.create({ doc: after }),
+        changes[0],
+      )?.doc.content.eq(before.content),
+    ).toBe(true);
+  });
+
+  it("joins short edits around a connecting word in a longer sentence", () => {
+    const before = doc(
+      "Choose red or tan paint for the outside of the building.",
+    );
+    const after = doc(
+      "Choose sky or sea paint for the outside of the building.",
+    );
+    expect(
+      referenceChanges(before, after).map(({ item }) => item.oldText),
+    ).toEqual(["red or tan"]);
+  });
+
+  it("joins a rewritten paragraph across a longer shared phrase", () => {
+    const oldText =
+      "Prepare detailed operating instructions for every user in the office before distributing printed installation manuals";
+    const newText =
+      "Send personalized setup reminders for every user in the office after deploying updated workstation software";
+    const before = doc(oldText);
+    const after = doc(newText);
+    expect(
+      referenceChanges(before, after).map(({ item }) => item.oldText),
+    ).toEqual([oldText]);
+    expect(
+      markedText(
+        diffRenderedComparison(
+          before.toJSON().content,
+          after.toJSON().content,
+          change,
+        ).content,
+      ),
+    ).toEqual([oldText, newText]);
+  });
+
   it("keeps a previously saved word decision as a boundary instead of resetting it", () => {
     // Persisted by the earlier fine-grained comparison engine for this fixture.
     const savedId = "reference-5-13-1mcanwzwel81m";

@@ -45,9 +45,13 @@ test.describe("readable groups of nearby prose edits", () => {
   });
   test.afterEach(() => removeMarkdownProject(project));
 
-  async function createComparison(request: APIRequestContext) {
-    const beforePath = writeProjectFile(project, "original.md", original);
-    const afterPath = writeProjectFile(project, "final.md", final);
+  async function createComparison(
+    request: APIRequestContext,
+    before = original,
+    after = final,
+  ) {
+    const beforePath = writeProjectFile(project, "original.md", before);
+    const afterPath = writeProjectFile(project, "final.md", after);
     const response = await request.post(api, {
       headers,
       data: {
@@ -63,6 +67,36 @@ test.describe("readable groups of nearby prose edits", () => {
     const { id, revision } = (await response.json()) as ComparisonReviewData;
     return { id, revision, afterPath };
   }
+
+  test("a rewritten YAML description reverts separately from its neighboring field", async ({
+    page,
+    request,
+  }) => {
+    const document = (name: string, description: string) =>
+      `---\nname: ${name}\ndescription: ${description}.\n---\n\nBody.\n`;
+    const oldText =
+      "Prepare detailed operating instructions for every user in the office before distributing printed installation manuals";
+    const newText =
+      "Send personalized setup reminders for every user in the office after deploying updated workstation software";
+    const { id, afterPath } = await createComparison(
+      request,
+      document("original", oldText),
+      document("updated", newText),
+    );
+    await page.goto(`/?comparison=${id}`);
+    await expect(page.getByTestId("revision-pending")).toHaveText("2");
+    await expect(richTextEditor(page)).toContainText(oldText);
+    await expect(richTextEditor(page)).toContainText(newText);
+    await page
+      .getByTestId(/^comment-rail-.*-action-reject$/)
+      .last()
+      .click();
+    await expect(page.getByTestId("revision-pending")).toHaveText("1");
+    await saved(page);
+    await expect
+      .poll(() => fs.readFileSync(afterPath, "utf8"))
+      .toBe(document("updated", oldText));
+  });
 
   test("whole-block refactoring shows both full versions without saving the removed blocks @smoke", async ({
     page,

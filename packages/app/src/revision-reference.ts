@@ -32,6 +32,7 @@ export interface ReferenceChange {
   from: number;
   to: number;
   structural: boolean;
+  rewriteGapBefore?: boolean;
   restore: Fragment;
   expected: Fragment;
   /** True if Revert would otherwise remove or alter a pending suggestion. */
@@ -69,7 +70,8 @@ function groupReferenceChanges(
       return false;
     const parent = doc.resolve(left.from).parent;
     if (
-      parent.type.name !== "paragraph" ||
+      (parent.type.name !== "paragraph" &&
+        parent.type.name !== "yamlFrontmatter") ||
       doc.resolve(left.to).parent !== parent ||
       doc.resolve(right.from).parent !== parent ||
       doc.resolve(right.to).parent !== parent
@@ -107,10 +109,13 @@ function groupReferenceChanges(
     right.restore.descendants(checkBoundary);
     if (blocked) return false;
     const gap = doc.textBetween(left.to, right.from, "");
-    return shouldMergeDiffGap(
-      gap,
-      Math.max(left.restore.size, left.to - left.from),
-      Math.max(right.restore.size, right.to - right.from),
+    return (
+      right.rewriteGapBefore ||
+      shouldMergeDiffGap(
+        gap,
+        Math.max(left.restore.size, left.to - left.from),
+        Math.max(right.restore.size, right.to - right.from),
+      )
     );
   };
   for (const change of changes) {
@@ -252,7 +257,16 @@ export function createReferenceComparison(
           toJson(before).content ?? [],
           toJson(after).content ?? [],
           (
-            { oldFrom, oldTo, newFrom, newTo, structural, oldText, newText },
+            {
+              oldFrom,
+              oldTo,
+              newFrom,
+              newTo,
+              structural,
+              oldText,
+              newText,
+              rewriteGapBefore,
+            },
             local,
           ) => {
             let detail = local && localChanges.get(local);
@@ -309,6 +323,7 @@ export function createReferenceComparison(
               from: isOld ? oldFrom : newFrom,
               to: isOld ? oldTo : newTo,
               structural,
+              rewriteGapBefore,
               restore,
             });
           },

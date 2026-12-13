@@ -15,6 +15,7 @@ export interface RenderedComparisonDifference {
 }
 
 export interface RenderedSourceDifference {
+  rewriteGapBefore?: boolean;
   oldFrom: number;
   oldTo: number;
   newFrom: number;
@@ -463,11 +464,67 @@ function proseBarrier(node: JSONContent) {
   );
 }
 
+/** Count changed characters on both sides so a large insertion alone
+ * cannot turn a mostly intact passage into a replacement. YAML fields
+ * share a text block, so measure each line independently. */
+function rewriteGaps(
+  parts: AlignmentPart[],
+  before: JSONContent[],
+  after: JSONContent[],
+  yaml: boolean,
+) {
+  const gaps = new Set<number>();
+  if (parts.length < 3) return gaps;
+  let oldIndex = 0,
+    newIndex = 0;
+  let removed = 0,
+    added = 0,
+    shared = 0;
+  let candidates: number[] = [];
+  // An unchanged field name is outside the value being compared.
+  const lineStartWidth = (line: string) =>
+    yaml ? line.replace(/^[\w.-]+:/u, "").length : line.length;
+  const finishLine = () => {
+    const changed = Math.min(removed, added);
+    // Require at least two thirds of both versions, with a floor for short edits.
+    if (changed >= 24 && changed >= 2 * shared) {
+      for (const index of candidates) gaps.add(index);
+    }
+    removed = added = shared = 0;
+    candidates = [];
+  };
+  for (const [index, part] of parts.entries()) {
+    const nodes = part.removed
+      ? before.slice(oldIndex, oldIndex + part.count)
+      : after.slice(newIndex, newIndex + part.count);
+    if (!part.added) oldIndex += part.count;
+    if (!part.removed) newIndex += part.count;
+    const text = nodes.map(visibleText).join("").replace(/[ \t]/g, "");
+    if (part.added || part.removed) {
+      if (/[\r\n]/.test(text)) finishLine();
+      else if (part.added) added += text.length;
+      else removed += text.length;
+      continue;
+    }
+    const lines = text.split(/[\r\n]/);
+    shared += index === 0 ? lineStartWidth(lines[0]) : lines[0].length;
+    if (lines.length > 1) {
+      finishLine();
+      shared = lineStartWidth(lines.at(-1) ?? "");
+    } else if (index > 0 && index < parts.length - 1) {
+      candidates.push(index);
+    }
+  }
+  finishLine();
+  return gaps;
+}
+
 /** The observer retains atomic runs for saved IDs; rendered prose is cleaned. */
 function cleanProseAlignment(
   parts: AlignmentPart[],
   before: JSONContent[],
   after: JSONContent[],
+  rewrites: Set<number>,
 ): AlignmentPart[] {
   const result: AlignmentPart[] = [];
   let oldIndex = 0,
@@ -527,11 +584,12 @@ function cleanProseAlignment(
       !rightBlocked &&
       !oldGap.some(proseBarrier) &&
       !newGap.some(proseBarrier) &&
-      shouldMergeDiffGap(
-        gap,
-        Math.max(leftOld, leftNew),
-        Math.max(rightOld, rightNew),
-      )
+      (rewrites.has(index) ||
+        shouldMergeDiffGap(
+          gap,
+          Math.max(leftOld, leftNew),
+          Math.max(rightOld, rightNew),
+        ))
     ) {
       result.push(
         { ...part, added: false, removed: true },
@@ -793,9 +851,13 @@ function compareRendered(
       parent === "doc" && alignRoot
         ? alignRoot(previous, next)
         : alignment(previous, next, semanticKey);
+    const rewrites =
+      parent === "paragraph" || parent === "yamlFrontmatter"
+        ? rewriteGaps(aligned, previous, next, parent === "yamlFrontmatter")
+        : undefined;
     const parts =
-      change && parent === "paragraph"
-        ? cleanProseAlignment(aligned, previous, next)
+      change && rewrites
+        ? cleanProseAlignment(aligned, previous, next, rewrites)
         : aligned;
     let oldIndex = 0;
     let newIndex = 0;
@@ -815,6 +877,7 @@ function compareRendered(
         newPosition += width;
         continue;
       }
+      const rewriteGapBefore = rewrites?.has(index - 1);
       const oldNodes: JSONContent[] = [];
       const newNodes: JSONContent[] = [];
       while (
@@ -852,7 +915,10 @@ function compareRendered(
           );
         continue;
       }
-      let reportRun = observe;
+      let reportRun: DifferenceObserver | undefined =
+        rewriteGapBefore && observe
+          ? (event) => observe({ ...event, rewriteGapBefore })
+          : observe;
       if (runs && parent === "doc" && observe) {
         const differences: CachedRun["differences"] = [];
         runs.set(part, { oldNodes, newNodes, differences });
