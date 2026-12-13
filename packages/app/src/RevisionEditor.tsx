@@ -151,6 +151,7 @@ import { suggestionPositions } from "./revision-projection";
 import {
   type BaseSide,
   createReferenceComparison,
+  revisedPendingIds,
   type ReferenceChange,
   referenceChangeIds,
   referenceDecorations,
@@ -310,13 +311,25 @@ function useReference(
               (id) => ids.has(id) || id === "document-metadata",
             ),
           );
-          const previousIds = new Set(old.flatMap(referenceChangeIds));
+          const explicit = transactions.some((tr) =>
+            tr.getMeta(explicitReviewEdit),
+          );
           if (
             !transactions.some((tr) => tr.getMeta(referenceDecision)) &&
-            (modeRef.current === "editing" ||
-              transactions.some((tr) => tr.getMeta(explicitReviewEdit)))
+            (modeRef.current === "editing" || explicit)
           ) {
-            for (const id of ids) if (!previousIds.has(id)) next.add(id);
+            const previousIds = new Set(old.flatMap(referenceChangeIds));
+            const revised = explicit
+              ? null
+              : revisedPendingIds(
+                  old,
+                  changes,
+                  transactions,
+                  kept(previous.doc),
+                );
+            for (const id of ids) {
+              if (!previousIds.has(id) && !revised?.has(id)) next.add(id);
+            }
           }
           return currentKept.length === next.size &&
             currentKept.every((id) => next.has(id))

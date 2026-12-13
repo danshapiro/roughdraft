@@ -299,6 +299,39 @@ test("ordinary edits beside a pending proposal save independently", async () => 
   expect(editor.state.doc.textContent).toContain(proposed);
 });
 
+test("rewriting a pending replacement keeps only independent direct edits", async () => {
+  const original = "Use red markers.\n\nKeep the ending.\n";
+  const candidate = original.replace("red", "blue");
+  const editor = await openProposal(
+    {
+      markdown: candidate,
+      cleanMarkdown: candidate,
+      decisions: {},
+      reviewComments: [],
+    },
+    {
+      baseVersion: "new",
+      mode: "compare",
+      beforeText: original,
+      afterText: candidate,
+      savedText: candidate,
+    },
+  );
+  await edit(editor, "blue", "green");
+  expect(mounted.draft?.decisions).toEqual({});
+  await edit(editor, "ending", "conclusion");
+  const reference = editor.schema.nodeFromJSON(
+    criticMarkdownToEditorState(original).doc,
+  );
+  const pending = () =>
+    referenceChanges(reference, editor.state.doc)
+      .filter(({ item }) => !mounted.draft?.decisions[item.changeId])
+      .map(({ item }) => item.newText);
+  expect(pending()).toEqual(["green"]);
+  await edit(editor, "conclusion", "finish");
+  expect(pending()).toEqual(["green"]);
+});
+
 test("an applied comparison keeps the candidate as ordinary editable accepted text", async () => {
   const editor = await openProposal(
     {

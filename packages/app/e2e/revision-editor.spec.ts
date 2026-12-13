@@ -214,6 +214,50 @@ test.describe("the single revision editor", () => {
     });
   }
 
+  for (const [action, selection, revised] of [
+    ["deleting the middle", "B", "AC"],
+    ["overwriting the end", "BC", "AX"],
+  ] as const) {
+    test(`${action} of a pending insertion in Edit mode keeps it reviewable`, async ({
+      page,
+      request,
+    }) => {
+      const before = "Start end.\n\nLast line.\n";
+      const after = "Start ABC end.\n\nLast different line.\n";
+      const beforePath = writeProjectFile(project, "before.md", before);
+      const afterPath = writeProjectFile(project, "after.md", after);
+      await openReview(
+        page,
+        request,
+        { beforePath, afterPath },
+        { autosave: afterPath },
+      );
+      const pending = page.getByTestId("revision-pending");
+      await expect(pending).toHaveText("2");
+      await selectMode(page, "edit");
+      await selectRichText(page, selection);
+      if (selection === "B") await page.keyboard.press("Backspace");
+      else await page.keyboard.type("X");
+      await expect
+        .poll(() => contents(afterPath))
+        .toBe(after.replace("ABC", revised));
+      await saved(page);
+      logE2eEvent("revision.edited-insertion", {
+        action,
+        pending: await pending.textContent(),
+      });
+      await expect(pending).toHaveText("2");
+      await page.reload();
+      await expect(pending).toHaveText("2");
+      await expect(richTextEditor(page)).toContainText(`Start ${revised} end.`);
+      await page.getByTestId(revert).first().click();
+      await expect(pending).toHaveText("1");
+      await expect
+        .poll(() => contents(afterPath))
+        .toBe(after.replace("ABC ", ""));
+    });
+  }
+
   for (const decision of ["Accept", "Reject"] as const) {
     test(`${decision} all chooses an exact version; one undo restores all undecided changes`, async ({
       page,

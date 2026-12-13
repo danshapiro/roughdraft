@@ -6,7 +6,7 @@ import {
   Slice,
 } from "@tiptap/pm/model";
 import type { EditorState, Transaction } from "@tiptap/pm/state";
-import { ReplaceStep } from "@tiptap/pm/transform";
+import { Mapping, ReplaceStep } from "@tiptap/pm/transform";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { ReviewedChange } from "./comparison-types";
 import { criticFrontmatterToEditorState } from "./critic-markup";
@@ -26,6 +26,8 @@ import { reviewState } from "./revision-review-state";
 
 export interface ReferenceChange {
   item: CriticChangeRailItem;
+  /** Individual differences before neighboring changes are grouped for display. */
+  parts?: ReferenceChange[];
   /** Identifies a frozen comparison passage in either projection. */
   pairId: string;
   baseSide: BaseSide;
@@ -44,6 +46,51 @@ export type BaseSide = "old" | "new";
 /** Atomic IDs stay durable even when their presentation is grouped. */
 export function referenceChangeIds(change: ReferenceChange): string[] {
   return change.item.sourceChangeIds ?? [change.item.changeId];
+}
+
+/** A direct edit normally needs no review. Editing a pending passage changes
+ * its ID, but the revised wording must still be available to accept or reject. */
+export function revisedPendingIds(
+  previous: ReferenceChange[],
+  changes: ReferenceChange[],
+  transactions: readonly Transaction[],
+  previousKept: readonly string[],
+) {
+  const revised = new Set<string>();
+  if (!previous.length || !changes.length) return revised;
+  const decided = new Set(previousKept);
+  const mapping = new Mapping();
+  for (const tr of transactions) mapping.appendMapping(tr.mapping);
+  const pending = previous
+    .flatMap((group) => group.parts ?? [group])
+    .filter((change) => !decided.has(change.item.changeId))
+    .map(({ from, to }) => ({
+      from: mapping.map(from, -1),
+      to: mapping.map(to, 1),
+    }));
+
+  // Both lists follow document order. Check individual differences so a nearby
+  // direct edit grouped with the pending text can still be kept independently.
+  let index = 0;
+  for (const group of changes) {
+    for (const change of group.parts ?? [group]) {
+      const { from, to } = change;
+      while (index < pending.length && pending[index].to < from) index++;
+      for (let i = index; i < pending.length && pending[i].from <= to; i++) {
+        const range = pending[i];
+        // Deleting the entire new side of a replacement leaves a deletion
+        // at the same point. It still needs a decision about the original.
+        if (
+          (range.from < to && from < range.to) ||
+          (from === to && range.from === from && range.to === to)
+        ) {
+          revised.add(change.item.changeId);
+          break;
+        }
+      }
+    }
+  }
+  return revised;
 }
 
 function groupReferenceChanges(
@@ -139,6 +186,7 @@ function groupReferenceChanges(
         : "substitution-old";
     groups[groups.length - 1] = {
       ...previous,
+      parts: [...(previous.parts ?? [previous]), change],
       to: change.to,
       restore,
       expected,
