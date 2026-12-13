@@ -1,4 +1,18 @@
-export function isApplePlatform(platform: string | null = navigator.platform) {
+export function getNavigatorPlatform() {
+  const navigatorWithUserAgentData = navigator as Navigator & {
+    userAgentData?: {
+      platform?: string;
+    };
+  };
+
+  return (
+    navigatorWithUserAgentData.userAgentData?.platform ?? navigator.platform
+  );
+}
+
+export function isApplePlatform(
+  platform: string | null = getNavigatorPlatform(),
+) {
   if (!platform) return false;
 
   return /mac|iphone|ipad|ipod/i.test(platform);

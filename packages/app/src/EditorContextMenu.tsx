@@ -26,6 +26,7 @@ import { createPortal } from "react-dom";
 import {
   getAddCommentShortcutLabel,
   isApplePlatform,
+  getNavigatorPlatform,
   matchesAddCommentShortcut,
 } from "./comment-shortcuts";
 import { Button } from "./components/ui/button";
@@ -78,18 +79,6 @@ interface LinkPopoverState {
   existingLink: boolean;
   insertAtCaret: boolean;
   focusInput: boolean;
-}
-
-function getNavigatorPlatform() {
-  const navigatorWithUserAgentData = navigator as Navigator & {
-    userAgentData?: {
-      platform?: string;
-    };
-  };
-
-  return (
-    navigatorWithUserAgentData.userAgentData?.platform ?? navigator.platform
-  );
 }
 
 function isResolvedLinkTarget(value: string) {

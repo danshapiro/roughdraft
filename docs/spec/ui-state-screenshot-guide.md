@@ -229,6 +229,8 @@ Before/Diff/After comparison views. Use only disposable fixture documents.
 
 ## Single editor
 
+Open Keyboard shortcuts with the question mark beside Review details. Capture the platform-specific keys on desktop and a narrow phone. In short landscape view, scroll to the last shortcut and check that Close stays reachable.
+
 Capture the rendered editor with no reference, a comparison with an unreviewed change, and a pending suggestion overlapping a reference change. In each state, include the compact header at a scrolled position. Capture the Markdown icon view at that same passage, the Read/Edit/Suggest dropdown, and file details with friendly version labels and full source paths. Capture an agent-selected destination, explicit-none review-only editing, the quiet saved icon and an external file conflict with unsaved text visible. Capture the unified conflict actions and Save separately path/success dialogs described below. Chat reviews have no Send feedback action; capture that action separately for explicit comparison button handoff.
 
 ## Unified live updates and recovery
