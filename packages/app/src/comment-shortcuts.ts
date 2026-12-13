@@ -1,4 +1,4 @@
-function isApplePlatform(platform?: string | null) {
+export function isApplePlatform(platform: string | null = navigator.platform) {
   if (!platform) return false;
 
   return /mac|iphone|ipad|ipod/i.test(platform);

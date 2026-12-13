@@ -92,6 +92,8 @@ function isEditableShortcutTarget(target: EventTarget | null) {
 
 function isReplyShortcut(event: KeyboardEvent) {
   return (
+    !event.nativeEvent.isComposing &&
+    !event.repeat &&
     event.key.toLowerCase() === "r" &&
     !event.metaKey &&
     !event.ctrlKey &&

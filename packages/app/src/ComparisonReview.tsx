@@ -1,3 +1,4 @@
+import { useDocsShortcuts } from "./docs-shortcuts";
 import { browserPath } from "./browser-base-path";
 import { ArrowDown, ArrowUp } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -561,6 +562,15 @@ export function ComparisonReview({
     }
   };
 
+  const canNavigate =
+    review &&
+    review.editor !== "unified" &&
+    showDiffs &&
+    navigationIds.length > 0;
+  useDocsShortcuts({
+    navigate: canNavigate ? navigateChange : undefined,
+    review: canNavigate ? () => navigateChange(1) : undefined,
+  });
   if (!review)
     return (
       <main className="comparison-page" data-testid="comparison-page">

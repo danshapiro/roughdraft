@@ -1,3 +1,4 @@
+import { useDocsShortcuts, isSaveShortcut } from "./docs-shortcuts";
 import {
   closeHistory,
   isHistoryTransaction,
@@ -1699,8 +1700,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
 
   useEffect(() => {
     const onSave = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s")
-        return;
+      if (!isSaveShortcut(event)) return;
       event.preventDefault();
       if (!busy && !sendOpen && !disk && !writePaused) void save();
     };
@@ -1842,6 +1842,22 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     );
   };
   const showReviewBar = formatted && !previewing && count > 0;
+  function changeMode(mode: DocumentInteractionMode) {
+    currentDraft();
+    setPreferences({ interaction: mode });
+    setBlocked(false);
+  }
+  useDocsShortcuts({
+    history: reviewed.length
+      ? () => {
+          setMoreOpen(false);
+          setHistoryOpen(true);
+        }
+      : undefined,
+    mode: previewing ? undefined : changeMode,
+    navigate: showReviewBar ? navigate : undefined,
+    review: showReviewBar ? jumpToCurrentChange : undefined,
+  });
   const conflictBanner = liveConflict && (
     <RevisionConflictBanner
       conflict={liveConflict}
@@ -2012,9 +2028,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                     mode !== "viewing"
                   )
                     return;
-                  currentDraft();
-                  setPreferences({ interaction: mode });
-                  setBlocked(false);
+                  changeMode(mode);
                 }}
               >
                 <SelectTrigger
