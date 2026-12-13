@@ -20,6 +20,9 @@ for (const platform of ["Win32", "MacIntel"]) {
         await page.setViewportSize({ width: 390, height: 820 });
       await page.addInitScript((platform) => {
         Object.defineProperty(navigator, "platform", { value: platform });
+        Object.defineProperty(navigator, "userAgentData", {
+          value: { platform },
+        });
       }, platform);
       const gap =
         platform === "MacIntel" ? `${"\n\nContext.".repeat(50)}\n\n` : " ";

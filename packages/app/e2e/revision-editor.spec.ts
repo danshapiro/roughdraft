@@ -249,6 +249,9 @@ test.describe("the single revision editor", () => {
     }) => {
       await page.addInitScript((platform) => {
         Object.defineProperty(navigator, "platform", { value: platform });
+        Object.defineProperty(navigator, "userAgentData", {
+          value: { platform },
+        });
       }, platform);
       await openReview(page, request, compareFiles());
       const mode = page.getByTestId("revision-mode");
