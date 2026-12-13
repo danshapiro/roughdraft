@@ -73,6 +73,7 @@ import {
   RichTextEditorSurface,
 } from "./PageCard";
 import { RevisionConflictBanner } from "./RevisionConflictBanner";
+import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import { RevisionDownloadDialog } from "./RevisionDownloadDialog";
 import { RevisionOutdatedFeedback } from "./RevisionOutdatedFeedback";
 import { RevisionRecoveryDialog } from "./RevisionRecoveryDialog";
@@ -1967,6 +1968,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                   </Button>
                 </PopoverContent>
               </Popover>
+              <KeyboardShortcuts />
               {liveConflict ? (
                 <Button
                   className="min-h-11 shrink-0"
