@@ -26,7 +26,9 @@ test("right-click keeps selected text available for browser copy", async ({
     await expect(editor).toContainText("Copy this");
     await selectRichText(page, "Copy this");
     const point = await page.evaluate(() => {
-      const rect = window.getSelection()!.getRangeAt(0).getBoundingClientRect();
+      const selection = window.getSelection();
+      if (!selection?.rangeCount) throw new Error("Expected selected text");
+      const rect = selection.getRangeAt(0).getBoundingClientRect();
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     });
     await expectNativeMenu(page, point);
