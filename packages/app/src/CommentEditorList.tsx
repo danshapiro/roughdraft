@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { MobileCommentDialog } from "./MobileCommentDialog";
 import { Button } from "./components/ui/button";
 import { Textarea } from "./components/ui/textarea";
 import {
@@ -41,6 +42,7 @@ interface CommentEditorListProps {
   onDeleteComment: (commentId: string) => void;
   onUpdateComment: (commentId: string, nextContent: string) => void;
   autosave?: boolean;
+  floatNewComment?: boolean;
   onSelectComment?: (commentId: string) => void;
   onHoverComment?: (commentId: string | null) => void;
   onFocusComment?: (commentId: string) => void;
@@ -112,6 +114,7 @@ export function CommentEditorList({
   onDeleteComment,
   onUpdateComment,
   autosave = false,
+  floatNewComment = false,
   onSelectComment,
   onHoverComment,
   onFocusComment,
@@ -128,6 +131,8 @@ export function CommentEditorList({
   const textareaRefs = useRef(new Map<string, HTMLTextAreaElement>());
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const originalContent = useRef(new Map<string, string>());
+  // Keep the same editor mounted if the phone unfolds mid-draft.
+  const [floatingId, setFloatingId] = useState<string | null>(null);
   const [editingCommentIds, setEditingCommentIds] = useState<string[]>([]);
   const [editingFocusCommentId, setEditingFocusCommentId] = useState<
     string | null
@@ -345,6 +350,47 @@ export function CommentEditorList({
     stopEditingComment(commentId);
   };
 
+  function changeDraft(commentId: string, nextContent: string) {
+    recoveryStore?.setComment(commentId, {
+      value: nextContent,
+      original:
+        originalContent.current.get(commentId) ??
+        commentMap.get(commentId)?.content ??
+        "",
+      editing: true,
+      ...privateFields(commentMap.get(commentId)),
+    });
+    setDrafts((current) => ({
+      ...current,
+      [commentId]: nextContent,
+    }));
+    if (autosave) onUpdateComment(commentId, nextContent);
+  }
+
+  const root = threads[0]?.comment;
+  if (
+    interactive &&
+    root &&
+    (floatNewComment || floatingId === root.id) &&
+    !root.parentCommentId &&
+    newCommentDraftIds.includes(root.id) &&
+    editingCommentIds.includes(root.id)
+  ) {
+    return (
+      <MobileCommentDialog
+        id={root.id}
+        value={drafts[root.id] ?? root.content}
+        onFocus={() => {
+          setFloatingId(root.id);
+          onAutoFocusComment?.(root.id);
+        }}
+        onChange={(value) => changeDraft(root.id, value)}
+        onSave={() => submitEditingComment(root.id)}
+        onCancel={() => cancelEditingComment(root.id)}
+      />
+    );
+  }
+
   return (
     <div
       data-testid={testId}
@@ -393,22 +439,7 @@ export function CommentEditorList({
           onCancelEditingComment={cancelEditingComment}
           renderCommentContent={renderCommentContent}
           getCommentActions={getCommentActions}
-          onChangeDraft={(commentId, nextContent) => {
-            recoveryStore?.setComment(commentId, {
-              value: nextContent,
-              original:
-                originalContent.current.get(commentId) ??
-                commentMap.get(commentId)?.content ??
-                "",
-              editing: true,
-              ...privateFields(commentMap.get(commentId)),
-            });
-            setDrafts((current) => ({
-              ...current,
-              [commentId]: nextContent,
-            }));
-            if (autosave) onUpdateComment(commentId, nextContent);
-          }}
+          onChangeDraft={changeDraft}
         />
       ))}
     </div>

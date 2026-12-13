@@ -875,7 +875,7 @@ export function shouldDismissCommentThread(target: EventTarget | null) {
   if (!(target instanceof Element)) return true;
 
   return !target.closest(
-    '[data-comment-thread-container="true"], [data-suggestion-thread-container="true"], .comment-anchor[data-comment-ids], .critic-change[data-critic-change-id], [data-critic-block], [data-review-bar="true"], [data-testid="editor-context-menu"]',
+    '[data-slot="dialog-overlay"], [data-comment-thread-container="true"], [data-suggestion-thread-container="true"], .comment-anchor[data-comment-ids], .critic-change[data-critic-change-id], [data-critic-block], [data-review-bar="true"], [data-testid="editor-context-menu"]',
   );
 }
 

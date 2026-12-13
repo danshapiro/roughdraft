@@ -588,6 +588,7 @@ export function DocumentReviewRail({
                 }}
               >
                 <CommentEditorList
+                  floatNewComment={railLayout === "flow"}
                   autosave={autosaveComments}
                   comments={layout.thread.visibleComments}
                   variant="rail"
