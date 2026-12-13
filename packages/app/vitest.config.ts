@@ -1,13 +1,18 @@
 import { defineConfig } from "vitest/config";
 import { fileURLToPath, URL } from "node:url";
+import { deferredEntries } from "./deferred-entries";
 
 export default defineConfig({
+  plugins: [deferredEntries()],
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
     },
   },
   test: {
+    // Large editor fixtures parse real documents. Bound cross-file contention
+    // on shared hosts; each concurrency test still runs its own actors.
+    maxWorkers: 4,
     coverage: {
       provider: "v8",
       reportsDirectory: "../../coverage/app",

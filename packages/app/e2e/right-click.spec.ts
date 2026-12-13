@@ -1,12 +1,13 @@
 import { expect, test } from "@playwright/test";
 import {
   createMarkdownProject,
-  logE2eEvent,
+  expectNativeMenu,
   openMarkdownFile,
   readProjectFile,
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
+  setRevisionMode,
   writeProjectFile,
 } from "./helpers";
 
@@ -24,28 +25,14 @@ test("right-click keeps selected text available for browser copy", async ({
     const editor = richTextEditor(page);
     await expect(editor).toContainText("Copy this");
     await selectRichText(page, "Copy this");
-    const menuCanceled = await page.evaluateHandle(() => {
-      let menu: Event | undefined;
-      window.addEventListener(
-        "contextmenu",
-        (event) => {
-          menu = event;
-        },
-        { capture: true, once: true },
-      );
-      return () => menu?.defaultPrevented;
-    });
     const point = await page.evaluate(() => {
       const rect = window.getSelection()!.getRangeAt(0).getBoundingClientRect();
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     });
-    await page.mouse.click(point.x, point.y, { button: "right" });
-    const result = await menuCanceled.evaluate((readCanceled) => ({
-      canceled: readCanceled(),
-      selected: window.getSelection()?.toString(),
-    }));
-    logE2eEvent("editor.right-click", result);
-    expect(result).toEqual({ canceled: false, selected: "Copy this" });
+    await expectNativeMenu(page, point);
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(
+      "Copy this",
+    );
     await page
       .context()
       .grantPermissions(["clipboard-read", "clipboard-write"]);
@@ -59,22 +46,70 @@ test("right-click keeps selected text available for browser copy", async ({
   }
 });
 
-test("More editor actions applies a suggestion to the original selection", async ({
+for (const method of ["shortcut", "More", "manual"] as const) {
+  test(`Paste Markdown via ${method} replaces only the selection`, async ({
+    page,
+  }) => {
+    const project = createMarkdownProject("paste-markdown");
+    try {
+      if (method === "More")
+        await page.setViewportSize({ width: 390, height: 844 });
+      const file = writeProjectFile(project, "example.md", "Keep this word.\n");
+      await openMarkdownFile(page, file, "rich-text");
+      await setRevisionMode(page, "Edit");
+      await expect(richTextEditor(page)).toContainText("Keep this");
+      if (method === "manual") {
+        await page.evaluate(() =>
+          Object.defineProperty(navigator, "clipboard", { value: undefined }),
+        );
+      } else {
+        await page
+          .context()
+          .grantPermissions(["clipboard-read", "clipboard-write"]);
+        await page.evaluate(() => navigator.clipboard.writeText("**new**"));
+      }
+      await selectRichText(page, "this");
+      if (method === "shortcut")
+        await page.keyboard.press("ControlOrMeta+Alt+v");
+      else {
+        if (method === "More") await page.getByTestId("revision-more").click();
+        await page.getByTestId("revision-paste-markdown").click();
+        if (method === "manual") {
+          await page.getByTestId("paste-markdown-text").fill("**new**");
+          await page.getByTestId("paste-markdown-apply").click();
+        }
+      }
+      await expect(richTextEditor(page)).toHaveText("Keep new word.");
+      await expect
+        .poll(() => readProjectFile(project, "example.md"))
+        .toContain("Keep **new** word.");
+    } finally {
+      await page.close();
+      removeMarkdownProject(project);
+    }
+  });
+}
+
+test("Paste Markdown in Suggest mode leaves the file unchanged until accepted", async ({
   page,
 }) => {
-  const project = createMarkdownProject("editor-actions");
+  const project = createMarkdownProject("paste-suggestion");
   try {
-    const file = writeProjectFile(project, "example.md", "Remove this word.\n");
+    const file = writeProjectFile(project, "example.md", "Keep this word.\n");
     await openMarkdownFile(page, file, "rich-text");
-    await expect(richTextEditor(page)).toContainText("Remove this");
-    await selectRichText(page, "this");
-    await page.getByTestId("editor-actions-trigger").click();
+    await setRevisionMode(page, "Suggest");
     await page
-      .getByTestId("editor-context-menu-action-suggest-deletion")
-      .click();
+      .context()
+      .grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.evaluate(() => navigator.clipboard.writeText("**proposed**"));
+    await selectRichText(page, "this");
+    await page.keyboard.press("ControlOrMeta+Alt+v");
+    await expect(page.getByTestId("revision-accept-all")).toBeVisible();
+    expect(readProjectFile(project, "example.md")).toBe("Keep this word.\n");
+    await page.getByTestId("revision-accept-all").click();
     await expect
       .poll(() => readProjectFile(project, "example.md"))
-      .toContain("{--this--}");
+      .toContain("Keep **proposed** word.");
   } finally {
     await page.close();
     removeMarkdownProject(project);

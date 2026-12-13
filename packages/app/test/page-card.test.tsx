@@ -1,4 +1,6 @@
+import { appendFileSync } from "node:fs";
 import type { Editor } from "@tiptap/react";
+import { EditorState } from "@tiptap/pm/state";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +11,15 @@ import {
   shouldDismissCommentThread,
 } from "../src/PageCard";
 import type { Page, StorageBackend } from "../src/storage";
+import { criticMarkdownToEditorState } from "../src/critic-markup";
+import {
+  acceptCriticChangeTransaction,
+  rejectCriticChangeTransaction,
+} from "../src/editor-extensions";
+import {
+  projectAcceptedDocument,
+  suggestionPositions,
+} from "../src/revision-projection";
 
 function createDomRect({
   left = 0,
@@ -260,7 +271,7 @@ function getEditable(container: HTMLElement) {
   return editable as HTMLElement;
 }
 
-function getToolbarButton(container: HTMLElement, label: string) {
+function getToolbarButton(container: ParentNode, label: string) {
   const actionId = label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
   return getByTestId<HTMLButtonElement>(
     container,
@@ -334,6 +345,16 @@ async function renderPageCard(
 
       await Promise.resolve();
     });
+    if (props.editorViewMode === "code") {
+      await vi.waitFor(async () => {
+        await flushReact();
+        expect(
+          queryByTestId(container, "markdown-code-editor")?.querySelector(
+            ".cm-content",
+          ),
+        ).toBeTruthy();
+      });
+    }
   };
 
   await render();
@@ -505,6 +526,84 @@ describe("PageCard editor integration", () => {
       "doc-1",
       expect.stringContaining("Start now"),
     );
+    expect(rendered.onSaveStateChange.mock.calls.at(-1)?.[0]).toBe("saved");
+  });
+
+  it("waits for an active autosave before saving newer edits", async () => {
+    const rendered = await renderPageCard();
+    const pendingSaves: Array<() => void> = [];
+    let activeWrites = 0;
+    const logWrite = (event: string) => {
+      if (!process.env.THOUGHTFUL_SLOG_FILE) return;
+      appendFileSync(
+        process.env.THOUGHTFUL_SLOG_FILE,
+        `${JSON.stringify({
+          ts: new Date().toISOString(),
+          runId: process.env.THOUGHTFUL_SLOG_RUN_ID,
+          severity: "info",
+          source: "PageCard.autosave-regression",
+          event,
+          data: { activeWrites },
+        })}\n`,
+      );
+    };
+    rendered.onSave.mockImplementation(() => {
+      activeWrites += 1;
+      logWrite("save.started");
+      return new Promise<void>((resolve) => {
+        pendingSaves.push(() => {
+          activeWrites -= 1;
+          logWrite("save.completed");
+          resolve();
+        });
+      });
+    });
+    vi.useFakeTimers();
+
+    await insertTextAtEnd(rendered.getEditor(), " first");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(rendered.onSave).toHaveBeenCalledTimes(1);
+
+    await insertTextAtEnd(rendered.getEditor(), " second");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    const writesBeforeFirstSaveCompleted = rendered.onSave.mock.calls.length;
+    rendered.onSave.mockResolvedValue(undefined);
+    await act(async () => {
+      for (const resolve of pendingSaves) resolve();
+      await Promise.resolve();
+    });
+
+    expect(writesBeforeFirstSaveCompleted).toBe(1);
+    expect(rendered.onSave.mock.calls.at(-1)?.[1]).toContain(
+      "Start first second",
+    );
+  });
+
+  it("shares one write when manual save is requested twice", async () => {
+    const rendered = await renderPageCard();
+    const finishSaves: Array<() => void> = [];
+    rendered.onSave.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finishSaves.push(resolve);
+        }),
+    );
+    vi.useFakeTimers();
+    await insertTextAtEnd(rendered.getEditor(), " changed");
+
+    let writesBeforeCompletion = 0;
+    await act(async () => {
+      const first = rendered.getSaveController().flushSave();
+      const second = rendered.getSaveController().flushSave();
+      writesBeforeCompletion = rendered.onSave.mock.calls.length;
+      for (const finish of finishSaves) finish();
+      await Promise.all([first, second]);
+    });
+    expect(writesBeforeCompletion).toBe(1);
     expect(rendered.onSaveStateChange.mock.calls.at(-1)?.[0]).toBe("saved");
   });
 
@@ -881,7 +980,7 @@ describe("PageCard editor integration", () => {
     await flushAnimationFrame();
 
     expect(document.activeElement).toBe(getEditable(rendered.container));
-    expect(queryByTestId(rendered.container, "link-url-input")).toBeNull();
+    expect(queryByTestId(document.body, "link-url-input")).toBeNull();
   });
 
   it.each([
@@ -961,7 +1060,7 @@ describe("PageCard editor integration", () => {
     await flushAnimationFrame();
 
     const input = queryByTestId<HTMLInputElement>(
-      rendered.container,
+      document.body,
       "link-url-input",
     );
 
@@ -1000,7 +1099,7 @@ describe("PageCard editor integration", () => {
     expect(rendered.onSave).toHaveBeenCalledWith(
       "doc-suggesting-1",
       expect.stringMatching(
-        /^Start \{\+\+now\+\+\}\{id="s1" by="user" at="[^"]+"\}\n$/,
+        /^Start\{\+\+ now\+\+\}\{id="s1" by="user" at="[^"]+"\}\n$/,
       ),
     );
   });
@@ -1172,12 +1271,20 @@ describe("PageCard editor integration", () => {
       await Promise.resolve();
     });
 
-    expect(rendered.onSave).toHaveBeenCalledWith(
-      "doc-suggesting-enter-paragraph-1",
-      expect.stringMatching(
-        /^Start\n\n\{\+\+\u2060\+\+\}\{id="s1" by="user" at="[^"]+"\}\n$/,
-      ),
+    const saved = rendered.onSave.mock.calls.at(-1);
+    expect(saved?.[0]).toBe("doc-suggesting-enter-paragraph-1");
+    const restored = editor.schema.nodeFromJSON(
+      criticMarkdownToEditorState(saved?.[1] ?? "").doc,
     );
+    expect(suggestionPositions(restored).size).toBe(1);
+    expect(projectAcceptedDocument(restored).doc.childCount).toBe(1);
+    expect(projectAcceptedDocument(restored).doc.textContent).toBe("Start");
+    const accepted = acceptCriticChangeTransaction(
+      EditorState.create({ doc: restored }),
+      "s1",
+    );
+    expect(accepted?.doc.childCount).toBe(2);
+    expect(accepted?.doc.lastChild?.textContent).toBe("");
   });
 
   it("accepts and rejects inserted paragraph suggestions without leaving marker text", async () => {
@@ -1226,7 +1333,7 @@ describe("PageCard editor integration", () => {
     expect(rejectEditor.getText()).toBe("Start");
   });
 
-  it("suggesting mode consumes Ctrl+Backspace at a paragraph start without joining paragraphs", async () => {
+  it("suggesting mode tracks Ctrl+Backspace joining paragraphs without changing the accepted document", async () => {
     const rendered = await renderPageCard({
       page: {
         id: "doc-suggesting-boundary-backspace-1",
@@ -1237,6 +1344,7 @@ describe("PageCard editor integration", () => {
       selected: true,
     });
     const editor = rendered.getEditor();
+    const original = editor.state.doc;
 
     await act(async () => {
       const range = findTextRange(editor, "Second paragraph");
@@ -1246,11 +1354,20 @@ describe("PageCard editor integration", () => {
     });
     await pressEditorKey(editor, "Backspace", { ctrlKey: true });
 
-    expect(editor.state.doc.childCount).toBe(2);
-    expect(editor.getText()).toBe("First paragraph\n\nSecond paragraph");
+    expect(suggestionPositions(editor.state.doc).size).toBe(1);
+    expect(projectAcceptedDocument(editor.state.doc).doc.eq(original)).toBe(
+      true,
+    );
+    const reverted = rejectCriticChangeTransaction(editor.state, "s1");
+    expect(reverted?.doc.eq(original)).toBe(true);
+    await act(async () => {
+      editor.commands.acceptCriticChange("s1");
+    });
+    expect(editor.state.doc.childCount).toBe(1);
+    expect(editor.getText()).toBe("First paragraphSecond paragraph");
   });
 
-  it("suggesting mode consumes Ctrl+Delete at a paragraph end without joining paragraphs", async () => {
+  it("suggesting mode tracks Ctrl+Delete joining paragraphs without changing the accepted document", async () => {
     const rendered = await renderPageCard({
       page: {
         id: "doc-suggesting-boundary-delete-1",
@@ -1261,6 +1378,7 @@ describe("PageCard editor integration", () => {
       selected: true,
     });
     const editor = rendered.getEditor();
+    const original = editor.state.doc;
 
     await act(async () => {
       const range = findTextRange(editor, "First paragraph");
@@ -1270,8 +1388,17 @@ describe("PageCard editor integration", () => {
     });
     await pressEditorKey(editor, "Delete", { ctrlKey: true });
 
-    expect(editor.state.doc.childCount).toBe(2);
-    expect(editor.getText()).toBe("First paragraph\n\nSecond paragraph");
+    expect(suggestionPositions(editor.state.doc).size).toBe(1);
+    expect(projectAcceptedDocument(editor.state.doc).doc.eq(original)).toBe(
+      true,
+    );
+    const reverted = rejectCriticChangeTransaction(editor.state, "s1");
+    expect(reverted?.doc.eq(original)).toBe(true);
+    await act(async () => {
+      editor.commands.acceptCriticChange("s1");
+    });
+    expect(editor.state.doc.childCount).toBe(1);
+    expect(editor.getText()).toBe("First paragraphSecond paragraph");
   });
 
   it("document code mode shows raw markdown and hides rich text chrome", async () => {
@@ -1417,12 +1544,17 @@ describe("PageCard editor integration", () => {
 
     await selectText(editor, "Heading");
     await flushAnimationFrame();
-    expect(rendered.container.textContent).toContain("Comment");
+    expect(
+      getByTestId<HTMLButtonElement>(
+        document.body,
+        "selection-menu-action-comment",
+      ).disabled,
+    ).toBe(false);
 
     await selectText(editor, "bold");
     await flushAnimationFrame();
     expect(
-      getToolbarButton(rendered.container, "Bold").getAttribute("aria-pressed"),
+      getToolbarButton(document.body, "Bold").getAttribute("aria-pressed"),
     ).toBe("true");
   });
 
@@ -1492,8 +1624,12 @@ describe("PageCard editor integration", () => {
 
     const savedMarkdown = rendered.onSave.mock.calls[0]?.[1];
     expect(savedMarkdown).toMatch(
-      /^Plain \{\+\+now\+\+\}\{id="s1" by="user" at="[^"]+"\}\n$/,
+      /^Plain\{\+\+ now\+\+\}\{id="s1" by="user" at="[^"]+"\}\n$/,
     );
+    const persisted = rendered
+      .getEditor()
+      .schema.nodeFromJSON(criticMarkdownToEditorState(savedMarkdown).doc);
+    expect(projectAcceptedDocument(persisted).doc.textContent).toBe("Plain");
     expect(savedMarkdown).not.toContain("---\ncomments:");
     expect(savedMarkdown).not.toContain("Needs a source.");
   });
@@ -1809,6 +1945,88 @@ describe("PageCard editor integration", () => {
     expect(suggestionText).toContain("AI");
     expect(suggestionText).toContain('Delete: "conversation"');
     expect(suggestionText).not.toContain("Deletion");
+  });
+
+  it("saves a bulk decision once without dropping an independent comment", async () => {
+    const notes = "{==Independent note==}{>>Keep this thread.<<}{#c3}";
+    const rendered = await renderPageCard({
+      page: {
+        id: "review-bulk-comments",
+        title: "Review bulk comments",
+        content: [
+          "# Review",
+          "",
+          "Prefer {~~red~>blue~~}{#s1}.",
+          "",
+          "Add {++a sign++}{#s2}.",
+          "",
+          '{==Separate anchor==}{>>Resolve this reply.<<}{id="c1" by="AI" re="s1"}',
+          "",
+          notes,
+          "",
+        ].join("\n"),
+      },
+    });
+    await flushAnimationFrame();
+    const button = getByTestId<HTMLButtonElement>(
+      rendered.container,
+      "document-accept-all",
+    );
+    vi.useFakeTimers();
+    await act(async () => button.click());
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(rendered.onSave).toHaveBeenCalledTimes(1);
+    const saved = rendered.onSave.mock.calls[0]?.[1];
+    expect(saved).toContain("Prefer blue.");
+    expect(saved).toContain("Add a sign.");
+    expect(saved).toContain("Separate anchor");
+    expect(saved).toContain("Independent note");
+    expect(saved).toContain("Keep this thread.");
+    expect(saved).not.toContain("Resolve this reply.");
+    expect(saved).not.toMatch(/\{(?:~~|\+\+)/);
+  });
+
+  it("ignores repeated decision shortcuts and rejects only the selected change", async () => {
+    const rendered = await renderPageCard({
+      page: {
+        id: "review-shortcut-repeat",
+        title: "Review shortcut repeat",
+        content:
+          "The {~~old color~>new color~~}{#s1} and an {++extra shape++}{#s2}.\n",
+      },
+    });
+    const editor = rendered.getEditor();
+    await selectText(editor, "new color");
+    const apple = /Mac|iPhone|iPad/.test(navigator.platform);
+    async function reject(repeat: boolean) {
+      await act(async () => {
+        editor.view.dom.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            code: "KeyR",
+            key: "r",
+            altKey: true,
+            ctrlKey: !apple,
+            metaKey: apple,
+            repeat,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+    }
+    vi.useFakeTimers();
+    await reject(true);
+    await act(async () => vi.advanceTimersByTime(500));
+    expect(rendered.onSave).not.toHaveBeenCalled();
+    expect(editor.getText()).toContain("new color");
+
+    await reject(false);
+    await act(async () => vi.advanceTimersByTime(500));
+    expect(rendered.onSave).toHaveBeenCalledTimes(1);
+    expect(rendered.onSave.mock.calls[0]?.[1]).toBe(
+      "The old color and an {++extra shape++}{#s2}.\n",
+    );
   });
 
   it("renders suggestion replies through the regular comment tree", async () => {

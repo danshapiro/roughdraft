@@ -1,5 +1,20 @@
 # Roughdraft Agent Instructions
 
+## Shared application source
+
+This repository's `main` is the application source for both garageserver's local
+editor and Glowfer. Shared editor, comparison, link and endnote behavior belongs
+here. The machines repository owns local mounts, wrapper and packaging; the
+Glowfer repository owns its authorization, bot isolation, wrapper and packaging.
+Both deployments pin a tested commit from this repository. App changes need
+new deployment artifacts and each installation's documented rollout; merging
+app source alone does not update either running service.
+
+When the user requests an install or deployment, update every installation that
+uses Roughdraft, including garageserver and Glowfer, unless they specify a narrower scope.
+
+Agent technical reference: [Original-file source service](docs/source-file-service.md)
+
 ## Testing Principles
 
 Use the repo-local `test-desiderata` skill when planning, adding, changing, or reviewing tests. Keep the core bar visible even when the skill is not loaded: tests should optimize for Kent Beck's Test Desiderata (https://testdesiderata.com/) as context-specific tradeoffs, not as a mechanical checklist.
@@ -83,11 +98,31 @@ bun .codex/skills/slog/scripts/slog.ts latest file
 
 Always use shadcn for UI work in this repo. Prefer existing components in `packages/app/src/components/ui/`; when a needed primitive is missing, add it there in the same shadcn style before wiring it into product code.
 
+## Mobile and foldable UX
+
+Unless the user requests otherwise, design and review UX for mobile as well as
+desktop. Keep document text comfortably readable without zooming (normally at
+least 16 CSS px), use readable control labels, and give standalone touch controls
+at least 44 by 44 CSS px of usable space. Keep important actions reachable and
+avoid horizontal page scrolling or dialogs that hide their actions.
+
+Dan uses a Galaxy Fold 8 Ultra. Consider both its narrow folded cover screen and
+its larger unfolded inner screen, in portrait and landscape. Check representative
+phone and foldable viewport sizes rather than assuming one fixed resolution, and
+preserve edits and review state when the viewport changes as the device unfolds
+or the on-screen keyboard appears.
+
 ## UI Screenshot Guide
 
 When changing UI behavior, routes, dialogs, popovers, banners, editor modes, review rail states, or visual error/empty states, update `docs/spec/ui-state-screenshot-guide.md` if the change adds, removes, or materially changes a state that should be captured for visual review.
 
 Keep generated screenshot runs in `.context/ui-state-screenshots/` unless the user explicitly asks to commit visual artifacts.
+
+After every change, give Dan a working Roughdraft link to a real, complex Markdown document running on the updated app. Use `pnpm --silent preview --json` to build and reuse the shared preview server (`roughdraft-preview` by default, or pass `--slot <name>` when a separate parallel preview server is intentionally needed and `--fresh` to force a new comparison record for the same document), with the real README and autosave `none` by default; pass `--document` or `--title` when useful. Return its complete verified `url` unchanged and retain its `readCommand` argument array for later feedback retrieval. Keep the review until accepted.
+
+For editing or review changes, use the maintained [editing review fixture](docs/spec/fixtures/editing-review.md) with `--document docs/spec/fixtures/editing-review.md --before docs/spec/fixtures/editing-review-original.md`; the README alone does not cover those behaviors. Keep `s10` and Revert `s11` to prepare the History examples, leaving the other changes pending. For file-write testing, choose a fresh practice autosave file and preserve its relative images and linked documents beside it; otherwise use `none`.
+
+For an existing server, use `--server URL`; `--port` is only a startup preference. Never reconstruct a review link from a different address and a saved ID. Read feedback using `comparison "FULL_REVIEW_URL" --read --json`, so it returns to the original server. A healthy application alone does not verify that the linked review exists.
 
 ## Worktree-Specific CLI
 
@@ -156,17 +191,16 @@ Plan file guidelines:
 - Keep product-boundary decisions aligned with the ADRs; if the plan needs to change a recorded decision, call that out explicitly.
 - Use CriticMarkup for inline review notes when helpful.
 
-After writing the plan, open it in Roughdraft for review:
+After writing the plan, open it in the unified editor with a clear title and an explicit autosave choice:
 
 ```bash
 worktree_root="$(git rev-parse --show-toplevel)"
 worktree_name="$(basename "$worktree_root")"
 roughdraft_cmd="roughdraft-dev-$worktree_name"
-"$roughdraft_cmd" start
-"$roughdraft_cmd" open "$worktree_root/.context/<plan-file>.md"
+"$roughdraft_cmd" edit "$worktree_root/.context/<plan-file>.md" --title "Review the <task> plan" --autosave "$worktree_root/.context/<plan-file>.md" --json
 ```
 
-After the user finishes reviewing in Roughdraft, read the plan file from disk and address any CriticMarkup feedback before implementing.
+If an existing review server should own the review, add `--server URL`. Return the complete verified URL unchanged. When the user returns to chat, read that full URL with `comparison "FULL_REVIEW_URL" --read --json`, then read the plan file from disk. Address the saved comments and suggestions before implementing; sidecar feedback may not appear in the Markdown file.
 
 ## Implementation Notes Workflow
 
@@ -189,30 +223,17 @@ The user may refer to Roughdraft as `rd` in natural language. Treat `rd` as shor
 
 Preferred flow:
 
-1. Derive `roughdraft_cmd` for the current worktree.
-2. Start the local server if needed:
+1. Derive `roughdraft_cmd` for the current worktree and run its help when needed.
+2. For ordinary Markdown editing or review, use `edit` with a readable title and an explicit autosave path or `none`. It starts the appropriate local server if needed. Use `--server URL` to bind an existing destination exactly.
+3. Keep and return the complete verified review URL unchanged. The normal command returns immediately; the user tells the agent in chat when ready.
+4. Read current drafts, comments, suggestions and decisions with `comparison "FULL_REVIEW_URL" --read --json`, then read any autosave file before making separately authorized edits.
+5. For changes to Roughdraft itself, use `pnpm --silent preview --json` to open the review on the shared preview server (passing `--slot <name>` only if parallel isolation is needed, or `--fresh` to start a fresh comparison record on that server) and execute its emitted `readCommand` to read feedback, rather than assembling servers, links or connection settings manually.
 
-```bash
-"$roughdraft_cmd" start
-```
-
-3. Open the relevant Markdown file:
-
-```bash
-"$roughdraft_cmd" open "/absolute/path/to/file.md"
-```
-
-4. After the user finishes reviewing in Roughdraft, read the markdown file from disk and make the requested changes there.
-
-Useful commands:
-
-```bash
-"$roughdraft_cmd" status
-"$roughdraft_cmd" stop
-"$roughdraft_cmd" help
-```
+The old `open FILE.md`, standalone file `watch`, and Done Reviewing workflow have been removed. Use named `edit FILE.md` sessions and retrieve saved sidecar feedback with `comparison "FULL_REVIEW_URL" --read --json` before reading the file. New documents require a filename and autosave to that file; proposals and reviews of applied changes default to their named target. Explicit autosave `none` means not saved to a file. CriticMarkup remains supported as a file format. `start`, `status` and `stop` remain available for process management; connecting with `--server` does not authorize stopping a server owned by another task.
 
 ## CriticMarkup
+
+The [RFM format specification](docs/spec/roughdraft-flavored-markdown.md) describes escaping and declared frontmatter/code annotations.
 
 Use CriticMarkup when reading or writing inline review feedback in markdown:
 

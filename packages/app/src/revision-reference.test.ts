@@ -1,0 +1,269 @@
+import { getSchema } from "@tiptap/core";
+import { EditorState } from "@tiptap/pm/state";
+import { EditorView } from "@tiptap/pm/view";
+import { describe, expect, it } from "vitest";
+import { criticMarkdownToEditorState } from "./critic-markup";
+import { createEditorExtensions } from "./editor-extensions";
+import {
+  createReferenceComparison,
+  referenceChanges,
+  referenceDecorations,
+  revertReferenceChange,
+} from "./revision-reference";
+
+const schema = getSchema(createEditorExtensions(""));
+const doc = (markdown: string) =>
+  schema.nodeFromJSON(criticMarkdownToEditorState(markdown).doc);
+const state = (markdown: string) => EditorState.create({ doc: doc(markdown) });
+
+describe("reference review in the editable document", () => {
+  it.each([
+    "new",
+    "old",
+  ] as const)("renders both complete sides of a whole-block replacement on the %s file", (baseSide) => {
+    const oldText =
+      "The original implementation gathers all of the project files in a single pass, compares their full contents, and prepares one combined response before returning it to the caller. This final sentence must remain visible in red.";
+    const newText =
+      "The refactored implementation separates file discovery from content comparison, builds each result independently, and combines the completed results before returning them to the caller. This final sentence must remain visible in green.";
+    const before = doc(oldText);
+    const after = doc(`- ${newText}`);
+    const [reference, current] =
+      baseSide === "new" ? [before, after] : [after, before];
+    const changes = referenceChanges(reference, current, baseSide);
+    expect(
+      changes.some(({ structural, from, to }) => structural && from < to),
+    ).toBe(true);
+
+    const view = new EditorView(document.createElement("div"), {
+      state: EditorState.create({ doc: current }),
+      decorations: ({ doc }) => referenceDecorations(doc, changes),
+    });
+    try {
+      const renderedText = (kinds: string[]) =>
+        Array.from(
+          view.dom.querySelectorAll(
+            kinds
+              .map((kind) => `[data-critic-change-kind="${kind}"]`)
+              .join(","),
+          ),
+          (element) => element.textContent,
+        ).join("");
+      expect(renderedText(["deletion", "substitution-old"])).toContain(oldText);
+      expect(renderedText(["addition", "substitution-new"])).toContain(newText);
+      const paragraphs = view.dom.querySelectorAll("p"); // selector-check-ignore: actual paragraph structure is under test.
+      const oldParagraph = Array.from(paragraphs).find(
+        (element) => element.textContent === oldText,
+      );
+      const listItems = view.dom.querySelectorAll("ul li"); // selector-check-ignore: actual list structure is under test.
+      const newListItem = Array.from(listItems).find(
+        (element) => element.textContent === newText,
+      );
+      expect(
+        oldParagraph?.closest('[data-critic-change-kind="substitution-old"]'),
+      ).toBeTruthy();
+      expect(
+        newListItem?.closest('[data-critic-change-kind="substitution-new"]'),
+      ).toBeTruthy();
+      expect(
+        view.dom.querySelector('[contenteditable="false"]')?.textContent, // selector-check-ignore: opposite content must be noneditable.
+      ).toContain(baseSide === "new" ? oldText : newText);
+      expect(view.state.doc.textContent).toBe(
+        baseSide === "new" ? newText : oldText,
+      );
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("keeps the same before and after words and changes one passage on the old file", () => {
+    const old = state("Use red.\n\nUse small.");
+    const next = doc("Use blue.\n\nUse large.");
+    const [reverse] = referenceChanges(next, old.doc, "old");
+    const [forward] = referenceChanges(old.doc, next);
+    expect(reverse.pairId).toBe(forward.pairId);
+    expect([reverse.item.oldText, reverse.item.newText]).toEqual([
+      "red",
+      "blue",
+    ]);
+    expect(revertReferenceChange(old, reverse)?.doc.textContent).toBe(
+      "Use blue.Use small.",
+    );
+  });
+  it("compares source links when the input files are in different folders", () => {
+    const create = (markdown: string, root: string) =>
+      schema.nodeFromJSON(
+        criticMarkdownToEditorState(markdown, {
+          resolveFileUrl: (file) => `${root}${file}`,
+        }).doc,
+      );
+    const markdown = "Read [the notes](notes.md).\n\n![Overview](overview.png)";
+    const reference = create(markdown, "/reference/");
+    const current = create(markdown, "/current/");
+    expect(referenceChanges(reference, current)).toEqual([]);
+    expect(
+      referenceChanges(
+        reference,
+        create(markdown.replace("notes.md", "other.md"), "/current/"),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("does not review the empty editor line after a final non-paragraph block", () => {
+    const reference = doc("# A heading");
+    const end = reference.content.size;
+    const current = EditorState.create({ doc: reference }).tr.insert(
+      end,
+      schema.nodes.paragraph.create(),
+    ).doc;
+    expect(referenceChanges(reference, current)).toEqual([]);
+  });
+
+  it("cannot revert a change through a still-pending suggestion", () => {
+    const reference = doc("The older wording stays.");
+    const current = state("The new{++ly++}er wording stays.");
+    const [change] = referenceChanges(reference, current.doc);
+    expect(change.item.newText).toBe("newer");
+    expect(change.overlapsSuggestion).toBe(true);
+    expect(revertReferenceChange(current, change)).toBeNull();
+  });
+
+  it("will not revert a stale change over newer text at the same position", () => {
+    const reference = doc("Use red.");
+    const initial = state("Use tan.");
+    const compare = createReferenceComparison(reference);
+    const [stale] = compare(initial.doc);
+    const edited = initial.apply(
+      initial.tr.insertText("ivy", stale.from, stale.to),
+    );
+    const [fresh] = compare(edited.doc);
+
+    expect([fresh.from, fresh.to]).toEqual([stale.from, stale.to]);
+    expect(revertReferenceChange(edited, stale)).toBeNull();
+    expect(revertReferenceChange(edited, fresh)?.doc.eq(reference)).toBe(true);
+  });
+
+  it("reverts one changed phrase without touching unchanged wording or other changes", () => {
+    const reference = doc("The first orange is sweet. The last peach is ripe.");
+    const current = state("The first lime is sweet. The last pear is ripe.");
+    const changes = referenceChanges(reference, current.doc);
+    expect(changes.map(({ item }) => [item.oldText, item.newText])).toEqual([
+      ["orange", "lime"],
+      ["peach", "pear"],
+    ]);
+    const next = revertReferenceChange(current, changes[0]);
+    expect(next?.doc.textContent).toBe(
+      "The first orange is sweet. The last pear is ripe.",
+    );
+  });
+
+  it("preserves review identity when unrelated text is moved or typed", () => {
+    const reference = doc(
+      "Introduction stays put.\n\nWe write old guidance here.",
+    );
+    const original = doc(
+      "Introduction stays put.\n\nWe write new guidance here.",
+    );
+    const unrelated = doc(
+      "Added a note.\n\nIntroduction stays put.\n\nWe write new guidance here today.",
+    );
+    const rewritten = doc(
+      "Introduction stays put.\n\nWe write revised guidance here.",
+    );
+    const [kept] = referenceChanges(reference, original);
+    expect(
+      referenceChanges(reference, unrelated).map(({ item }) => item.changeId),
+    ).toContain(kept.item.changeId);
+    expect(
+      referenceChanges(reference, rewritten).map(({ item }) => item.changeId),
+    ).not.toContain(kept.item.changeId);
+  });
+
+  it("keeps saved reference IDs while pending suggestions move editable positions", () => {
+    const reference = doc("Use red.");
+    const initial = doc("Use blue.");
+    const withSuggestion = state("{++Please ++}{#s1}Use blue.");
+    const warm = createReferenceComparison(reference);
+    const [first] = warm(initial);
+    // A saved Keep from the original comparison engine must still apply.
+    expect(first.item.changeId).toBe("reference-5-8-3o3cwh1a9lxq");
+    const [shifted] = warm(withSuggestion.doc);
+    expect(shifted.item.changeId).toBe(first.item.changeId);
+    expect(shifted.from).toBe(first.from + "Please ".length);
+    expect(shifted.overlapsSuggestion).toBe(false);
+    expect(
+      revertReferenceChange(withSuggestion, shifted)?.doc.textContent,
+    ).toBe("Please Use red.");
+  });
+
+  it("keeps warm comparison decisions and restore ranges correct as blocks become exact matches", () => {
+    const reference = doc(
+      "# Rules\n\nUse red pens.\n\nUse red pens.\n\n- Keep a spare red pen.",
+    );
+    const initial = state(
+      "# Rules\n\nUse new pens.\n\nUse red pens.\n\n- Keep a spare blue pen.",
+    );
+    const warm = createReferenceComparison(reference);
+    const first = warm(initial.doc);
+    const edit = (value: typeof initial, text: string) => {
+      const position = value.doc.child(0).nodeSize + "Use ".length + 1;
+      return value.apply(value.tr.insertText(text, position, position + 3));
+    };
+    const changed = edit(initial, "tan");
+    const exact = edit(changed, "red");
+    for (const current of [changed, exact, initial]) {
+      const changes = warm(current.doc);
+      expect(changes).toEqual(referenceChanges(reference, current.doc));
+      const blue = changes.find((change) => change.item.newText === "blue");
+      expect(blue?.item.changeId).toBe(first.at(-1)?.item.changeId);
+      expect(
+        blue && revertReferenceChange(current, blue)?.doc.textContent,
+      ).toContain("Keep a spare red pen.");
+    }
+  });
+
+  it("restores a deleted list item at the original position without changing its neighbors", () => {
+    const reference = doc("- Keep first\n- Remove middle\n- Keep last");
+    const current = state("- Keep first\n- Keep last");
+    const [change] = referenceChanges(reference, current.doc);
+    expect(change.item.oldText).toBe("Remove middle");
+    expect(change.item.kind).toBe("deletion");
+    const next = revertReferenceChange(current, change);
+    expect(next?.doc.eq(reference)).toBe(true);
+  });
+
+  it("restores the prior formatting of a phrase", () => {
+    const reference = doc("Keep the **bold** name in the sentence.");
+    const current = state("Keep the *bold* name in the sentence.");
+    const [change] = referenceChanges(reference, current.doc);
+    expect(change.item.oldText).toContain("bold");
+    expect(revertReferenceChange(current, change)?.doc.eq(reference)).toBe(
+      true,
+    );
+  });
+
+  it("ignores unkept suggestions and preserves suggestions adjacent to a reverted difference", () => {
+    const reference = doc("Use old wording and keep this suffix.");
+    const current = state(
+      "Use new{++er++} wording and {--keep--} this suffix.",
+    );
+    const changes = referenceChanges(reference, current.doc);
+    expect(changes.map(({ item }) => [item.oldText, item.newText])).toEqual([
+      ["old", "new"],
+    ]);
+    const next = revertReferenceChange(current, changes[0]);
+    expect(next?.doc.textContent).toBe(
+      "Use older wording and keep this suffix.",
+    );
+    const pending = (value: typeof reference) => {
+      const marks = [];
+      value.descendants((node) => {
+        for (const mark of node.marks) {
+          if (mark.type.name === "criticChange")
+            marks.push([node.text, mark.attrs]);
+        }
+      });
+      return marks;
+    };
+    expect(next && pending(next.doc)).toEqual(pending(current.doc));
+  });
+});

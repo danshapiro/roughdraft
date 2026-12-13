@@ -1,3 +1,5 @@
+import { browserPath, browserRoutePath } from "./browser-base-path";
+
 interface RequestedPathState {
   rawPath: string | null;
   projectPath: string | null;
@@ -9,8 +11,44 @@ export const ROUGHDRAFT_FLAVORED_MARKDOWN_PATH =
   "/roughdraft-flavored-markdown";
 export const PREVIEW_PATH = "/preview";
 
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:[\\/]/;
+const WINDOWS_UNC_PREFIX = /^\\\\[^\\]+[\\/][^\\]+/;
+
 function normalizePathSeparators(value: string) {
   return value.replace(/\\/g, "/");
+}
+
+/** True for POSIX, Windows drive, or UNC filesystem paths (not protocol URLs). */
+export function isAbsoluteFilesystemPath(value?: string | null): boolean {
+  const path = value?.trim();
+  if (!path) return false;
+  return (
+    (path.startsWith("/") && !path.startsWith("//")) ||
+    WINDOWS_DRIVE_PREFIX.test(path) ||
+    WINDOWS_UNC_PREFIX.test(path)
+  );
+}
+
+/** Return the parent directory of an absolute POSIX or Windows filesystem path. */
+export function getParentDirectory(value?: string | null): string | undefined {
+  const path = value?.trim();
+  if (!path || !isAbsoluteFilesystemPath(path)) return undefined;
+
+  const uncShare = path.match(/^(\\\\[^\\]+[\\/][^\\]+)(.*)$/);
+  if (uncShare) {
+    const shareRoot = uncShare[1] ?? path;
+    const remainder = uncShare[2] ?? "";
+    if (!remainder || /^[\\/]$/.test(remainder)) return shareRoot;
+    const lastSep = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    return lastSep <= shareRoot.length ? shareRoot : path.slice(0, lastSep);
+  }
+
+  if (WINDOWS_DRIVE_PREFIX.test(path)) {
+    const lastSep = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    return lastSep <= 2 ? path.slice(0, 3) : path.slice(0, lastSep);
+  }
+
+  return path.slice(0, path.lastIndexOf("/")) || "/";
 }
 
 export function isReservedAppPath(pathname: string) {
@@ -25,7 +63,7 @@ function getRawPathFromLocation(): string | null {
   const queryPath = searchParams.get("path")?.trim();
   if (queryPath) return queryPath;
 
-  const normalizedPathname = normalizePathSeparators(window.location.pathname);
+  const normalizedPathname = normalizePathSeparators(browserRoutePath());
   if (isReservedAppPath(normalizedPathname)) return null;
 
   if (normalizedPathname !== "/" && !normalizedPathname.startsWith("/api")) {
@@ -65,7 +103,8 @@ export function getRequestedPathState(): RequestedPathState {
     normalizedPath.lastIndexOf("\\"),
   );
   const projectPath =
-    lastSlashIndex >= 0 ? rawPath.slice(0, lastSlashIndex) || "/" : ".";
+    getParentDirectory(rawPath) ??
+    (lastSlashIndex >= 0 ? rawPath.slice(0, lastSlashIndex) || "/" : ".");
   const documentPath = rawPath.slice(lastSlashIndex + 1);
 
   return { rawPath, projectPath, documentPath };
@@ -134,17 +173,51 @@ function linkedMarkdownPathParts(href: string) {
 
 function fileUrlForAbsolutePath(absolutePath: string) {
   const normalizedPath = normalizePathSeparators(absolutePath);
-  return new URL(`file://${encodeURI(normalizedPath)}`);
+  const url = new URL("file:///");
+  // Filesystem names contain literal URL delimiters and percent characters.
+  url.pathname = normalizedPath.split("/").map(encodeURIComponent).join("/");
+  return url;
+}
+
+function decodeFileUrlPath(pathname: string) {
+  return pathname.replace(/(?:%[0-9a-f]{2})+/gi, (encoded) => {
+    let result = "";
+    for (let offset = 0; offset < encoded.length; ) {
+      let consumed = 0;
+      // A UTF-8 character uses at most four bytes. Decode valid fragments
+      // independently so a literal %Ac cannot hide an adjacent space or é.
+      for (
+        let bytes = Math.min(4, (encoded.length - offset) / 3);
+        bytes > 0;
+        bytes -= 1
+      ) {
+        try {
+          result += decodeURIComponent(
+            encoded.slice(offset, offset + bytes * 3),
+          );
+          consumed = bytes * 3;
+          break;
+        } catch {
+          // Try the shorter prefix; preserve an undecodable byte literally.
+        }
+      }
+      result += consumed ? "" : encoded.slice(offset, offset + 3);
+      offset += consumed || 3;
+    }
+    return result;
+  });
 }
 
 export function buildLocationForLinkedMarkdownDocument({
   projectPath,
   currentDocumentPath,
   href,
+  unified,
 }: {
   projectPath?: string | null;
   currentDocumentPath?: string | null;
   href: string;
+  unified?: boolean;
 }): string | null {
   if (!projectPath || !currentDocumentPath) return null;
 
@@ -153,15 +226,22 @@ export function buildLocationForLinkedMarkdownDocument({
 
   const currentAbsolutePath = joinPath(projectPath, currentDocumentPath);
   const targetUrl = new URL(
-    encodeURI(linkedPath.documentPath),
+    linkedPath.documentPath.replace(/%(?![\da-f]{2})/gi, "%25"),
     fileUrlForAbsolutePath(currentAbsolutePath),
   );
-  const targetPath = decodeURI(targetUrl.pathname);
+  const decodedPath = decodeFileUrlPath(targetUrl.pathname);
+  const driveAwarePath = WINDOWS_DRIVE_PREFIX.test(projectPath)
+    ? decodedPath.replace(/^\/([A-Za-z]:(?:\/|$))/, "$1")
+    : decodedPath;
+  const targetPath = projectPath.includes("\\")
+    ? driveAwarePath.replace(/\//g, "\\")
+    : driveAwarePath;
   const url = new URL(window.location.href);
 
-  url.pathname = "/";
+  url.pathname = browserPath("/");
   url.search = "";
   url.searchParams.set("path", targetPath);
+  if (unified) url.searchParams.set("editor", "unified");
   url.hash = linkedPath.hash;
 
   return `${url.pathname}${url.search}${url.hash}`;
@@ -173,15 +253,17 @@ function buildLocationForPath(path?: string | null) {
 
   if (nextPath) {
     if (!nextPath.startsWith("/") && !nextPath.includes("\\")) {
-      url.pathname = nextPath.startsWith("/") ? nextPath : `/${nextPath}`;
+      url.pathname = browserPath(
+        nextPath.startsWith("/") ? nextPath : `/${nextPath}`,
+      );
       url.searchParams.delete("path");
     } else {
-      url.pathname = "/";
+      url.pathname = browserPath("/");
       url.searchParams.set("path", nextPath);
     }
   } else {
     url.searchParams.delete("path");
-    url.pathname = "/";
+    url.pathname = browserPath("/");
   }
 
   return `${url.pathname}${url.search}${url.hash}`;

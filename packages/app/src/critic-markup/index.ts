@@ -1,4 +1,17 @@
-import { generateHTML, generateJSON, type JSONContent } from "@tiptap/core";
+import {
+  extractRoughdraftReviewIndex,
+  findRoughdraftDelimiter,
+} from "@roughdraft/rfm";
+import {
+  elementFromString,
+  getHTMLFromFragment,
+  getSchema,
+  type JSONContent,
+} from "@tiptap/core";
+import {
+  DOMSerializer,
+  DOMParser as ProseMirrorDOMParser,
+} from "@tiptap/pm/model";
 import {
   Marked,
   type RendererThis,
@@ -10,19 +23,22 @@ import {
 import type TurndownService from "turndown";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
-  createEditorExtensions,
   type CriticChangeAttrs,
   type CriticChangeKind,
+  createEditorExtensions,
+  readCriticBlockChange,
 } from "../editor-extensions";
+import { endnoteExtension } from "../endnotes";
 import {
+  appendYamlEndmatter,
   createMarkedRenderer,
   createTurndownService,
+  type MarkdownOptions,
   normalizeBlockSpacing,
-  appendYamlEndmatter,
   prependYamlFrontmatter,
   protectRichTextRoundTripMarkdown,
   splitYamlDocumentMetadata,
-  type MarkdownOptions,
+  splitYamlFrontmatter,
 } from "../markdown";
 
 export interface CriticComment {
@@ -33,11 +49,20 @@ export interface CriticComment {
   authorId?: string | null;
   parentCommentId?: string | null;
   scope?: "document";
+  originalQuote?: string;
+  detachedReason?: string;
 }
 
 export interface CriticCommentThread {
   comment: CriticComment;
   replies: CriticCommentThread[];
+}
+
+export interface CriticMarkdownOptions extends MarkdownOptions {
+  /** Explicit compatibility mode for code reviews authored before the marker. */
+  legacyCodeComments?: boolean;
+  /** Global definition labels when parsing one unchanged-context source block. */
+  endnoteDefinitions?: ReadonlySet<string>;
 }
 
 export type { CriticChangeAttrs, CriticChangeKind };
@@ -56,22 +81,65 @@ interface CriticStandaloneCommentToken {
 }
 
 interface CriticChangeToken {
-  type: "criticChange";
+  type: "criticChange" | "criticBlockChange";
   raw: string;
   change: CriticChangeAttrs;
   commentIds: string[];
+  prefix?: string;
+  suffix?: string;
+  source?: string;
+  oldSource?: string;
+  newSource?: string;
   tokens?: Token[];
   oldTokens?: Token[];
   newTokens?: Token[];
 }
 
-const extensions = createEditorExtensions("");
-const criticCommentAnchorPattern = /^\{==([\s\S]+?)==\}/;
+const schema = getSchema(createEditorExtensions(""));
+const htmlParser = ProseMirrorDOMParser.fromSchema(schema);
+const domSerializer = DOMSerializer.fromSchema(schema);
+const parseHtml = (html: string): JSONContent => {
+  const element = elementFromString(html);
+  // TipTap removes whitespace-only HTML text nodes. These marked newlines are
+  // authored YAML spelling, so restore them before the schema reads the DOM.
+  for (const newline of element.querySelectorAll(
+    '[data-yaml-frontmatter] span[data-yaml-line-ending="crlf"]',
+  ))
+    if (!newline.textContent) newline.textContent = "\n";
+  return htmlParser.parse(element).toJSON();
+};
+const renderHtml = (doc: JSONContent) =>
+  getHTMLFromFragment(schema.nodeFromJSON(doc).content, schema);
+const criticCommentAnchorPattern = /^\{==([\s\S]+?)==\}(?=\{>>)/;
 const criticCommentBlockPattern =
   /^\{>>([\s\S]*?)<<\}(?:(\{@([\s\S]+?)@\})|(\{(?:\s*[A-Za-z][A-Za-z0-9_-]*="(?:\\[\s\S]|[^"\\])*")+\s*\})|(\{#[A-Za-z][A-Za-z0-9_-]*\}))?/;
-const criticAdditionPattern = /^\{\+\+([\s\S]+?)\+\+\}/;
-const criticDeletionPattern = /^\{--([\s\S]+?)--\}/;
-const criticSubstitutionPattern = /^\{~~([\s\S]+?)~>([\s\S]+?)~~\}/;
+function matchCriticWrapped(
+  source: string,
+  open: string,
+  close: string,
+): [string, string] | null {
+  if (!source.startsWith(open)) return null;
+  const end = findRoughdraftDelimiter(source, close, open.length);
+  return end < 0
+    ? null
+    : [source.slice(0, end + close.length), source.slice(open.length, end)];
+}
+
+function matchCriticSubstitution(
+  source: string,
+): [string, string, string] | null {
+  if (!source.startsWith("{~~")) return null;
+  const separator = findRoughdraftDelimiter(source, "~>", 3);
+  if (separator < 0) return null;
+  const end = findRoughdraftDelimiter(source, "~~}", separator + 2);
+  return end < 0
+    ? null
+    : [
+        source.slice(0, end + 3),
+        source.slice(3, separator),
+        source.slice(separator + 2, end),
+      ];
+}
 const attributeMetadataBlockPattern =
   /^\{(?:\s*[A-Za-z][A-Za-z0-9_-]*="(?:\\[\s\S]|[^"\\])*")+\s*\}/;
 const metadataAttributePattern =
@@ -196,6 +264,48 @@ function parseMetadata(
   return parseLegacyMetadata(legacyMetadataText);
 }
 
+function commentBody(
+  inline: string,
+  reference: string | undefined,
+  endmatter: ParsedEndmatter | undefined,
+): string {
+  const id = reference?.match(metadataReferencePattern)?.[1];
+  const body = id ? endmatter?.comments.get(id)?.body : undefined;
+  return inline === "" && typeof body === "string" ? body : inline;
+}
+
+function needsCommentBody(comment: CriticComment): boolean {
+  return /<<}|[\r\n]/.test(comment.content);
+}
+
+function isEncodedCodeReference(
+  reference: string | undefined,
+  inline: string,
+  endmatter?: ParsedEndmatter,
+) {
+  const id = reference?.match(metadataReferencePattern)?.[1];
+  const entry = id ? endmatter?.comments.get(id) : undefined;
+  return (
+    entry?.codeAnchorEncoding === "backslash" &&
+    typeof entry.body === "string" &&
+    inline === ""
+  );
+}
+
+function decodeCodeAnchor(text: string) {
+  return text.replace(/\\([\\{}>])/g, "$1");
+}
+
+function decodeCodeAnchorTokens(tokens: Token[]): Token[] {
+  return tokens.map((token) => {
+    if (token.type === "codespan")
+      return { ...token, text: decodeCodeAnchor(token.text) };
+    if ("tokens" in token && Array.isArray(token.tokens))
+      return { ...token, tokens: decodeCodeAnchorTokens(token.tokens) };
+    return token;
+  });
+}
+
 function serializeMetadata(comment: CriticComment): string {
   const fields = [
     ["id", comment.id],
@@ -288,6 +398,14 @@ function addEndmatterFeedback(
   }
 }
 
+/** Read review registry data without rendering the document again. */
+export function readReviewEndmatter(endmatter?: string | null) {
+  const metadata = parseReviewEndmatter(endmatter);
+  const comments = new Map<string, CriticComment>();
+  addEndmatterFeedback(comments, metadata);
+  return { metadata, comments };
+}
+
 function areEndmatterEntriesEqual(
   left: Record<string, unknown>,
   right: Record<string, unknown>,
@@ -320,6 +438,7 @@ function areEndmatterMapsEqual(
 function endmatterEntryForComment(
   comment: CriticComment,
   existing: Record<string, unknown> = {},
+  encodedCode = false,
 ): Record<string, unknown> {
   const by = comment.authorType === "ai" ? "AI" : comment.authorId || "user";
   const next: Record<string, unknown> = {
@@ -327,6 +446,8 @@ function endmatterEntryForComment(
     by,
     at: comment.createdAt,
   };
+  if (encodedCode) next.codeAnchorEncoding = "backslash";
+  else delete next.codeAnchorEncoding;
 
   if (comment.scope === "document") {
     next.body = comment.content;
@@ -335,7 +456,8 @@ function endmatterEntryForComment(
     next.body = comment.content;
     next.re = comment.parentCommentId;
   } else {
-    delete next.body;
+    if (encodedCode || needsCommentBody(comment)) next.body = comment.content;
+    else delete next.body;
     delete next.re;
   }
 
@@ -359,8 +481,13 @@ function serializeReviewEndmatter(
   existingEndmatter: string | null,
   comments: Map<string, CriticComment>,
   changes: Map<string, CriticChangeAttrs>,
+  enabled: boolean,
+  encodedCodeComments: ReadonlySet<string>,
+  frontmatterComments: ReadonlySet<string> = new Set(),
+  frontmatterSuggestions: ReadonlySet<string> = new Set(),
+  encodedYamlChanges: ReadonlySet<string> = new Set(),
 ): string | null {
-  if (!existingEndmatter) return null;
+  if (!enabled) return null;
 
   const parsed = parseReviewEndmatter(existingEndmatter);
   const commentEntries = new Map<string, Record<string, unknown>>();
@@ -369,7 +496,11 @@ function serializeReviewEndmatter(
   for (const comment of comments.values()) {
     commentEntries.set(
       comment.id,
-      endmatterEntryForComment(comment, parsed.comments.get(comment.id)),
+      endmatterEntryForComment(
+        comment,
+        parsed.comments.get(comment.id),
+        encodedCodeComments.has(comment.id),
+      ),
     );
   }
 
@@ -380,6 +511,16 @@ function serializeReviewEndmatter(
     );
   }
 
+  for (const [id, entry] of commentEntries) {
+    if (frontmatterComments.has(id)) entry.frontmatterAnchor = true;
+    else delete entry.frontmatterAnchor;
+  }
+  for (const [id, entry] of suggestionEntries) {
+    if (frontmatterSuggestions.has(id)) entry.frontmatterAnchor = true;
+    else delete entry.frontmatterAnchor;
+    if (encodedYamlChanges.has(id)) entry.literalChangeEncoding = "backslash";
+    else delete entry.literalChangeEncoding;
+  }
   if (
     areEndmatterMapsEqual(parsed.comments, commentEntries) &&
     areEndmatterMapsEqual(parsed.suggestions, suggestionEntries)
@@ -404,13 +545,24 @@ function serializeReviewEndmatter(
   return `---\n${stringifyYaml(data)}`;
 }
 
-export function createNextCommentId(
-  existingComments: Iterable<Pick<CriticComment, "id">>,
-): string {
-  let maxId = 0;
+interface CriticIdCounters {
+  minChangeId?: number;
+  minCommentId?: number;
+  onImplicitChangeId?: () => void;
+  onImplicitCommentId?: () => void;
+}
 
-  for (const comment of existingComments) {
-    const match = comment.id.match(/^c(\d+)$/);
+function maxNumericId<T>(
+  existing: Iterable<T>,
+  pickId: (item: T) => string,
+  prefix: "c" | "s",
+  minId = 0,
+): number {
+  let maxId = minId;
+  const pattern = prefix === "c" ? /^c(\d+)$/ : /^s(\d+)$/;
+
+  for (const item of existing) {
+    const match = pickId(item).match(pattern);
     if (!match) continue;
 
     const parsed = Number.parseInt(match[1] || "0", 10);
@@ -419,35 +571,34 @@ export function createNextCommentId(
     }
   }
 
-  return `c${maxId + 1}`;
+  return maxId;
+}
+
+export function createNextCommentId(
+  existingComments: Iterable<Pick<CriticComment, "id">>,
+  minId = 0,
+): string {
+  return `c${maxNumericId(existingComments, (comment) => comment.id, "c", minId) + 1}`;
 }
 
 export function createNextChangeId(
   existingChanges: Iterable<Pick<CriticChangeAttrs, "changeId">>,
+  minId = 0,
 ): string {
-  let maxId = 0;
-
-  for (const change of existingChanges) {
-    const match = change.changeId.match(/^s(\d+)$/);
-    if (!match) continue;
-
-    const parsed = Number.parseInt(match[1] || "0", 10);
-    if (parsed > maxId) {
-      maxId = parsed;
-    }
-  }
-
-  return `s${maxId + 1}`;
+  return `s${maxNumericId(existingChanges, (change) => change.changeId, "s", minId) + 1}`;
 }
 
 function createCommentWithContext(
   partial?: Partial<CriticComment>,
   existingComments: Iterable<Pick<CriticComment, "id">> = [],
+  minId = 0,
+  onImplicitId?: () => void,
 ): CriticComment {
   const authorType = partial?.authorType ?? "user";
+  if (partial?.id === undefined) onImplicitId?.();
 
   return {
-    id: partial?.id ?? createNextCommentId(existingComments),
+    id: partial?.id ?? createNextCommentId(existingComments, minId),
     content: partial?.content ?? "",
     createdAt: partial?.createdAt ?? new Date().toISOString(),
     authorType,
@@ -461,12 +612,15 @@ function createChangeWithContext(
   kind: CriticChangeKind,
   partial?: Partial<CriticChangeAttrs>,
   existingChanges: Iterable<Pick<CriticChangeAttrs, "changeId">> = [],
+  minId = 0,
+  onImplicitId?: () => void,
 ): CriticChangeAttrs {
   const authorType = partial?.authorType ?? "user";
+  if (partial?.changeId === undefined) onImplicitId?.();
 
   return {
     kind,
-    changeId: partial?.changeId ?? createNextChangeId(existingChanges),
+    changeId: partial?.changeId ?? createNextChangeId(existingChanges, minId),
     createdAt: partial?.createdAt ?? new Date().toISOString(),
     authorType,
     authorId: partial?.authorId ?? (authorType === "ai" ? null : "user"),
@@ -572,6 +726,7 @@ function serializeCommentBlocks(
   commentIds: string[],
   comments: ReadonlyMap<string, CriticComment>,
   useEndmatter = false,
+  encodedCodeComments?: ReadonlySet<string>,
 ): string {
   const orderedComments = useEndmatter
     ? commentIds
@@ -584,7 +739,12 @@ function serializeCommentBlocks(
   let result = "";
 
   for (const comment of orderedComments) {
-    result += `{>>${comment.content}<<}${
+    const body =
+      useEndmatter &&
+      (needsCommentBody(comment) || encodedCodeComments?.has(comment.id))
+        ? ""
+        : comment.content;
+    result += `{>>${body}<<}${
       useEndmatter ? `{#${comment.id}}` : serializeMetadata(comment)
     }`;
   }
@@ -634,6 +794,7 @@ function tokenizeCriticCommentAnchor(
   src: string,
   existingComments: Iterable<Pick<CriticComment, "id">>,
   endmatter?: ParsedEndmatter,
+  counters?: CriticIdCounters,
 ):
   | {
       token: CriticCommentToken;
@@ -648,6 +809,7 @@ function tokenizeCriticCommentAnchor(
   let raw = anchorMatch[0];
   let offset = raw.length;
   const parsedComments: CriticComment[] = [];
+  let encodedCode = false;
 
   while (offset < src.length) {
     const nextMatch = src.slice(offset).match(criticCommentBlockPattern);
@@ -661,6 +823,11 @@ function tokenizeCriticCommentAnchor(
       attributeMetadataText,
       referenceMetadataText,
     ] = nextMatch;
+    encodedCode ||= isEncodedCodeReference(
+      referenceMetadataText,
+      commentText,
+      endmatter,
+    );
     const comment = createCommentWithContext(
       {
         ...parseMetadata(
@@ -670,9 +837,11 @@ function tokenizeCriticCommentAnchor(
           endmatter,
           "comment",
         ),
-        content: commentText,
+        content: commentBody(commentText, referenceMetadataText, endmatter),
       },
       [...existingComments, ...parsedComments],
+      counters?.minCommentId ?? 0,
+      counters?.onImplicitCommentId,
     );
     parsedComments.push(comment);
     raw += nextMatch[0];
@@ -681,12 +850,15 @@ function tokenizeCriticCommentAnchor(
 
   if (parsedComments.length === 0) return undefined;
 
+  const commentIds = parsedComments.map((comment) => comment.id);
+  const tokens = lexer.inlineTokens(anchor);
+
   return {
     token: {
       type: "criticCommentAnchor",
       raw,
-      commentIds: parsedComments.map((comment) => comment.id),
-      tokens: lexer.inlineTokens(anchor),
+      commentIds,
+      tokens: encodedCode ? decodeCodeAnchorTokens(tokens) : tokens,
     },
     comments: parsedComments,
   };
@@ -721,6 +893,7 @@ function tokenizeCriticCommentBlocks(
   offset: number,
   existingComments: Iterable<Pick<CriticComment, "id">>,
   endmatter?: ParsedEndmatter,
+  counters?: CriticIdCounters,
 ) {
   let raw = "";
   let nextOffset = offset;
@@ -747,9 +920,11 @@ function tokenizeCriticCommentBlocks(
           endmatter,
           "comment",
         ),
-        content: commentText,
+        content: commentBody(commentText, referenceMetadataText, endmatter),
       },
       [...existingComments, ...parsedComments],
+      counters?.minCommentId ?? 0,
+      counters?.onImplicitCommentId,
     );
     parsedComments.push(comment);
     raw += nextMatch[0];
@@ -766,6 +941,7 @@ function tokenizeCriticStandaloneComment(
   src: string,
   existingComments: Iterable<Pick<CriticComment, "id">>,
   endmatter?: ParsedEndmatter,
+  counters?: CriticIdCounters,
 ):
   | {
       token: CriticStandaloneCommentToken;
@@ -777,6 +953,7 @@ function tokenizeCriticStandaloneComment(
     0,
     existingComments,
     endmatter,
+    counters,
   );
 
   if (result.comments.length === 0) return undefined;
@@ -797,13 +974,15 @@ function tokenizeCriticChange(
   existingChanges: Iterable<Pick<CriticChangeAttrs, "changeId">>,
   existingComments: Iterable<Pick<CriticComment, "id">>,
   endmatter?: ParsedEndmatter,
+  block = false,
+  counters?: CriticIdCounters,
 ):
   | {
       token: CriticChangeToken;
       comments: CriticComment[];
     }
   | undefined {
-  const additionMatch = src.match(criticAdditionPattern);
+  const additionMatch = matchCriticWrapped(src, "{++", "++}");
 
   if (additionMatch) {
     const [, text] = additionMatch;
@@ -813,11 +992,14 @@ function tokenizeCriticChange(
       additionMatch[0].length + metadata.raw.length,
       existingComments,
       endmatter,
+      counters,
     );
     const change = createChangeWithContext(
       "addition",
       parseChangeMetadata(metadata.metadataText, endmatter),
       existingChanges,
+      counters?.minChangeId ?? 0,
+      counters?.onImplicitChangeId,
     );
 
     return {
@@ -826,13 +1008,14 @@ function tokenizeCriticChange(
         raw: additionMatch[0] + metadata.raw + trailingComments.raw,
         change,
         commentIds: trailingComments.comments.map((comment) => comment.id),
-        tokens: lexer.inlineTokens(text),
+        source: block ? text : undefined,
+        tokens: block ? lexer.blockTokens(text) : lexer.inlineTokens(text),
       },
       comments: trailingComments.comments,
     };
   }
 
-  const deletionMatch = src.match(criticDeletionPattern);
+  const deletionMatch = matchCriticWrapped(src, "{--", "--}");
 
   if (deletionMatch) {
     const [, text] = deletionMatch;
@@ -842,11 +1025,14 @@ function tokenizeCriticChange(
       deletionMatch[0].length + metadata.raw.length,
       existingComments,
       endmatter,
+      counters,
     );
     const change = createChangeWithContext(
       "deletion",
       parseChangeMetadata(metadata.metadataText, endmatter),
       existingChanges,
+      counters?.minChangeId ?? 0,
+      counters?.onImplicitChangeId,
     );
 
     return {
@@ -855,13 +1041,14 @@ function tokenizeCriticChange(
         raw: deletionMatch[0] + metadata.raw + trailingComments.raw,
         change,
         commentIds: trailingComments.comments.map((comment) => comment.id),
-        tokens: lexer.inlineTokens(text),
+        source: block ? text : undefined,
+        tokens: block ? lexer.blockTokens(text) : lexer.inlineTokens(text),
       },
       comments: trailingComments.comments,
     };
   }
 
-  const substitutionMatch = src.match(criticSubstitutionPattern);
+  const substitutionMatch = matchCriticSubstitution(src);
 
   if (substitutionMatch) {
     const [, oldText, newText] = substitutionMatch;
@@ -874,11 +1061,14 @@ function tokenizeCriticChange(
       substitutionMatch[0].length + metadata.raw.length,
       existingComments,
       endmatter,
+      counters,
     );
     const change = createChangeWithContext(
       "substitution-old",
       parseChangeMetadata(metadata.metadataText, endmatter),
       existingChanges,
+      counters?.minChangeId ?? 0,
+      counters?.onImplicitChangeId,
     );
 
     return {
@@ -887,8 +1077,14 @@ function tokenizeCriticChange(
         raw: substitutionMatch[0] + metadata.raw + trailingComments.raw,
         change,
         commentIds: trailingComments.comments.map((comment) => comment.id),
-        oldTokens: lexer.inlineTokens(oldText),
-        newTokens: lexer.inlineTokens(newText),
+        oldSource: block ? oldText : undefined,
+        newSource: block ? newText : undefined,
+        oldTokens: block
+          ? lexer.blockTokens(oldText)
+          : lexer.inlineTokens(oldText),
+        newTokens: block
+          ? lexer.blockTokens(newText)
+          : lexer.inlineTokens(newText),
       },
       comments: trailingComments.comments,
     };
@@ -923,6 +1119,8 @@ function renderCriticCodeText(
   text: string,
   comments: Map<string, CriticComment>,
   endmatter?: ParsedEndmatter,
+  legacyCodeComments = false,
+  counters?: CriticIdCounters,
 ) {
   let result = "";
   let offset = 0;
@@ -939,6 +1137,8 @@ function renderCriticCodeText(
     const [, anchor] = anchorMatch;
     let nextOffset = offset + anchorMatch[0].length;
     const parsedComments: CriticComment[] = [];
+    let encodedCode = false;
+    let usedImplicit = false;
 
     while (nextOffset < text.length) {
       const commentMatch = text
@@ -954,6 +1154,11 @@ function renderCriticCodeText(
         attributeMetadataText,
         referenceMetadataText,
       ] = commentMatch;
+      encodedCode ||= isEncodedCodeReference(
+        referenceMetadataText,
+        commentText,
+        endmatter,
+      );
       const comment = createCommentWithContext(
         {
           ...parseMetadata(
@@ -963,9 +1168,13 @@ function renderCriticCodeText(
             endmatter,
             "comment",
           ),
-          content: commentText,
+          content: commentBody(commentText, referenceMetadataText, endmatter),
         },
         [...comments.values(), ...parsedComments],
+        counters?.minCommentId ?? 0,
+        () => {
+          usedImplicit = true;
+        },
       );
       parsedComments.push(comment);
       nextOffset += commentMatch[0].length;
@@ -977,13 +1186,21 @@ function renderCriticCodeText(
       continue;
     }
 
+    const commentIds = parsedComments.map((comment) => comment.id);
+    if (!encodedCode && !legacyCodeComments) {
+      // Code examples are literal unless external review metadata opts in.
+      result += escapeHtml(text.slice(offset, nextOffset));
+      offset = nextOffset;
+      continue;
+    }
+    if (usedImplicit) counters?.onImplicitCommentId?.();
     for (const comment of parsedComments) {
       comments.set(comment.id, comment);
     }
-
+    const code = encodedCode ? decodeCodeAnchor(anchor) : anchor;
     result += `<span data-comment-ids="${escapeHtml(
-      JSON.stringify(parsedComments.map((comment) => comment.id)),
-    )}">${escapeHtml(anchor)}</span>`;
+      JSON.stringify(commentIds),
+    )}">${escapeHtml(code)}</span>`;
     offset = nextOffset;
   }
 
@@ -994,25 +1211,65 @@ function renderCriticCodeBlock(
   token: Tokens.Code,
   comments: Map<string, CriticComment>,
   endmatter?: ParsedEndmatter,
+  legacyCodeComments = false,
+  counters?: CriticIdCounters,
 ) {
   const language = (token.lang || "").match(/\S+/)?.[0];
   const classAttr = language ? ` class="language-${escapeHtml(language)}"` : "";
   const content = token.escaped
     ? token.text
-    : renderCriticCodeText(token.text, comments, endmatter);
+    : renderCriticCodeText(
+        token.text,
+        comments,
+        endmatter,
+        legacyCodeComments,
+        counters,
+      );
 
   return `<pre><code${classAttr}>${content}</code></pre>\n`;
+}
+
+function commentBelongsToChange(
+  id: string,
+  changeId: string,
+  comments: Map<string, CriticComment>,
+) {
+  const visited = new Set<string>();
+  let parent: string | null | undefined = id;
+  while (parent && !visited.has(parent)) {
+    if (parent === changeId) return true;
+    visited.add(parent);
+    parent = comments.get(parent)?.parentCommentId;
+  }
+  return false;
 }
 
 function addCriticCommentRule(
   service: TurndownService,
   comments: Map<string, CriticComment>,
   useEndmatter = false,
+  encodedCodeComments?: ReadonlySet<string>,
 ) {
-  service.addRule("criticComment", {
-    filter: (node) =>
-      node.nodeName === "SPAN" &&
-      (node as HTMLElement).hasAttribute("data-comment-ids"),
+  const preserveAnchorWhitespace = (node: HTMLElement) => {
+    // Run during rule selection, before Turndown trims content or copies its
+    // flanking spaces outside the replacement. Those spaces are annotated too.
+    const whitespace = (
+      node as HTMLElement & {
+        flankingWhitespace?: { leading: string; trailing: string };
+      }
+    ).flankingWhitespace;
+    if (!whitespace) return;
+    whitespace.leading = "";
+    whitespace.trailing = "";
+  };
+  const isCommentSpan = (node: HTMLElement) =>
+    node.nodeName === "SPAN" && node.hasAttribute("data-comment-ids");
+  const commentRule: TurndownService.Rule = {
+    filter: (node) => {
+      if (!isCommentSpan(node)) return false;
+      preserveAnchorWhitespace(node);
+      return true;
+    },
     replacement(content, node) {
       const commentIdsText = (node as HTMLElement).getAttribute(
         "data-comment-ids",
@@ -1028,10 +1285,42 @@ function addCriticCommentRule(
         return content;
       }
 
+      const block = (node as HTMLElement).closest<HTMLElement>(
+        "[data-critic-block]",
+      );
+      const owner = block ? readCriticBlockChange(block) : null;
+      if (owner && block) {
+        // Suggestion replies belong to the owning block, not each marked text
+        // fragment. Independent comments inside that block retain their anchor.
+        const attached = getElementCommentIds(block);
+        commentIds = commentIds.filter(
+          (id) =>
+            !attached.includes(id) &&
+            !commentBelongsToChange(id, owner.changeId, comments),
+        );
+        if (commentIds.length === 0) return content;
+        return `{==${content}==}${serializeCommentBlocks(commentIds, comments, useEndmatter, encodedCodeComments)}`;
+      }
+
       const criticChangeElement = (node as HTMLElement).querySelector(
         "span[data-critic-change-kind]",
       );
-      if (criticChangeElement instanceof HTMLElement) {
+      const change =
+        criticChangeElement instanceof HTMLElement
+          ? getElementChangeAttrs(criticChangeElement)
+          : null;
+      const children = [...node.childNodes];
+      const entireChange =
+        children[0] === criticChangeElement &&
+        (children.length === 1 ||
+          (children.length === 2 &&
+            change?.kind === "substitution-old" &&
+            isPairedSubstitutionElement(
+              children[1] instanceof Element ? children[1] : null,
+              "substitution-new",
+              change.changeId,
+            )));
+      if (criticChangeElement instanceof HTMLElement && entireChange) {
         return serializeCriticChangeElement(
           service,
           criticChangeElement,
@@ -1039,6 +1328,7 @@ function addCriticCommentRule(
           comments,
           commentIds,
           useEndmatter,
+          encodedCodeComments,
         );
       }
 
@@ -1046,28 +1336,126 @@ function addCriticCommentRule(
         commentIds,
         comments,
         useEndmatter,
+        encodedCodeComments,
       );
       if (!commentBlocks) return content;
       if (content === unanchoredCommentSentinel) return commentBlocks;
 
       return `{==${content}==}${commentBlocks}`;
     },
-  });
+  };
+  service.addRule("criticComment", commentRule);
+  const selectRule = service.rules.forNode.bind(service.rules);
+  service.rules.forNode = (node) => {
+    // Turndown's blank rule bypasses custom filters. A separator shared by
+    // overlapping comments still needs to retain both anchors.
+    if (isCommentSpan(node) && !node.textContent?.trim()) {
+      preserveAnchorWhitespace(node);
+      return commentRule;
+    }
+    return selectRule(node);
+  };
 }
 
-function addCriticCodeBlockRule(service: TurndownService) {
+function literalReviewSerializer(
+  service: TurndownService,
+  comments: Map<string, CriticComment>,
+  useEndmatter: boolean,
+  encodedCodeComments: ReadonlySet<string>,
+) {
+  const serializeCode = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+    if (!(node instanceof HTMLElement)) return "";
+    const content = [...node.childNodes].map(serializeCode).join("");
+    if (node.getAttribute("data-yaml-line-ending") === "crlf")
+      return content.replace(/\r?\n/g, "\r\n");
+    if (node.hasAttribute("data-comment-ids")) {
+      let ids = getElementCommentIds(node);
+      const block = node.closest<HTMLElement>("[data-critic-block]");
+      const owner = block ? readCriticBlockChange(block) : null;
+      if (owner && block) {
+        const attached = getElementCommentIds(block);
+        ids = ids.filter(
+          (id) =>
+            !attached.includes(id) &&
+            !commentBelongsToChange(id, owner.changeId, comments),
+        );
+      }
+      const feedback = serializeCommentBlocks(
+        ids,
+        comments,
+        useEndmatter,
+        encodedCodeComments,
+      );
+      return feedback ? `{==${content}==}${feedback}` : content;
+    }
+    if (node.hasAttribute("data-critic-change-kind")) {
+      const block = node.closest<HTMLElement>("[data-critic-block]");
+      if (
+        block &&
+        readCriticBlockChange(block)?.changeId ===
+          getElementChangeAttrs(node)?.changeId
+      )
+        return content;
+      return serializeCriticChangeElement(
+        service,
+        node,
+        content,
+        comments,
+        [],
+        useEndmatter,
+        encodedCodeComments,
+        (element) => [...element.childNodes].map(serializeCode).join(""),
+      );
+    }
+    return content;
+  };
+  return serializeCode;
+}
+
+function serializeYamlElement(
+  element: HTMLElement,
+  literal: (node: Node) => string,
+): string {
+  const code = element.firstElementChild;
+  const content = [...(code?.childNodes ?? [])].map(literal).join("");
+  const text =
+    element.dataset.yamlLineEnding === "crlf"
+      ? content.replace(/\r?\n/g, "\r\n")
+      : content;
+  return (
+    decodeURIComponent(element.dataset.yamlBefore ?? "---%0A") +
+    text +
+    decodeURIComponent(element.dataset.yamlAfter ?? "%0A---%0A%0A")
+  );
+}
+
+function blockYaml(element: HTMLElement): HTMLElement | null {
+  const child = element.firstElementChild;
+  return element.children.length === 1 &&
+    child instanceof HTMLElement &&
+    child.hasAttribute("data-yaml-frontmatter")
+    ? child
+    : null;
+}
+
+function addCriticCodeBlockRule(
+  service: TurndownService,
+  comments: Map<string, CriticComment>,
+  useEndmatter: boolean,
+  encodedCodeComments: ReadonlySet<string>,
+) {
+  const serializeCode = literalReviewSerializer(
+    service,
+    comments,
+    useEndmatter,
+    encodedCodeComments,
+  );
   service.addRule("criticCodeBlock", {
     filter: (node) => {
       if (node.nodeName !== "PRE") return false;
       const codeElement = (node as HTMLElement).firstElementChild;
-      return (
-        codeElement?.nodeName === "CODE" &&
-        Boolean(
-          codeElement.querySelector(
-            "span[data-comment-ids], span[data-critic-change-kind]",
-          ),
-        )
-      );
+      return codeElement?.nodeName === "CODE";
     },
     replacement(_content, node) {
       const codeElement = (node as HTMLElement)
@@ -1075,18 +1463,28 @@ function addCriticCodeBlockRule(service: TurndownService) {
 
       if (!codeElement) return "";
 
+      if ((node as HTMLElement).hasAttribute("data-yaml-frontmatter"))
+        return `\n\n${serializeYamlElement(node as HTMLElement, serializeCode)}\n\n`;
       const language =
         [...codeElement.classList]
           .find((className) => className.startsWith("language-"))
           ?.slice("language-".length) ?? "";
-      const content = service.turndown(codeElement.innerHTML).trimEnd();
-
-      return `\n\n\`\`\`${language}\n${content}\n\`\`\`\n\n`;
+      // Prose conversion normalizes code whitespace even without text escaping.
+      // Keep literal text bytes and serialize only their annotation nodes.
+      const content = [...codeElement.childNodes].map(serializeCode).join("");
+      const longest = (content.match(/`+/g) ?? []).reduce(
+        (max, run) => Math.max(max, run.length),
+        0,
+      );
+      const fence = "`".repeat(Math.max(3, longest + 1));
+      return `\n\n${fence}${language}\n${content}\n${fence}\n\n`;
     },
   });
 }
 
 function getElementChangeAttrs(element: HTMLElement): CriticChangeAttrs | null {
+  const blockChange = readCriticBlockChange(element);
+  if (blockChange) return blockChange;
   const kind = element.getAttribute("data-critic-change-kind");
   const changeId = element.getAttribute("data-critic-change-id");
   const createdAt = element.getAttribute("data-critic-change-at");
@@ -1119,11 +1517,9 @@ function isPairedSubstitutionElement(
   kind: CriticChangeKind,
   changeId: string,
 ) {
-  return (
-    element instanceof HTMLElement &&
-    element.getAttribute("data-critic-change-kind") === kind &&
-    element.getAttribute("data-critic-change-id") === changeId
-  );
+  if (!(element instanceof HTMLElement)) return false;
+  const change = getElementChangeAttrs(element);
+  return change?.kind === kind && change.changeId === changeId;
 }
 
 function getElementCommentIds(element: HTMLElement): string[] {
@@ -1145,11 +1541,13 @@ function getChangeCommentBlocks(
   comments: Map<string, CriticComment>,
   extraCommentIds: string[] = [],
   useEndmatter = false,
+  encodedCodeComments?: ReadonlySet<string>,
 ) {
   return serializeCommentBlocks(
     [...new Set([...getElementCommentIds(element), ...extraCommentIds])],
     comments,
     useEndmatter,
+    encodedCodeComments,
   );
 }
 
@@ -1160,27 +1558,39 @@ function serializeCriticChangeElement(
   comments: Map<string, CriticComment>,
   extraCommentIds: string[] = [],
   useEndmatter = false,
+  encodedCodeComments?: ReadonlySet<string>,
+  literalReplacement?: (element: HTMLElement) => string,
+  protectLiteralBlock?: (value: string) => string,
 ) {
   const change = getElementChangeAttrs(element);
 
   if (!change) return content;
+  // A block proposal remains a block even when either side is a single line.
+  // The parser uses this explicit newline boundary to select block tokenization.
+  const block = Boolean(readCriticBlockChange(element));
+  const payload = (value: string) =>
+    block
+      ? `\n${blockYaml(element) ? (protectLiteralBlock?.(value) ?? value) : value.trim()}\n`
+      : value;
+  const body = payload(content);
 
   const commentBlocks = getChangeCommentBlocks(
     element,
     comments,
     extraCommentIds,
     useEndmatter,
+    encodedCodeComments,
   );
   const metadata = useEndmatter
     ? `{#${change.changeId}}`
     : serializeChangeMetadata(change);
 
   if (change.kind === "addition") {
-    return `{++${content}++}${metadata}${commentBlocks}`;
+    return `{++${body}++}${metadata}${commentBlocks}`;
   }
 
   if (change.kind === "deletion") {
-    return `{--${content}--}${metadata}${commentBlocks}`;
+    return `{--${body}--}${metadata}${commentBlocks}`;
   }
 
   if (change.kind === "substitution-new") {
@@ -1190,7 +1600,7 @@ function serializeCriticChangeElement(
       change.changeId,
     )
       ? ""
-      : `{++${content}++}${
+      : `{++${body}++}${
           useEndmatter
             ? `{#${change.changeId}}`
             : serializeChangeMetadata({
@@ -1210,11 +1620,19 @@ function serializeCriticChangeElement(
       change.changeId,
     )
   ) {
-    const replacement = service.turndown(nextElement.innerHTML).trim();
-    return `{~~${content}~>${replacement}~~}${metadata}${commentBlocks}`;
+    let replacement = literalReplacement
+      ? literalReplacement(nextElement)
+      : service.turndown(nextElement).trim();
+    if (!block && !literalReplacement) {
+      const text = nextElement.textContent ?? "";
+      replacement = replacement
+        ? `${/^\s*/.exec(text)?.[0] ?? ""}${replacement}${/\s*$/.exec(text)?.[0] ?? ""}`
+        : text;
+    }
+    return `{~~${body}~>${payload(replacement)}~~}${metadata}${commentBlocks}`;
   }
 
-  return `{--${content}--}${
+  return `{--${body}--}${
     useEndmatter
       ? `{#${change.changeId}}`
       : serializeChangeMetadata({
@@ -1228,13 +1646,41 @@ function addCriticChangeRule(
   service: TurndownService,
   comments: Map<string, CriticComment>,
   useEndmatter = false,
+  encodedCodeComments?: ReadonlySet<string>,
+  literalBlocks?: Map<string, string>,
+  literalBlockPrefix = "roughdraftyamlpayload",
 ) {
-  service.addRule("criticChange", {
-    filter: (node) =>
-      node.nodeName === "SPAN" &&
-      (node as HTMLElement).hasAttribute("data-critic-change-kind"),
+  const isChangeSpan = (node: HTMLElement) =>
+    node.nodeName === "SPAN" && node.hasAttribute("data-critic-change-kind");
+  const preserveChangeWhitespace = (node: HTMLElement) => {
+    // Spaces inside a proposal are pending too. Turndown normally moves
+    // flanking whitespace outside inline replacements, changing acceptance.
+    const whitespace = (
+      node as HTMLElement & {
+        flankingWhitespace?: { leading: string; trailing: string };
+      }
+    ).flankingWhitespace;
+    if (whitespace) {
+      whitespace.leading = "";
+      whitespace.trailing = "";
+    }
+  };
+  const changeRule: TurndownService.Rule = {
+    filter: (node) => {
+      if (!isChangeSpan(node)) return false;
+      preserveChangeWhitespace(node);
+      return true;
+    },
     replacement(content, node) {
       const element = node as HTMLElement;
+      const block = element.closest<HTMLElement>("[data-critic-block]");
+      if (
+        block &&
+        readCriticBlockChange(block)?.changeId ===
+          getElementChangeAttrs(element)?.changeId
+      ) {
+        return content;
+      }
       return serializeCriticChangeElement(
         service,
         element,
@@ -1242,27 +1688,283 @@ function addCriticChangeRule(
         comments,
         [],
         useEndmatter,
+        encodedCodeComments,
+      );
+    },
+  };
+  service.addRule("criticChange", changeRule);
+  const selectRule = service.rules.forNode.bind(service.rules);
+  service.rules.forNode = (node) => {
+    // Turndown chooses its blank rule before consulting custom filters.
+    // A pending separator must retain its identity and acceptance boundary.
+    if (isChangeSpan(node) && !node.textContent?.trim()) {
+      preserveChangeWhitespace(node);
+      return changeRule;
+    }
+    return selectRule(node);
+  };
+  service.addRule("criticBlockChange", {
+    filter: (node) =>
+      node.nodeName === "DIV" &&
+      (node as HTMLElement).hasAttribute("data-critic-block"),
+    replacement(content, node) {
+      const element = node as HTMLElement;
+      const owner = getElementChangeAttrs(element);
+      const replyIds = [
+        ...element.querySelectorAll<HTMLElement>("[data-comment-ids]"),
+      ]
+        .flatMap(getElementCommentIds)
+        .filter(
+          (id) => owner && commentBelongsToChange(id, owner.changeId, comments),
+        );
+      const yaml = blockYaml(element);
+      const literal = literalReviewSerializer(
+        service,
+        comments,
+        useEndmatter,
+        encodedCodeComments ?? new Set(),
+      );
+      const serialized = serializeCriticChangeElement(
+        service,
+        element,
+        yaml ? serializeYamlElement(yaml, literal) : content.trim(),
+        comments,
+        replyIds,
+        useEndmatter,
+        encodedCodeComments,
+        yaml
+          ? (element) => {
+              const other = blockYaml(element);
+              return other
+                ? serializeYamlElement(other, literal)
+                : service.turndown(element).trim();
+            }
+          : undefined,
+        literalBlocks
+          ? (value) => {
+              let token = `${literalBlockPrefix}${literalBlocks.size}z`;
+              while (value.includes(token)) token += "x";
+              literalBlocks.set(token, value);
+              return token;
+            }
+          : undefined,
+      );
+      if (!serialized) return "";
+      const next = isPairedSubstitutionElement(
+        element.nextElementSibling,
+        "substitution-new",
+        getElementChangeAttrs(element)?.changeId ?? "",
+      )
+        ? element.nextElementSibling?.nextElementSibling
+        : element.nextElementSibling;
+      const prefix = element.previousElementSibling?.hasAttribute(
+        "data-critic-boundary",
+      )
+        ? ""
+        : "\n\n";
+      const suffix = next?.hasAttribute("data-critic-boundary") ? "" : "\n\n";
+      return prefix + serialized + suffix;
+    },
+  });
+  service.addRule("criticChangeBoundary", {
+    filter: (node) =>
+      node.nodeName === "DIV" &&
+      (node as HTMLElement).hasAttribute("data-critic-boundary"),
+    replacement(content, node) {
+      const { source, side } = JSON.parse(
+        (node as HTMLElement).getAttribute("data-critic-boundary") ?? "{}",
+      );
+      const boundaryContent = content.trim();
+      const leading = source?.match(/^\s*/)?.[0] ?? "";
+      const trailing = source?.match(/\s*$/)?.[0] ?? "";
+      return (
+        (side === "prefix" ? "\n\n" : "") +
+        leading +
+        boundaryContent +
+        trailing +
+        (side === "suffix" ? "\n\n" : "")
       );
     },
   });
 }
 
+function isMultilineChange(src: string): boolean {
+  const match =
+    matchCriticWrapped(src, "{++", "++}") ??
+    matchCriticWrapped(src, "{--", "--}") ??
+    matchCriticSubstitution(src);
+  return Boolean(match?.slice(1).some((text) => text?.includes("\n")));
+}
+
+function markBlockChangeContent(
+  node: JSONContent,
+  inherited?: CriticChangeAttrs,
+  parentType?: string,
+): JSONContent {
+  const change =
+    node.type === "criticChangeBlock"
+      ? (node.attrs?.change as CriticChangeAttrs)
+      : inherited;
+  return {
+    ...node,
+    ...(node.type === "text" && change && parentType !== "codeBlock"
+      ? {
+          marks: [
+            ...(node.marks ?? []).filter(
+              (mark) => mark.type !== "criticChange",
+            ),
+            { type: "criticChange", attrs: change },
+          ],
+        }
+      : {}),
+    ...(node.content
+      ? {
+          content: node.content.map((child) =>
+            markBlockChangeContent(child, change, node.type),
+          ),
+        }
+      : {}),
+  };
+}
+
 function createCriticMarked(
-  markdownOptions?: MarkdownOptions,
+  markdownOptions?: CriticMarkdownOptions,
   endmatter?: ParsedEndmatter,
+  idOptions?: Pick<CriticIdCounters, "minChangeId" | "minCommentId">,
 ) {
   const comments = new Map<string, CriticComment>();
   const changes = new Map<string, CriticChangeAttrs>();
+  const implicit = { changes: false, comments: false };
+  const counters: CriticIdCounters = {
+    minChangeId: idOptions?.minChangeId,
+    minCommentId: idOptions?.minCommentId,
+    onImplicitChangeId: () => {
+      implicit.changes = true;
+    },
+    onImplicitCommentId: () => {
+      implicit.comments = true;
+    },
+  };
   const renderer = createMarkedRenderer(markdownOptions);
-  renderer.code = (token) => renderCriticCodeBlock(token, comments, endmatter);
+  renderer.code = (token) =>
+    renderCriticCodeBlock(
+      token,
+      comments,
+      endmatter,
+      markdownOptions?.legacyCodeComments,
+      counters,
+    );
   const parser = new Marked({
     gfm: true,
     async: false,
     renderer,
   });
+  parser.use(endnoteExtension(undefined, markdownOptions?.endnoteDefinitions));
 
   parser.use({
     extensions: [
+      {
+        name: "criticBlockChange",
+        level: "block",
+        tokenizer(this: TokenizerThis, src: string) {
+          let offset = 0;
+          if (!isMultilineChange(src)) {
+            // Only the current paragraph can introduce a partial selection.
+            // The shared scanner skips code examples and escaped markers.
+            const firstParagraphEnd = src.search(/\n[ \t]*\n/);
+            const paragraph =
+              firstParagraphEnd < 0 ? src : src.slice(0, firstParagraphEnd);
+            if (!/\{(?:\+\+|--|~~)/.test(paragraph)) return undefined;
+            const first = extractRoughdraftReviewIndex(src).items.find(
+              (item) =>
+                item.kind === "suggestion" &&
+                isMultilineChange(src.slice(item.offset)),
+            );
+            if (
+              !first ||
+              (firstParagraphEnd >= 0 && first.offset > firstParagraphEnd)
+            )
+              return undefined;
+            offset = first.offset;
+          }
+          const result = tokenizeCriticChange(
+            this.lexer,
+            src.slice(offset),
+            changes.values(),
+            comments.values(),
+            endmatter,
+            true,
+            counters,
+          );
+          if (!result) return undefined;
+          for (const comment of result.comments)
+            comments.set(comment.id, comment);
+          changes.set(result.token.change.changeId, result.token.change);
+          const after = src.slice(offset + result.token.raw.length);
+          const suffix = after.match(/^[^\r\n]+/)?.[0] ?? "";
+          return {
+            ...result.token,
+            type: "criticBlockChange",
+            raw: src.slice(0, offset) + result.token.raw + suffix,
+            prefix: src.slice(0, offset),
+            suffix,
+          };
+        },
+        renderer(this: RendererThis, token: Tokens.Generic) {
+          const change = token as CriticChangeToken;
+          const renderBlock = (
+            kind: CriticChangeKind,
+            tokens: Token[],
+            source?: string,
+          ) => {
+            const raw = (source ?? tokens.map((token) => token.raw).join(""))
+              .replace(/^\n/, "")
+              .replace(/\n$/, "");
+            const split = splitYamlFrontmatter(raw);
+            let html: string;
+            if (split.frontmatter) {
+              const yaml = criticFrontmatterToEditorState(
+                split.frontmatter,
+                null,
+                endmatter,
+                endmatter?.suggestions.get(change.change.changeId)
+                  ?.literalChangeEncoding === "backslash",
+              );
+              for (const [id, comment] of yaml.comments)
+                comments.set(id, comment);
+              html =
+                renderHtml({ type: "doc", content: [yaml.node] }) +
+                (split.body ? (parser.parse(split.body) as string) : "");
+            } else html = this.parser.parse(tokens);
+            return `<div data-critic-block="${escapeHtml(JSON.stringify({ ...change.change, kind }))}" data-comment-ids="${escapeHtml(JSON.stringify(change.commentIds))}">${html}</div>\n`;
+          };
+          const renderBoundary = (side: "prefix" | "suffix", source: string) =>
+            source
+              ? `<div data-critic-boundary="${escapeHtml(JSON.stringify({ changeId: change.change.changeId, side, source }))}">${parser.parse(source)}</div>\n`
+              : "";
+          return (
+            renderBoundary("prefix", change.prefix ?? "") +
+            (change.change.kind === "substitution-old"
+              ? renderBlock(
+                  "substitution-old",
+                  change.oldTokens ?? [],
+                  change.oldSource,
+                ) +
+                renderBlock(
+                  "substitution-new",
+                  change.newTokens ?? [],
+                  change.newSource,
+                )
+              : renderBlock(
+                  change.change.kind,
+                  change.tokens ?? [],
+                  change.source,
+                )) +
+            renderBoundary("suffix", change.suffix ?? "")
+          );
+        },
+        childTokens: ["tokens", "oldTokens", "newTokens"],
+      } satisfies TokenizerAndRendererExtension,
       {
         name: "criticCommentAnchor",
         level: "inline",
@@ -1275,6 +1977,7 @@ function createCriticMarked(
             src,
             comments.values(),
             endmatter,
+            counters,
           );
           if (!result) return undefined;
 
@@ -1302,6 +2005,7 @@ function createCriticMarked(
             src,
             comments.values(),
             endmatter,
+            counters,
           );
           if (!result) return undefined;
 
@@ -1334,6 +2038,8 @@ function createCriticMarked(
             changes.values(),
             comments.values(),
             endmatter,
+            false,
+            counters,
           );
           if (!result) return undefined;
 
@@ -1384,12 +2090,12 @@ function createCriticMarked(
     ],
   });
 
-  return { parser, comments, changes };
+  return { parser, comments, changes, implicit };
 }
 
 export function criticMarkdownHasReviewRail(
   markdown: string,
-  options?: MarkdownOptions,
+  options?: CriticMarkdownOptions,
 ): boolean {
   const { body, endmatter } = splitYamlDocumentMetadata(markdown);
   const parsedEndmatter = parseReviewEndmatter(endmatter);
@@ -1404,7 +2110,7 @@ export function criticMarkdownHasReviewRail(
 
 export function criticMarkdownToRenderedHtml(
   markdown: string,
-  options?: MarkdownOptions,
+  options?: CriticMarkdownOptions,
 ): {
   html: string;
   comments: Map<string, CriticComment>;
@@ -1418,15 +2124,177 @@ export function criticMarkdownToRenderedHtml(
     options,
     parsedEndmatter,
   );
-  const html = parser.parse(protectRichTextRoundTripMarkdown(body)) as string;
+  let html = parser.parse(protectRichTextRoundTripMarkdown(body)) as string;
+  if (html.includes("data-critic-block=")) {
+    html = renderHtml(markBlockChangeContent(parseHtml(html)));
+  }
   addEndmatterFeedback(comments, parsedEndmatter);
 
   return { html, comments, changes, frontmatter, endmatter };
 }
 
+function renderFrontmatterReviewText(
+  text: string,
+  comments: Map<string, CriticComment>,
+  changes: Map<string, CriticChangeAttrs>,
+  review: ParsedEndmatter,
+  decodeEscapes = false,
+): string {
+  if (
+    ![...review.comments.values(), ...review.suggestions.values()].some(
+      (entry) => entry.frontmatterAnchor === true,
+    )
+  )
+    return escapeHtml(decodeEscapes ? decodeCodeAnchor(text) : text);
+  const lexer = {
+    inlineTokens: (value: string) => [
+      { type: "text", raw: value, text: value },
+    ],
+  } as unknown as TokenizerThis["lexer"];
+  const tokensText = (tokens: Token[] = []) =>
+    tokens.map((token) => ("text" in token ? token.text : token.raw)).join("");
+  const render = (value: string, decode = false) =>
+    renderFrontmatterReviewText(value, comments, changes, review, decode);
+  let html = "";
+  for (let offset = 0; offset < text.length; ) {
+    const source = text.slice(offset);
+    if (source.startsWith("\\")) {
+      html += escapeHtml(
+        decodeEscapes && /[\\{}>]/.test(source[1] ?? "")
+          ? source[1]
+          : source.slice(0, 2),
+      );
+      offset += Math.min(2, source.length);
+      continue;
+    }
+    if (source.startsWith("{==")) {
+      const result = tokenizeCriticCommentAnchor(
+        lexer,
+        source,
+        comments.values(),
+        review,
+      );
+      if (
+        result?.comments.every(
+          (comment) =>
+            review.comments.get(comment.id)?.frontmatterAnchor === true,
+        )
+      ) {
+        for (const comment of result.comments)
+          comments.set(comment.id, comment);
+        const encoded = result.comments.some(
+          (comment) =>
+            review.comments.get(comment.id)?.codeAnchorEncoding === "backslash",
+        );
+        const anchor = tokensText(result.token.tokens);
+        html += `<span data-comment-ids="${escapeHtml(JSON.stringify(result.token.commentIds))}">${render(anchor, encoded)}</span>`;
+        offset += result.token.raw.length;
+        continue;
+      }
+    }
+    if (/^\{(?:\+\+|--|~~)/.test(source)) {
+      const result = tokenizeCriticChange(
+        lexer,
+        source,
+        changes.values(),
+        comments.values(),
+        review,
+      );
+      if (
+        result &&
+        review.suggestions.get(result.token.change.changeId)
+          ?.frontmatterAnchor === true
+      ) {
+        const token = result.token;
+        changes.set(token.change.changeId, token.change);
+        for (const comment of result.comments)
+          comments.set(comment.id, comment);
+        const encoded =
+          review.suggestions.get(token.change.changeId)
+            ?.literalChangeEncoding === "backslash";
+        const content =
+          token.change.kind === "substitution-old"
+            ? renderCriticChangeSpan(
+                token.change,
+                render(tokensText(token.oldTokens), encoded),
+                "substitution-old",
+              ) +
+              renderCriticChangeSpan(
+                token.change,
+                render(tokensText(token.newTokens), encoded),
+                "substitution-new",
+              )
+            : renderCriticChangeSpan(
+                token.change,
+                render(tokensText(token.tokens), encoded),
+              );
+        html += token.commentIds.length
+          ? `<span data-comment-ids="${escapeHtml(JSON.stringify(token.commentIds))}">${content}</span>`
+          : content;
+        offset += token.raw.length;
+        continue;
+      }
+    }
+    html += escapeHtml(text[offset++]);
+  }
+  return html;
+}
+
+/** YAML text shares selection/review/history without being parsed as Markdown. */
+export function criticFrontmatterToEditorState(
+  frontmatter: string,
+  endmatter: string | null,
+  registry?: ParsedEndmatter,
+  decodeEscapes = false,
+): {
+  node: JSONContent;
+  comments: Map<string, CriticComment>;
+} {
+  const comments = new Map<string, CriticComment>();
+  const changes = new Map<string, CriticChangeAttrs>();
+  const opening = frontmatter.match(/^---[ \t]*\r?\n/)?.[0] ?? "---\n";
+  const closingMatch = /(?:^|\n)(?:---|\.\.\.)[ \t]*(?:\r?\n[\s\S]*)?$/.exec(
+    frontmatter.slice(opening.length),
+  );
+  const closingAt =
+    opening.length +
+    (closingMatch?.index ?? frontmatter.length - opening.length);
+  let text = frontmatter.slice(opening.length, closingAt);
+  let closing = frontmatter.slice(closingAt);
+  if (text.endsWith("\r") && closing.startsWith("\n")) {
+    text = text.slice(0, -1);
+    closing = `\r${closing}`;
+  }
+  const lineEnding =
+    frontmatter.includes("\r\n") &&
+    !frontmatter.replaceAll("\r\n", "").includes("\n")
+      ? "crlf"
+      : "lf";
+  const rendered = renderFrontmatterReviewText(
+    text,
+    comments,
+    changes,
+    registry ?? parseReviewEndmatter(endmatter),
+    decodeEscapes,
+  );
+  const mixed =
+    text.includes("\r\n") && text.replaceAll("\r\n", "").includes("\n");
+  const content = mixed
+    ? rendered.replaceAll(
+        "\r\n",
+        '<span data-yaml-line-ending="crlf">\n</span>',
+      )
+    : rendered.replaceAll("\r\n", "\n");
+  const html = `<pre data-yaml-frontmatter="true" data-yaml-before="${escapeHtml(encodeURIComponent(opening))}" data-yaml-after="${escapeHtml(encodeURIComponent(closing))}" data-yaml-line-ending="${lineEnding}"><code>${content}</code></pre>`;
+  return {
+    node: parseHtml(html).content?.[0] ?? { type: "yamlFrontmatter" },
+    comments,
+  };
+}
+
 export function criticMarkdownToEditorState(
   markdown: string,
-  options?: MarkdownOptions,
+  options?: CriticMarkdownOptions,
 ): {
   doc: JSONContent;
   comments: Map<string, CriticComment>;
@@ -1434,14 +2302,72 @@ export function criticMarkdownToEditorState(
   endmatter: string | null;
 } {
   const { frontmatter, body, endmatter } = splitYamlDocumentMetadata(markdown);
-  const parsedEndmatter = parseReviewEndmatter(endmatter);
-  const { parser, comments } = createCriticMarked(options, parsedEndmatter);
+  const parsed = criticMarkdownBodyToEditorState(
+    body,
+    {
+      frontmatter,
+      endmatter,
+      review: parseReviewEndmatter(endmatter),
+    },
+    options,
+  );
+  parsed.doc.attrs = { ...parsed.doc.attrs, frontmatterInContent: true };
+  if (frontmatter) {
+    const yaml = criticFrontmatterToEditorState(frontmatter, endmatter);
+    parsed.doc.content = [yaml.node, ...(parsed.doc.content ?? [])];
+    for (const [id, comment] of yaml.comments) parsed.comments.set(id, comment);
+  }
+  return parsed;
+}
+
+/** Parse a body block using its containing document's already-read metadata. */
+export function criticMarkdownBodyToEditorState(
+  body: string,
+  context: {
+    frontmatter: string | null;
+    endmatter: string | null;
+    review: ParsedEndmatter;
+    minChangeId?: number;
+    minCommentId?: number;
+    skipEndmatterFeedback?: boolean;
+  },
+  options?: CriticMarkdownOptions,
+): ReturnType<typeof criticMarkdownToEditorState> & {
+  maxChangeId: number;
+  maxCommentId: number;
+  usedImplicitIds: boolean;
+} {
+  const {
+    frontmatter,
+    endmatter,
+    review,
+    minChangeId,
+    minCommentId,
+    skipEndmatterFeedback,
+  } = context;
+  const { parser, comments, changes, implicit } = createCriticMarked(
+    options,
+    review,
+    { minChangeId, minCommentId },
+  );
   const html = parser.parse(protectRichTextRoundTripMarkdown(body)) as string;
-  const doc = generateJSON(html, extensions) as JSONContent & {
+  const doc = markBlockChangeContent(parseHtml(html)) as JSONContent & {
     yamlFrontmatter?: string;
     yamlEndmatter?: string;
   };
-  addEndmatterFeedback(comments, parsedEndmatter);
+  const maxChangeId = maxNumericId(
+    changes.keys(),
+    (id) => id,
+    "s",
+    minChangeId ?? 0,
+  );
+  const maxCommentId = maxNumericId(
+    comments.keys(),
+    (id) => id,
+    "c",
+    minCommentId ?? 0,
+  );
+  if (!skipEndmatterFeedback) addEndmatterFeedback(comments, review);
   if (frontmatter) {
     doc.yamlFrontmatter = frontmatter;
   }
@@ -1449,7 +2375,15 @@ export function criticMarkdownToEditorState(
     doc.yamlEndmatter = endmatter;
   }
 
-  return { doc, comments, frontmatter, endmatter };
+  return {
+    doc,
+    comments,
+    frontmatter,
+    endmatter,
+    maxChangeId,
+    maxCommentId,
+    usedImplicitIds: implicit.changes || implicit.comments,
+  };
 }
 
 function collectCriticChangesFromDoc(
@@ -1457,6 +2391,10 @@ function collectCriticChangesFromDoc(
 ): Map<string, CriticChangeAttrs> {
   const changes = new Map<string, CriticChangeAttrs>();
   const visit = (node: JSONContent) => {
+    if (node.type === "criticChangeBlock" && node.attrs?.change) {
+      const change = node.attrs.change as CriticChangeAttrs;
+      changes.set(change.changeId, change);
+    }
     for (const mark of node.marks ?? []) {
       if (mark.type !== "criticChange") continue;
 
@@ -1486,14 +2424,101 @@ function collectCriticChangesFromDoc(
   return changes;
 }
 
+function encodeCommentedCode(
+  fragment: DocumentFragment | HTMLElement,
+): Set<string> {
+  const texts: { node: Text; ids: string[] }[] = [];
+  const encoded = new Set<string>();
+  for (const code of fragment.querySelectorAll("code")) {
+    const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode() as Text | null;
+    while (node) {
+      const anchor = node.parentElement?.closest<HTMLElement>(
+        "span[data-comment-ids]",
+      );
+      const ids = anchor ? getElementCommentIds(anchor) : [];
+      if (ids.length) {
+        texts.push({ node, ids });
+        for (const id of ids) encoded.add(id);
+      }
+      node = walker.nextNode() as Text | null;
+    }
+  }
+  // Explicit metadata distinguishes generated escapes from authored code.
+  // Encode every code fragment of a flagged thread, including safe paths.
+  for (const { node, ids } of texts)
+    if (ids.some((id) => encoded.has(id)))
+      node.data = node.data.replace(/[\\{}]/g, "\\$&");
+  return encoded;
+}
+
+function encodeYamlProposalText(
+  fragment: DocumentFragment | HTMLElement,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const yaml of fragment.querySelectorAll(
+    "[data-yaml-frontmatter] code",
+  )) {
+    const walker = document.createTreeWalker(yaml, NodeFilter.SHOW_TEXT);
+    for (let value = walker.nextNode(); value; value = walker.nextNode()) {
+      const change = value.parentElement?.closest<HTMLElement>(
+        "[data-critic-change-id]",
+      );
+      const id = change?.getAttribute("data-critic-change-id");
+      if (!id) continue;
+      ids.add(id);
+      if (!value.parentElement?.closest("span[data-comment-ids]"))
+        value.textContent = (value.textContent ?? "")
+          .replace(/[\\{}]/g, "\\$&")
+          .replaceAll("~>", "~\\>");
+    }
+  }
+  return ids;
+}
+
 export function editorStateToCriticMarkdown(
   doc: JSONContent,
   comments: Map<string, CriticComment>,
   options?: { frontmatter?: string | null; endmatter?: string | null },
 ): string {
-  const html = generateHTML(doc, extensions);
+  const model = schema.nodeFromJSON(doc);
+  const fragment = domSerializer.serializeFragment(model.content);
+  const yamlElement = fragment.firstElementChild?.hasAttribute(
+    "data-yaml-frontmatter",
+  )
+    ? (fragment.firstElementChild as HTMLElement)
+    : null;
+  const frontmatterComments = new Set<string>();
+  const frontmatterSuggestions = new Set<string>();
+  for (const yaml of fragment.querySelectorAll<HTMLElement>(
+    "[data-yaml-frontmatter]",
+  )) {
+    for (const element of yaml.querySelectorAll<HTMLElement>(
+      "[data-comment-ids]",
+    ))
+      for (const id of getElementCommentIds(element))
+        frontmatterComments.add(id);
+    for (const element of yaml.querySelectorAll<HTMLElement>(
+      "[data-critic-change-id]",
+    )) {
+      const id = element.getAttribute("data-critic-change-id");
+      if (id) frontmatterSuggestions.add(id);
+    }
+  }
+  const encodedCodeComments = encodeCommentedCode(fragment);
+  const encodedYamlChanges = encodeYamlProposalText(fragment);
   const service = createTurndownService();
-  const frontmatter =
+  const escapeMarkdownText = service.escape.bind(service);
+  // Review wrappers are introduced by the annotation rules after text escapes.
+  // A user typing the same punctuation in the document is writing literal text.
+  service.escape = (text) =>
+    escapeMarkdownText(text)
+      .replace(/\{(?=(?:==|>>|\+\+|--|~~))/g, "\\{")
+      .replace(/(==|\+\+|--|<<)\}/g, "$1\\}")
+      .replace(/~>/g, "~\\>")
+      .replaceAll("~", "\\~")
+      .replace(/[<&]/g, "\\$&");
+  let frontmatter =
     options?.frontmatter ??
     (doc as JSONContent & { yamlFrontmatter?: string }).yamlFrontmatter ??
     null;
@@ -1502,20 +2527,73 @@ export function editorStateToCriticMarkdown(
     (doc as JSONContent & { yamlEndmatter?: string }).yamlEndmatter ??
     null;
   const changes = collectCriticChangesFromDoc(doc);
-  const useEndmatter = Boolean(sourceEndmatter);
-  addCriticCommentRule(service, comments, useEndmatter);
-  addCriticChangeRule(service, comments, useEndmatter);
-  addCriticCodeBlockRule(service);
+  const referenced = new Set<string>();
+  let splitComments = false;
+  for (const anchor of fragment.querySelectorAll<HTMLElement>(
+    "span[data-comment-ids]",
+  )) {
+    for (const id of getElementCommentIds(anchor)) {
+      if (referenced.has(id)) splitComments = true;
+      referenced.add(id);
+    }
+  }
+  const useEndmatter =
+    Boolean(sourceEndmatter) ||
+    frontmatterComments.size > 0 ||
+    frontmatterSuggestions.size > 0 ||
+    encodedCodeComments.size > 0 ||
+    splitComments ||
+    [...comments.values()].some(needsCommentBody);
+  addCriticCommentRule(service, comments, useEndmatter, encodedCodeComments);
+  const literalBlocks = new Map<string, string>();
+  let literalBlockPrefix = "roughdraftyamlpayload";
+  if (fragment.querySelector("[data-critic-block] [data-yaml-frontmatter]")) {
+    const source = JSON.stringify([doc, [...comments], options]);
+    while (source.includes(literalBlockPrefix)) literalBlockPrefix += "x";
+  }
+  addCriticChangeRule(
+    service,
+    comments,
+    useEndmatter,
+    encodedCodeComments,
+    literalBlocks,
+    literalBlockPrefix,
+  );
+  addCriticCodeBlockRule(service, comments, useEndmatter, encodedCodeComments);
+  if (yamlElement) {
+    frontmatter = serializeYamlElement(
+      yamlElement,
+      literalReviewSerializer(
+        service,
+        comments,
+        useEndmatter,
+        encodedCodeComments,
+      ),
+    );
+    yamlElement.remove();
+  } else if (doc.attrs?.frontmatterInContent) {
+    frontmatter = null;
+  }
   const endmatter = serializeReviewEndmatter(
     sourceEndmatter,
     comments,
     changes,
+    useEndmatter,
+    encodedCodeComments,
+    frontmatterComments,
+    frontmatterSuggestions,
+    encodedYamlChanges,
   );
+  const body = service.turndown(fragment).trimEnd();
+  let normalized = body
+    ? normalizeBlockSpacing(`${body}\n`)
+    : frontmatter
+      ? ""
+      : "\n";
+  for (const [token, value] of literalBlocks)
+    normalized = normalized.replace(token, () => value);
   return appendYamlEndmatter(
-    prependYamlFrontmatter(
-      normalizeBlockSpacing(`${service.turndown(html).trimEnd()}\n`),
-      frontmatter,
-    ),
+    prependYamlFrontmatter(normalized, frontmatter),
     endmatter,
   );
 }

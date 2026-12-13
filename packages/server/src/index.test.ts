@@ -1,10 +1,9 @@
 import fs from "node:fs";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "./index";
 
 describe("createApp", () => {
@@ -20,8 +19,68 @@ describe("createApp", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     fs.rmSync(projectDir, { recursive: true, force: true });
     fs.rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  it("identifies the exact running app independently of its checkout and process", async () => {
+    const first = createApp({ homeDir, serverRoot });
+    const second = createApp({ homeDir, serverRoot });
+    const firstStatus = (await request(first.app).get("/api/status")).body;
+    const repeated = (await request(first.app).get("/api/status")).body;
+    const secondStatus = (await request(second.app).get("/api/status")).body;
+    expect(firstStatus.instanceId).toEqual(expect.any(String));
+    expect(firstStatus.instanceId).toBe(repeated.instanceId);
+    expect(firstStatus.instanceId).not.toBe(secondStatus.instanceId);
+    expect(firstStatus.capabilities.fileComparisons).toBe(true);
+    const restricted = createApp({ homeDir, allowLocalFiles: false });
+    const restrictedStatus = (await request(restricted.app).get("/api/status"))
+      .body;
+    expect(restrictedStatus.capabilities.fileComparisons).toBe(false);
+    expect(
+      (await request(restricted.app).get("/api/comparisons/missing")).status,
+    ).toBe(403);
+  });
+
+  it("advertises the configured public route while retaining mounted prefixes", async () => {
+    vi.stubEnv(
+      "DEVSERVERS_PUBLIC_URL",
+      "https://managed.example/editors/alice",
+    );
+    vi.stubEnv("ROUGHDRAFT_PUBLIC_URL", "");
+    const managed = createApp({ homeDir });
+    expect((await request(managed.app).get("/api/status")).body.publicUrl).toBe(
+      "https://managed.example/editors/alice/",
+    );
+    vi.stubEnv("ROUGHDRAFT_PUBLIC_URL", "https://override.example/review/");
+    const overridden = createApp({ homeDir });
+    expect(
+      (await request(overridden.app).get("/api/status")).body.publicUrl,
+    ).toBe("https://override.example/review/");
+    const explicit = createApp({
+      homeDir,
+      publicUrl: "https://explicit.example/path",
+    });
+    expect(
+      (await request(explicit.app).get("/api/status")).body.publicUrl,
+    ).toBe("https://explicit.example/path/");
+    const disabled = createApp({ homeDir, publicUrl: null });
+    expect(
+      (await request(disabled.app).get("/api/status")).body.publicUrl,
+    ).toBeNull();
+  });
+
+  it("rejects invalid public addresses before advertising a misleading review route", () => {
+    for (const publicUrl of [
+      "relative/path",
+      "file:///tmp/review",
+      "https://user:password@example.com/",
+      "https://example.com/?comparison=old",
+      "https://example.com/#old",
+    ]) {
+      expect(() => createApp({ homeDir, publicUrl })).toThrow(/public.*URL/i);
+    }
   });
 
   it("creates a markdown page on disk", async () => {
@@ -44,6 +103,77 @@ describe("createApp", () => {
 
     const filePath = path.join(projectDir, "untitled-1.md");
     expect(fs.readFileSync(filePath, "utf-8")).toBe("# Draft\n");
+  });
+
+  it("resolves rendered module and API requests beneath the configured public prefix", async () => {
+    const { default: express } = await import("express");
+    const publicUrl = "https://example.com/editors/alice/";
+    fs.writeFileSync(
+      path.join(projectDir, "index.html"),
+      '<!doctype html><html><head></head><body><script type="module" src="./assets/app.js"></script></body></html>',
+    );
+    fs.mkdirSync(path.join(projectDir, "assets"));
+    fs.writeFileSync(
+      path.join(projectDir, "assets/app.js"),
+      "window.loaded = true;",
+    );
+    const { app } = createApp({
+      homeDir,
+      staticDirPath: projectDir,
+      publicUrl,
+    });
+    // Model the prefix-stripping reverse proxy that owns the public route.
+    const proxy = express().use("/editors/alice", app);
+    const shell = await request(proxy).get(
+      "/editors/alice/?comparison=saved-review",
+    );
+    expect(shell.status).toBe(200);
+    const baseHref = shell.text.match(/<base href="([^"]+)"/)?.[1];
+    const moduleSrc = shell.text.match(/<script[^>]*src="([^"]+)"/)?.[1];
+    if (!baseHref || !moduleSrc)
+      throw new Error("Expected a browser base and module entry");
+    const documentBase = new URL(baseHref, publicUrl);
+    const moduleUrl = new URL(moduleSrc, documentBase);
+    const apiUrl = new URL("api/status", documentBase);
+    expect({
+      modulePath: moduleUrl.pathname,
+      apiPath: apiUrl.pathname,
+    }).toEqual({
+      modulePath: "/editors/alice/assets/app.js",
+      apiPath: "/editors/alice/api/status",
+    });
+    expect((await request(proxy).get(moduleUrl.pathname)).status).toBe(200);
+    const status = await request(proxy).get(apiUrl.pathname);
+    expect(status.status).toBe(200);
+    expect(status.body.publicUrl).toBe(publicUrl);
+  });
+
+  it("serves built HTML with a per-request browser base for reverse proxies", async () => {
+    fs.writeFileSync(
+      path.join(projectDir, "index.html"),
+      '<!doctype html><html><head></head><body><script src="./assets/app.js"></script></body></html>',
+    );
+    fs.mkdirSync(path.join(projectDir, "assets"));
+    fs.writeFileSync(
+      path.join(projectDir, "assets/app.js"),
+      "window.loaded = true;",
+    );
+    const { app } = createApp({
+      homeDir,
+      staticDirPath: projectDir,
+      browserBasePath: (req) => req.get("x-forwarded-prefix") ?? "/",
+    });
+    for (const route of ["/", "/index.html", "/notes/draft.md"]) {
+      const response = await request(app)
+        .get(route)
+        .set("x-forwarded-prefix", "/editors/alice/");
+      expect(response.status).toBe(200);
+      expect(response.text).toContain('<base href="/editors/alice/">');
+    }
+    expect((await request(app).get("/assets/app.js")).text).toBe(
+      "window.loaded = true;",
+    );
+    expect((await request(app).get("/")).text).toContain('<base href="/">');
   });
 
   it("reads nested markdown files inside the project", async () => {
@@ -251,228 +381,6 @@ describe("createApp", () => {
     expect(response.body).toEqual({ error: "Markdown file not found" });
   });
 
-  it("accepts review completed events for a markdown file inside the project", async () => {
-    fs.writeFileSync(
-      path.join(projectDir, "draft.md"),
-      [
-        "# Draft",
-        "",
-        'Needs {==support==}{>>Add a source<<}{id="c1" by="user" at="2026-04-28T12:00:00.000Z"}.',
-      ].join("\n"),
-    );
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-    });
-
-    const response = await request(app).post("/api/review-events").send({
-      projectPath: projectDir,
-      path: "draft.md",
-      overallComment: "Please address the risk section.",
-    });
-
-    expect(response.status).toBe(201);
-    expect(response.body).toMatchObject({
-      delivered: false,
-      event: {
-        type: "review.completed",
-        documentPath: path.join(projectDir, "draft.md"),
-        projectPath: projectDir,
-        relativePath: "draft.md",
-        sequence: 1,
-        overallComment: "Please address the risk section.",
-        summary: {
-          comments: 2,
-          replies: 0,
-          suggestions: 0,
-          unresolved: 2,
-        },
-      },
-    });
-    expect(response.body.event.version).toEqual(expect.any(String));
-    expect(response.body.event.createdAt).toEqual(expect.any(String));
-  });
-
-  it("persists an overall review comment as document-level YAML feedback before emitting the event", async () => {
-    const filePath = path.join(projectDir, "draft.md");
-    fs.writeFileSync(
-      filePath,
-      [
-        "# Draft",
-        "",
-        "Needs {==support==}{>>Add a source<<}{#c1}.",
-        "",
-        "---",
-        "comments:",
-        "  c1:",
-        "    by: user",
-        '    at: "2026-04-28T12:00:00.000Z"',
-        "workflow:",
-        "  owner: editorial",
-        "",
-      ].join("\n"),
-    );
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-    });
-
-    const response = await request(app).post("/api/review-events").send({
-      projectPath: projectDir,
-      path: "draft.md",
-      overallComment: "Please address the risk section.",
-    });
-
-    const saved = fs.readFileSync(filePath, "utf-8");
-    expect(response.status).toBe(201);
-    expect(saved).toContain("workflow:\n  owner: editorial");
-    expect(saved).toContain("  c1:");
-    expect(saved).toContain("  c2:");
-    expect(saved).toContain("    body: Please address the risk section.");
-    expect(saved).toContain("    by: user");
-    expect(response.body.event.summary).toMatchObject({
-      comments: 2,
-      replies: 0,
-      suggestions: 0,
-      unresolved: 2,
-    });
-  });
-
-  it("omits whitespace-only overall comments from review events", async () => {
-    fs.writeFileSync(path.join(projectDir, "draft.md"), "# Draft\n");
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-    });
-
-    const response = await request(app).post("/api/review-events").send({
-      projectPath: projectDir,
-      path: "draft.md",
-      overallComment: "   \n\t  ",
-    });
-
-    expect(response.status).toBe(201);
-    expect(response.body.event).not.toHaveProperty("overallComment");
-  });
-
-  it("rejects over-limit overall comments", async () => {
-    fs.writeFileSync(path.join(projectDir, "draft.md"), "# Draft\n");
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-    });
-
-    const response = await request(app)
-      .post("/api/review-events")
-      .send({
-        projectPath: projectDir,
-        path: "draft.md",
-        overallComment: "x".repeat(4001),
-      });
-
-    expect(response.status).toBe(400);
-    expect(response.body).toEqual({
-      error: "overallComment must be 4000 characters or fewer",
-    });
-  });
-
-  it("rejects review events without a projectPath", async () => {
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-    });
-
-    const response = await request(app)
-      .post("/api/review-events")
-      .send({ path: "draft.md" });
-
-    expect(response.status).toBe(400);
-    expect(response.body).toEqual({ error: "projectPath is required" });
-  });
-
-  it("rejects review events outside the project", async () => {
-    const outsideFile = path.join(homeDir, "outside.md");
-    fs.writeFileSync(outsideFile, "# Outside\n");
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-    });
-
-    const response = await request(app)
-      .post("/api/review-events")
-      .send({ projectPath: projectDir, path: "../outside.md" });
-
-    expect(response.status).toBe(404);
-    expect(response.body).toEqual({ error: "Markdown file not found" });
-  });
-
-  it("returns retained review events to watchers", async () => {
-    fs.writeFileSync(path.join(projectDir, "draft.md"), "# Draft\n");
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-    });
-
-    const emitted = await request(app)
-      .post("/api/review-events")
-      .send({ projectPath: projectDir, path: "draft.md" });
-    const watchResponse = await request(app)
-      .post("/api/review-events/watch")
-      .send({
-        projectPath: projectDir,
-        path: "draft.md",
-        fromNow: false,
-        timeoutSeconds: 1,
-        batchWindowSeconds: 0,
-      });
-
-    expect(emitted.body.delivered).toBe(false);
-    expect(watchResponse.status).toBe(200);
-    expect(watchResponse.body).toMatchObject({
-      timedOut: false,
-      events: [
-        {
-          type: "review.completed",
-          documentPath: path.join(projectDir, "draft.md"),
-          relativePath: "draft.md",
-        },
-      ],
-    });
-  });
-
-  it("reports active review watchers for a markdown file", async () => {
-    fs.writeFileSync(path.join(projectDir, "draft.md"), "# Draft\n");
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-    });
-
-    const waiting = request(app).post("/api/review-events/watch").send({
-      projectPath: projectDir,
-      path: "draft.md",
-      timeoutSeconds: 1,
-      batchWindowSeconds: 0,
-    });
-    const waitingPromise = waiting.then((response) => response);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    const statusResponse = await request(app)
-      .get("/api/review-events/status")
-      .query({ projectPath: projectDir, path: "draft.md" });
-
-    expect(statusResponse.status).toBe(200);
-    expect(statusResponse.body).toMatchObject({
-      watching: true,
-      watcherCount: 1,
-      documentPath: path.join(projectDir, "draft.md"),
-    });
-
-    await request(app)
-      .post("/api/review-events")
-      .send({ projectPath: projectDir, path: "draft.md" });
-    await waitingPromise;
-  });
-
   it("rejects page ids that resolve outside the project directory", async () => {
     const outsideName = `${path.basename(projectDir)}-secret`;
     const outsideFilePath = path.join(
@@ -530,6 +438,7 @@ describe("createApp", () => {
       homeDir,
       staticDirPath: projectDir,
       port: 4312,
+      publicUrl: null,
     });
 
     const response = await request(app).get("/api/status");
@@ -537,6 +446,8 @@ describe("createApp", () => {
     expect(response.status).toBe(200);
     expect(response.body).toEqual({
       backend: "local-files",
+      instanceId: expect.any(String),
+      publicUrl: null,
       pid: process.pid,
       port: 4312,
       serverRoot,
@@ -544,8 +455,8 @@ describe("createApp", () => {
       capabilities: {
         projectPathRequired: true,
         fileSystemBrowsing: true,
-        remoteDocuments: true,
-        remoteDocumentTokenRequired: false,
+        fileComparisons: true,
+        remoteDocuments: false,
       },
     });
     expect(response.body).not.toHaveProperty("projectDir");
@@ -690,24 +601,6 @@ describe("createApp", () => {
     expect(fs.statSync(createdDir).isDirectory()).toBe(true);
   });
 
-  it("reports an undelivered open request when no matching window is listening", async () => {
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-      port: 4312,
-    });
-
-    const response = await request(app)
-      .post("/api/open-request")
-      .send({
-        path: path.join(projectDir, "draft.md"),
-        url: "http://localhost:4312/?path=/tmp/draft.md",
-      });
-
-    expect(response.status).toBe(200);
-    expect(response.body).toEqual({ delivered: false });
-  });
-
   it("serves local files and stores uploaded assets inside the project", async () => {
     fs.writeFileSync(path.join(projectDir, "image.txt"), "asset text\n");
 
@@ -746,307 +639,20 @@ describe("createApp", () => {
     ).toBe("png bytes");
   });
 
-  it("advertises remote-document support in the status capabilities", async () => {
+  it("serves uploaded asset previews from the hidden assets directory", async () => {
     const { app } = createApp({ homeDir, staticDirPath: projectDir });
-    const response = await request(app).get("/api/status");
-    expect(response.status).toBe(200);
-    expect(response.body.capabilities).toMatchObject({
-      remoteDocuments: true,
-    });
-  });
-
-  it("registers a remote document session and returns it on GET", async () => {
-    const { app } = createApp({ homeDir, staticDirPath: projectDir });
-    const sessionId = "session-1";
-
-    const register = await request(app).post("/api/remote-document").send({
-      sessionId,
-      originPath: "/work/draft.md",
-      content: "# hello\n",
-    });
-
-    expect(register.status).toBe(201);
-    expect(register.body).toMatchObject({
-      id: sessionId,
-      version: expect.any(String),
-      viewerUrl: expect.stringContaining(`/?session=${sessionId}`),
-    });
-
-    const fetchResponse = await request(app).get(
-      `/api/remote-document/${sessionId}`,
-    );
-    expect(fetchResponse.status).toBe(200);
-    expect(fetchResponse.body).toMatchObject({
-      id: sessionId,
-      originPath: "/work/draft.md",
-      content: "# hello\n",
-      version: register.body.version,
-    });
-  });
-
-  it("rejects remote-document register without required fields", async () => {
-    const { app } = createApp({ homeDir, staticDirPath: projectDir });
-    const response = await request(app)
-      .post("/api/remote-document")
-      .send({ sessionId: "x" });
-    expect(response.status).toBe(400);
-  });
-
-  it("rejects a remote-document register with a duplicate session id", async () => {
-    const { app } = createApp({ homeDir, staticDirPath: projectDir });
-    await request(app).post("/api/remote-document").send({
-      sessionId: "dup",
-      originPath: "/a.md",
-      content: "a",
-    });
-
-    const second = await request(app).post("/api/remote-document").send({
-      sessionId: "dup",
-      originPath: "/b.md",
-      content: "b",
-    });
-    expect(second.status).toBe(409);
-  });
-
-  it("returns 404 for unknown remote document sessions", async () => {
-    const { app } = createApp({ homeDir, staticDirPath: projectDir });
-    const get = await request(app).get("/api/remote-document/missing");
-    expect(get.status).toBe(404);
-
-    const put = await request(app)
-      .put("/api/remote-document/missing")
-      .send({ content: "x" });
-    expect(put.status).toBe(404);
-  });
-
-  it("requires a bearer token on remote-document JSON routes when a token is configured", async () => {
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-      remoteDocumentToken: "secret-token",
-    });
-
-    const noToken = await request(app).post("/api/remote-document").send({
-      sessionId: "auth-1",
-      originPath: "/work/a.md",
-      content: "x",
-    });
-    expect(noToken.status).toBe(401);
-
-    const wrongToken = await request(app)
-      .post("/api/remote-document")
-      .set("Authorization", "Bearer wrong-token")
+    const bytes = Buffer.from("uploaded image bytes");
+    const uploaded = await request(app)
+      .post("/api/assets")
       .send({
-        sessionId: "auth-1",
-        originPath: "/work/a.md",
-        content: "x",
+        projectPath: projectDir,
+        filename: "Preview.png",
+        mimeType: "image/png",
+        dataBase64: bytes.toString("base64"),
       });
-    expect(wrongToken.status).toBe(401);
-
-    const queryToken = await request(app)
-      .post("/api/remote-document")
-      .query({ token: "secret-token" })
-      .send({
-        sessionId: "auth-1",
-        originPath: "/work/a.md",
-        content: "x",
-      });
-    expect(queryToken.status).toBe(401);
-
-    const ok = await request(app)
-      .post("/api/remote-document")
-      .set("Authorization", "Bearer secret-token")
-      .send({
-        sessionId: "auth-1",
-        originPath: "/work/a.md",
-        content: "x",
-      });
-    expect(ok.status).toBe(201);
-
-    const getWithQueryToken = await request(app)
-      .get("/api/remote-document/auth-1")
-      .query({ token: "secret-token" });
-    expect(getWithQueryToken.status).toBe(401);
-
-    const getWithHeader = await request(app)
-      .get("/api/remote-document/auth-1")
-      .set("Authorization", "Bearer secret-token");
-    expect(getWithHeader.status).toBe(200);
-
-    const putWithQueryToken = await request(app)
-      .put("/api/remote-document/auth-1")
-      .query({ token: "secret-token" })
-      .send({ content: "mutated" });
-    expect(putWithQueryToken.status).toBe(401);
-
-    const unchanged = await request(app)
-      .get("/api/remote-document/auth-1")
-      .set("Authorization", "Bearer secret-token");
-    expect(unchanged.body.content).toBe("x");
-  });
-
-  it("accepts ?token= query for the SSE endpoint when a token is configured", async () => {
-    const { app } = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-      remoteDocumentToken: "secret-token",
-    });
-
-    await request(app)
-      .post("/api/remote-document")
-      .set("Authorization", "Bearer secret-token")
-      .send({ sessionId: "sse-auth", originPath: "/a.md", content: "x" });
-
-    const server = app.listen(0);
-    try {
-      const port = (server.address() as AddressInfo).port;
-
-      const noToken = await fetch(
-        `http://127.0.0.1:${port}/api/remote-document/sse-auth/events?role=viewer`,
-      );
-      expect(noToken.status).toBe(401);
-
-      const queryToken = await fetch(
-        `http://127.0.0.1:${port}/api/remote-document/sse-auth/events?role=viewer&token=secret-token`,
-      );
-      expect(queryToken.status).toBe(200);
-      await queryToken.body?.cancel();
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-
-  it("advertises whether a remote-document token is required in /api/status", async () => {
-    const noTokenApp = createApp({ homeDir, staticDirPath: projectDir });
-    const noTokenStatus = await request(noTokenApp.app).get("/api/status");
-    expect(noTokenStatus.body.capabilities.remoteDocumentTokenRequired).toBe(
-      false,
-    );
-
-    const tokenApp = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-      remoteDocumentToken: "secret-token",
-    });
-    const tokenStatus = await request(tokenApp.app).get("/api/status");
-    expect(tokenStatus.body.capabilities.remoteDocumentTokenRequired).toBe(
-      true,
-    );
-  });
-
-  it("returns 503 when PUT lands with no active CLI session listener", async () => {
-    // The browser's save is meaningless if no CLI is connected to receive it
-    // and write to disk. Surfacing 503 (instead of silently 200-ing) prevents
-    // the browser from believing a save succeeded that never reached disk.
-    const { app } = createApp({ homeDir, staticDirPath: projectDir });
-    await request(app).post("/api/remote-document").send({
-      sessionId: "s2",
-      originPath: "/draft.md",
-      content: "v1",
-    });
-
-    const update = await request(app).put("/api/remote-document/s2").send({
-      content: "v2",
-    });
-
-    expect(update.status).toBe(503);
-
-    // The session content stays on the bumped version so a reconnect-then-fetch
-    // sees the saved bytes, but the browser knows the round-trip to disk failed.
-    const fetched = await request(app).get("/api/remote-document/s2");
-    expect(fetched.body.content).toBe("v2");
-  });
-
-  it("returns 409 with current state when expectedVersion is stale", async () => {
-    const { app } = createApp({ homeDir, staticDirPath: projectDir });
-    const register = await request(app).post("/api/remote-document").send({
-      sessionId: "s3",
-      originPath: "/a.md",
-      content: "v1",
-    });
-
-    // First PUT bumps the version to "v2" (returns 503 because no SSE listener,
-    // but the in-memory content and version are still updated).
-    await request(app).put("/api/remote-document/s3").send({
-      content: "v2",
-      expectedVersion: register.body.version,
-    });
-
-    const conflict = await request(app).put("/api/remote-document/s3").send({
-      content: "v-bad",
-      expectedVersion: register.body.version,
-    });
-
-    expect(conflict.status).toBe(409);
-    expect(conflict.body.current).toMatchObject({
-      id: "s3",
-      content: "v2",
-    });
-  });
-
-  it("returns 404 when opening SSE for an unknown session", async () => {
-    const { app } = createApp({ homeDir, staticDirPath: projectDir });
-    const response = await request(app).get("/api/remote-document/nope/events");
-    expect(response.status).toBe(404);
-  });
-
-  it("delivers a save event over SSE when the session content is updated", async () => {
-    const { app } = createApp({ homeDir, staticDirPath: projectDir });
-    const server = app.listen(0);
-    try {
-      const port = (server.address() as AddressInfo).port;
-      const sessionId = "sse-delivers";
-
-      const register = await fetch(
-        `http://127.0.0.1:${port}/api/remote-document`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            sessionId,
-            originPath: "/draft.md",
-            content: "before",
-          }),
-        },
-      );
-      expect(register.status).toBe(201);
-
-      const events = await fetch(
-        `http://127.0.0.1:${port}/api/remote-document/${sessionId}/events`,
-      );
-      expect(events.status).toBe(200);
-      const reader = events.body?.getReader();
-      if (!reader) throw new Error("Expected SSE body");
-
-      const decoder = new TextDecoder();
-      const readChunk = async () => {
-        const { value, done } = await reader.read();
-        if (done) return "";
-        return decoder.decode(value);
-      };
-
-      const connected = await readChunk();
-      expect(connected).toContain("event: connected");
-
-      const update = await fetch(
-        `http://127.0.0.1:${port}/api/remote-document/${sessionId}`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: "after" }),
-        },
-      );
-      expect(update.status).toBe(200);
-
-      let saveChunk = "";
-      while (!saveChunk.includes("event: save")) {
-        saveChunk += await readChunk();
-      }
-      expect(saveChunk).toContain('"content":"after"');
-
-      reader.cancel();
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+    expect(uploaded.status).toBe(201);
+    const preview = await request(app).get(uploaded.body.previewUrl);
+    expect(preview.status).toBe(200);
+    expect(preview.body).toEqual(bytes);
   });
 });

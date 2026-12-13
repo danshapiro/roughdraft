@@ -1,11 +1,43 @@
-import type { JSONContent } from "@tiptap/core";
-import type { Mark as ProseMirrorMark } from "@tiptap/pm/model";
-import { TextSelection } from "@tiptap/pm/state";
+import { reviewHistoryProposalIds } from "@roughdraft/rfm";
+import { Extension, type JSONContent } from "@tiptap/core";
+import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history";
+import type {
+  Mark as ProseMirrorMark,
+  Node as ProseMirrorNode,
+} from "@tiptap/pm/model";
+import {
+  EditorState,
+  Plugin,
+  PluginKey,
+  TextSelection,
+  type Transaction,
+} from "@tiptap/pm/state";
+import { Mapping } from "@tiptap/pm/transform";
+import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Editor } from "@tiptap/react";
 import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-
+import {
+  memo,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { buildLocationForLinkedMarkdownDocument } from "./app-navigation";
 import { CommentEditorList } from "./CommentEditorList";
+import type { ReviewedChange } from "./comparison-types";
+import { Button } from "./components/ui/button";
+import {
+  beginNativeComposition,
+  cancelCompositionTimer,
+  finishNativeComposition,
+  type NativeCompositionSession,
+  scheduleCompositionFinish,
+} from "./composition-suggestions";
+import type { ControlledDocumentReview } from "./controlled-review";
 import {
   type CriticChangeAttrs,
   type CriticComment,
@@ -16,23 +48,112 @@ import {
   editorStateToCriticMarkdown,
   getCommentDescendantIds,
 } from "./critic-markup";
+import { MarkdownCodeEditor } from "./DeferredMarkdownCodeEditor";
 import {
   type CriticChangeRailItem,
   DocumentReviewRail,
 } from "./DocumentReviewRail";
-import { getPreferredCommentId, parseCommentIds } from "./document-comments";
+import {
+  getPreferredCommentId,
+  getRootThreadIdForCommentId,
+  parseCommentIds,
+} from "./document-comments";
 import { EditorContextMenu } from "./EditorContextMenu";
 import {
   commentHighlightPluginKey,
   createEditorExtensions,
   criticChangeHighlightPluginKey,
-  SUGGESTED_PARAGRAPH_SENTINEL,
+  explicitReviewEdit,
+  markdownPreviewUrlsKey,
+  markdownPreviewUrlsPlugin,
+  readCriticBlockChange,
 } from "./editor-extensions";
+import { LinkAffordances } from "./LinkAffordances";
 import { cn } from "./lib/utils";
-import { MarkdownCodeEditor } from "./MarkdownCodeEditor";
-import { buildLocationForLinkedMarkdownDocument } from "./app-navigation";
-import { toHtml } from "./markdown";
+import { splitYamlDocumentMetadata, toHtml } from "./markdown";
+import { markdownSourceGuard } from "./markdown-source-guard";
+import { pendingProposalMark } from "./pending-proposal-mark";
+import { resolveSuggestionsSource } from "./resolve-suggestion";
+import {
+  applySuggestionDecisions,
+  type ReviewDecision,
+  reviewShortcut,
+} from "./review-decisions";
+import {
+  collectSelectedReviewChangeIds,
+  findChangeIdFromElement,
+} from "./review-selection";
+import {
+  cleanRevisionNode,
+  cleanSourceFromNode,
+  projectCleanRevisionNode,
+} from "./revision-clean-cache";
+import {
+  createReviewedChangesPlugin,
+  hydrateReviewedChanges,
+  mapRemoteReviewedChanges,
+  reviewedChanges,
+} from "./revision-history";
+import {
+  createReviewIdentityPlugin,
+  remapReviewIdentity,
+  reviewIdentityGeneration,
+} from "./revision-identity";
+import {
+  createSourceSpellingPreserver,
+  editableMarkdownOptions,
+  sameRevisionMarkup,
+} from "./revision-markdown";
+import { measureRevision } from "./revision-performance";
+import {
+  capturePrivateCommentAnchor,
+  resolvePrivateCommentAnchor,
+} from "./revision-private-anchors";
+import { publicRevisionNode } from "./revision-private-comments";
+import { suggestionPositions } from "./revision-projection";
+import {
+  documentProposalIdentities,
+  literalFrontmatterReviewIds,
+} from "./revision-proposal-identities";
+import type { ReferenceChange } from "./revision-reference";
+import { rebaseRemoteMetadata } from "./revision-remote-metadata";
+import {
+  parseRemoteRevision,
+  replaceRevisionContent,
+} from "./revision-remote-source";
+import {
+  outsideComposition,
+  rebaseRemoteTransaction,
+} from "./revision-remote-steps";
+import { serializeRevisionNode } from "./revision-review-cache";
+import {
+  createReviewStatePlugin,
+  reviewDocumentJSON,
+  reviewState,
+  setReviewState,
+} from "./revision-review-state";
+import type { RevisionRemoteAdapter } from "./revision-session";
+import {
+  mergeSourceHistoryComments,
+  RevisionSource,
+  replaceRevisionSource,
+  revisionSourceComments,
+  revisionSourceMetadata,
+  sameSourceContent,
+} from "./revision-source";
+import {
+  createPrivateCommentId,
+  privateReplyTarget,
+  privateRootTarget,
+  type RevisionUiDraftStore,
+} from "./revision-ui-drafts";
 import type { Page, StorageBackend } from "./storage";
+import {
+  graphemeBoundary,
+  type SuggestionCommentParents,
+  structuralSuggestionsKey,
+  structuralSuggestionsPlugin,
+} from "./structural-suggestions";
 import { useCommentAnchorLayout } from "./useCommentAnchorLayout";
 import { useReviewLayoutShiftAnimation } from "./useReviewLayoutShiftAnimation";
 
@@ -90,6 +211,8 @@ interface PageCardEditorSurfaceProps {
   forceResetKey?: string | null;
 }
 
+const WIDE_REVIEW_MEDIA_QUERY = "(min-width: 700px)";
+
 interface RichTextEditorSurfaceProps {
   page: Page;
   activeDocumentPath: string | null;
@@ -97,12 +220,70 @@ interface RichTextEditorSurfaceProps {
   layout: "default" | "embedded-demo";
   focusRequestKey: string | null;
   sourceMarkdown: string;
-  onMarkdownChange: (markdown: string) => void;
+  onMarkdownChange: (markdown: string, origin?: "source") => void;
   interactionMode: DocumentInteractionMode;
   backend: StorageBackend;
   onEditorReady?: (editor: Editor | null) => void;
   onCommentRailPresenceChange?: (hasCommentRailSpace: boolean) => void;
+  reserveReviewColumn?: boolean;
+  controlledReview?: ControlledDocumentReview;
+  beforeNavigate?: () => Promise<boolean>;
+  editableReview?: EditableReviewSurface;
 }
+
+interface EditableReviewSurface {
+  suggestions: CriticChangeRailItem[];
+  disabled?: boolean;
+  activeChangeId?: string | null;
+  activeChangeFocusNonce?: number;
+  onActiveChangeIdChange?: (changeId: string | null) => void;
+  referenceChanges?: readonly ReferenceChange[];
+  pendingChangeIds?: ReadonlySet<string>;
+  orderedChangeIds?: readonly string[];
+  decisions: string[];
+  materializedReferences?: string[];
+  reviewed?: ReviewedChange[];
+  comments: ReadonlyMap<string, CriticComment>;
+  onCommentsChange: (
+    comments: Map<string, CriticComment>,
+    origin?: "document",
+  ) => void;
+  // Return true to handle or defer the action; false uses the native command.
+  onAccept: (changeId: string, applyNative: () => void) => boolean;
+  onReject: (changeId: string, applyNative: () => void) => boolean;
+  onDecideMany?: (changeIds: string[], decision: ReviewDecision) => boolean;
+  onBlockedSuggestionEdit: () => void;
+  markdownFlushRef?: RefObject<(() => void) | null>;
+  sourceUpdateRef?: RefObject<
+    ((markdown: string, previous?: string) => void) | null
+  >;
+  onMarkdownQueued?: () => void;
+  remoteUpdateRef?: RefObject<RevisionRemoteAdapter["apply"] | null>;
+  uiDraftStore?: RevisionUiDraftStore;
+  cleanMarkdown?: string;
+  copyLocked?: boolean;
+}
+
+const ReviewDecisions = Extension.create({
+  name: "reviewDecisions",
+  addGlobalAttributes: () => [
+    {
+      types: ["doc"],
+      attributes: {
+        kept: { default: [], rendered: false },
+        materializedReferences: { default: [], rendered: false },
+        reviewed: { default: [], rendered: false },
+      },
+    },
+  ],
+  addProseMirrorPlugins: () => [
+    createReviewStatePlugin(),
+    createReviewedChangesPlugin(),
+    createReviewIdentityPlugin(() =>
+      window.dispatchEvent(new Event("roughdraft-history-blocked")),
+    ),
+  ],
+});
 
 interface CodeEditorSurfaceProps {
   markdown: string;
@@ -112,12 +293,20 @@ interface CodeEditorSurfaceProps {
   onMarkdownChange: (markdown: string) => void;
 }
 
-export interface DraftSuggestionState {
-  type: "insertion" | "replacement";
-  from: number;
-  to: number;
-  sourceText: string;
-  text: string;
+function rangesOfId(doc: ProseMirrorNode, id: string) {
+  let found = false;
+  doc.descendants((node) => {
+    if (
+      node.attrs.change?.changeId === id ||
+      node.attrs.changeId === id ||
+      node.marks.some(
+        (mark) =>
+          mark.attrs.changeId === id || mark.attrs.commentIds?.includes(id),
+      )
+    )
+      found = true;
+  });
+  return found;
 }
 
 function areCommentIdListsEqual(
@@ -127,6 +316,38 @@ function areCommentIdListsEqual(
   if (!current || !next) return current === next;
   if (current.length !== next.length) return false;
   return current.every((commentId, index) => commentId === next[index]);
+}
+
+function highlightTransaction(editor: Editor) {
+  const { view } = editor;
+  const transaction = editor.state.tr;
+  const selection = view.dom.ownerDocument.getSelection();
+  if (
+    view.composing ||
+    !view.hasFocus() ||
+    !selection?.anchorNode ||
+    !selection.focusNode ||
+    !view.dom.contains(selection.anchorNode) ||
+    !view.dom.contains(selection.focusNode) ||
+    (selection.anchorNode.nodeType !== Node.TEXT_NODE &&
+      selection.focusNode.nodeType !== Node.TEXT_NODE)
+  )
+    return transaction;
+
+  // A click can update the browser caret before ProseMirror receives its
+  // selectionchange event. Redrawing highlights must retain that newer text
+  // selection, rather than restore the previous editor-state selection.
+  const nativeSelection = TextSelection.between(
+    transaction.doc.resolve(
+      view.posAtDOM(selection.anchorNode, selection.anchorOffset),
+    ),
+    transaction.doc.resolve(
+      view.posAtDOM(selection.focusNode, selection.focusOffset),
+    ),
+  );
+  if (!nativeSelection.eq(transaction.selection))
+    transaction.setSelection(nativeSelection);
+  return transaction;
 }
 
 function getSelectionCommentIds(editor: Editor | null): string[] {
@@ -258,6 +479,41 @@ function findCommentRange(editor: Editor | null, commentId: string) {
   return { from, to };
 }
 
+function replacementCommentMark(
+  doc: ProseMirrorNode,
+  from: number,
+  to: number,
+) {
+  if (from === to) return null;
+  const markType = doc.type.schema.marks.commentRef;
+  if (!markType) return null;
+  const ids = new Set<string>();
+  doc.nodesBetween(from, to, (node) => {
+    const mark = markType.isInSet(node.marks);
+    for (const id of mark?.attrs.commentIds ?? []) ids.add(id);
+  });
+  return ids.size ? markType.create({ commentIds: [...ids] }) : null;
+}
+
+function needsBlockSuggestion(
+  state: EditorState,
+  from = state.selection.from,
+  to = state.selection.to,
+) {
+  const $from = state.doc.resolve(from);
+  if (
+    !(state.selection instanceof TextSelection) ||
+    $from.parent.type.name === "codeBlock" ||
+    !$from.sameParent(state.doc.resolve(to))
+  )
+    return true;
+  let hasAtom = false;
+  state.doc.nodesBetween(from, to, (node) => {
+    if (node.isInline && !node.isText) hasAtom = true;
+  });
+  return hasAtom;
+}
+
 function findCommentAnchorElement(editor: Editor | null, commentId: string) {
   if (!editor) return null;
 
@@ -272,30 +528,19 @@ function findCommentAnchorElement(editor: Editor | null, commentId: string) {
   );
 }
 
-function getAnchorCommentIds(
-  editor: Editor | null,
-  commentId: string,
-): string[] {
-  const anchorElement = findCommentAnchorElement(editor, commentId);
-  if (!anchorElement) return [];
-  return parseCommentIds(anchorElement.dataset.commentIds);
-}
-
 function addCommentIdsToAnchor(
   editor: Editor | null,
   anchorCommentId: string,
   commentIdsToAdd: string[],
+  separateHistory = false,
 ): string[] | null {
   if (!editor) return null;
 
   const commentMarkType = editor.state.schema.marks.commentRef;
-  const anchorCommentIds = getAnchorCommentIds(editor, anchorCommentId);
-  const nextCommentIds = [
-    ...new Set([...anchorCommentIds, ...commentIdsToAdd]),
-  ];
-  if (!commentMarkType || anchorCommentIds.length === 0) return null;
+  if (!commentMarkType) return null;
 
   let found = false;
+  const anchorCommentIds = new Set<string>();
   const tr = editor.state.tr;
 
   editor.state.doc.descendants((node, pos) => {
@@ -311,6 +556,10 @@ function addCommentIdsToAnchor(
     if (!mark) return;
 
     found = true;
+    const nextCommentIds = [
+      ...new Set([...mark.attrs.commentIds, ...commentIdsToAdd]),
+    ];
+    for (const id of nextCommentIds) anchorCommentIds.add(id);
 
     const from = pos;
     const to = pos + node.nodeSize;
@@ -324,27 +573,34 @@ function addCommentIdsToAnchor(
 
   if (!found) return null;
 
-  editor.view.dispatch(tr);
-  return nextCommentIds;
+  editor.view.dispatch(
+    separateHistory ? tr.setMeta("addToHistory", false) : tr,
+  );
+  return [...anchorCommentIds];
 }
 
 function getDocumentCriticChanges(
   editor: Editor,
 ): Array<Pick<CriticChangeAttrs, "changeId">> {
-  const changes = new Map<string, Pick<CriticChangeAttrs, "changeId">>();
+  return documentProposalIdentities(editor.state.doc, true);
+}
 
-  editor.state.doc.descendants((node) => {
-    if (!node.isText) return;
-
-    for (const mark of node.marks) {
-      if (mark.type.name !== "criticChange") continue;
-      if (typeof mark.attrs.changeId !== "string") continue;
-
-      changes.set(mark.attrs.changeId, { changeId: mark.attrs.changeId });
-    }
-  });
-
-  return [...changes.values()];
+function suggestionText(
+  state: EditorState,
+  text: string,
+  reviewMark: ProseMirrorMark,
+  from: number,
+  to: number,
+) {
+  const $from = state.doc.resolve(from);
+  const inherited =
+    state.storedMarks ??
+    (from === to ? $from.marks() : $from.marksAcross(state.doc.resolve(to))) ??
+    [];
+  let marks = state.schema.marks.criticChange.removeFromSet(inherited);
+  const comment = replacementCommentMark(state.doc, from, to);
+  if (comment) marks = comment.addToSet(marks);
+  return state.schema.text(text, reviewMark.addToSet(marks));
 }
 
 function getReusableSuggestionInputMark(
@@ -393,10 +649,14 @@ function getReusableSuggestionDeletionMark(
 function getDocumentCriticChangeRailItems(
   editor: Editor | null,
   comments: ReadonlyMap<string, CriticComment>,
+  suppliedSuggestions?: CriticChangeRailItem[],
+  mergeNative = false,
 ): CriticChangeRailItem[] {
   if (!editor) return [];
 
-  const changes = new Map<string, CriticChangeRailItem>();
+  const changes = new Map<string, CriticChangeRailItem>(
+    suppliedSuggestions?.map((item) => [item.changeId, { ...item }]),
+  );
   const anchors = new Map<
     string,
     {
@@ -413,12 +673,14 @@ function getDocumentCriticChangeRailItems(
   }
 
   const changeElements = editorElement.querySelectorAll<HTMLElement>(
-    ".critic-change[data-critic-change-id]",
+    ".critic-change[data-critic-change-id], .critic-change-block[data-critic-block]",
   );
   const editorRect = editorElement.getBoundingClientRect();
 
   for (const element of changeElements) {
-    const changeId = element.dataset.criticChangeId;
+    const changeId =
+      element.dataset.criticChangeId ??
+      readCriticBlockChange(element)?.changeId;
     if (!changeId) continue;
 
     const rect = element.getBoundingClientRect();
@@ -438,16 +700,23 @@ function getDocumentCriticChangeRailItems(
   }
 
   editor.state.doc.descendants((node) => {
-    if (!node.isText || !node.text) return;
-
+    if (suppliedSuggestions && !mergeNative) return false;
+    const blockChange =
+      node.type.name === "criticChangeBlock"
+        ? (node.attrs.change as CriticChangeAttrs)
+        : null;
+    if (!blockChange && (!node.isText || !node.text)) return;
     const changeMark = node.marks.find(
       (mark) =>
         mark.type.name === "criticChange" &&
         typeof mark.attrs.changeId === "string",
     );
-    if (!changeMark) return;
-
-    const change = changeMark.attrs as CriticChangeAttrs;
+    const change =
+      blockChange ?? (changeMark?.attrs as CriticChangeAttrs | undefined);
+    if (!change) return;
+    const text = blockChange
+      ? node.textBetween(0, node.content.size, "\n")
+      : node.text;
     const changeId = change.changeId;
     const kind =
       change.kind === "substitution-new" ? "substitution-old" : change.kind;
@@ -471,9 +740,9 @@ function getDocumentCriticChangeRailItems(
     existing.kind = kind;
 
     if (change.kind === "addition" || change.kind === "substitution-new") {
-      existing.newText += node.text;
+      existing.newText += text;
     } else {
-      existing.oldText += node.text;
+      existing.oldText += text;
     }
 
     for (const mark of node.marks) {
@@ -485,12 +754,22 @@ function getDocumentCriticChangeRailItems(
       ];
     }
 
+    if (blockChange)
+      existing.commentIds = [
+        ...new Set([...existing.commentIds, ...(node.attrs.commentIds ?? [])]),
+      ];
     changes.set(changeId, existing);
+    if (blockChange) return false;
   });
 
   for (const change of changes.values()) {
+    Object.assign(change, anchors.get(change.changeId));
     const rootCommentIds = [...comments.values()]
-      .filter((comment) => comment.parentCommentId === change.changeId)
+      .filter((comment) =>
+        [change.changeId, ...(change.sourceChangeIds ?? [])].includes(
+          comment.parentCommentId ?? "",
+        ),
+      )
       .map((comment) => comment.id);
     const descendantIds = rootCommentIds.flatMap((commentId) =>
       getCommentDescendantIds(commentId, comments),
@@ -534,6 +813,7 @@ function addCommentIdsToCriticChange(
   editor: Editor | null,
   changeId: string,
   commentIdsToAdd: string[],
+  separateHistory = false,
 ) {
   if (!editor) return false;
 
@@ -577,7 +857,9 @@ function addCommentIdsToCriticChange(
 
   if (!found) return false;
 
-  editor.view.dispatch(tr);
+  editor.view.dispatch(
+    separateHistory ? tr.setMeta("addToHistory", false) : tr,
+  );
   return true;
 }
 
@@ -585,11 +867,13 @@ export function shouldDismissCommentThread(target: EventTarget | null) {
   if (!(target instanceof Element)) return true;
 
   return !target.closest(
-    '[data-comment-thread-container="true"], [data-suggestion-thread-container="true"], .comment-anchor[data-comment-ids], .critic-change[data-critic-change-id]',
+    '[data-comment-thread-container="true"], [data-suggestion-thread-container="true"], .comment-anchor[data-comment-ids], .critic-change[data-critic-change-id], [data-critic-block], [data-review-bar="true"]',
   );
 }
 
-const RichTextEditorSurface = memo(function RichTextEditorSurface({
+const controlledReviewHighlightKey = new PluginKey("controlledReviewHighlight");
+
+export const RichTextEditorSurface = memo(function RichTextEditorSurface({
   page,
   activeDocumentPath,
   selected,
@@ -601,12 +885,50 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   backend,
   onEditorReady,
   onCommentRailPresenceChange,
+  reserveReviewColumn,
+  controlledReview,
+  beforeNavigate,
+  editableReview,
 }: RichTextEditorSurfaceProps) {
   const editorRef = useRef<Editor | null>(null);
+  const controlledReviewRef = useRef(controlledReview);
+  const lastControlledDocumentRef = useRef<{
+    editor: Editor;
+    doc: ProseMirrorNode;
+  } | null>(null);
+  controlledReviewRef.current = controlledReview;
+  const isControlled = Boolean(controlledReview);
+  const editableReviewRef = useRef(editableReview);
+  editableReviewRef.current = editableReview;
+  const isEditableReview = Boolean(editableReview);
+  const hoveredChangeIdRef = useRef<string | null>(null);
+  const hoveredCommentIdRef = useRef<string | null>(null);
+  const [isWideReview, setIsWideReview] = useState(() =>
+    typeof window.matchMedia === "function"
+      ? window.matchMedia(WIDE_REVIEW_MEDIA_QUERY).matches
+      : true,
+  );
+  useEffect(() => {
+    if (
+      (!isControlled && !isEditableReview) ||
+      typeof window.matchMedia !== "function"
+    )
+      return;
+    const query = window.matchMedia(WIDE_REVIEW_MEDIA_QUERY);
+    const update = () => setIsWideReview(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, [isControlled, isEditableReview]);
   const criticChangeFrameRef = useRef<number | null>(null);
   const interactionModeRef = useRef<DocumentInteractionMode>(interactionMode);
   const commentsRef = useRef<Map<string, CriticComment>>(new Map());
   const suppressNextMarkdownUpdateRef = useRef(false);
+  const resolvingSuggestionRef = useRef(false);
+  const currentMarkdownRef = useRef(sourceMarkdown);
+  const sourceDocSnapshots = useRef(new Map<string, ProseMirrorNode>());
+  const markdownTimer = useRef<number | null>(null);
+  const compositionSessionRef = useRef<NativeCompositionSession | null>(null);
   const lastFocusRequestKeyRef = useRef<string | null>(null);
   const selectedCommentIdRef = useRef<string | null>(null);
   const selectedChangeIdRef = useRef<string | null>(null);
@@ -619,8 +941,6 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   const [criticChanges, setCriticChanges] = useState<CriticChangeRailItem[]>(
     [],
   );
-  const [draftSuggestion, setDraftSuggestion] =
-    useState<DraftSuggestionState | null>(null);
   const [pendingFocusCommentId, setPendingFocusCommentId] = useState<
     string | null
   >(null);
@@ -636,23 +956,83 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
         projectPath: backend.info.projectPath,
         currentDocumentPath: activeDocumentPath,
         href: path,
+        unified: isEditableReview,
       }),
-    [activeDocumentPath, backend],
+    [activeDocumentPath, backend, isEditableReview],
   );
+  const previewResolversRef = useRef({ resolveFileUrl, resolveLinkUrl });
+  previewResolversRef.current = { resolveFileUrl, resolveLinkUrl };
 
   const parsedContent = useMemo(
     () =>
-      criticMarkdownToEditorState(sourceMarkdown, {
-        resolveFileUrl,
-        resolveLinkUrl,
-      }),
-    [resolveFileUrl, resolveLinkUrl, sourceMarkdown],
+      measureRevision("page-content-parse", () =>
+        criticMarkdownToEditorState(
+          sourceMarkdown,
+          isEditableReview
+            ? editableMarkdownOptions
+            : { resolveFileUrl, resolveLinkUrl },
+        ),
+      ),
+    [isEditableReview, resolveFileUrl, resolveLinkUrl, sourceMarkdown],
   );
-  const [comments, setComments] = useState<Map<string, CriticComment>>(
-    () => parsedContent.comments,
+  const [localComments, setComments] = useState<Map<string, CriticComment>>(
+    () =>
+      controlledReview?.comments ??
+      (editableReview
+        ? new Map(editableReview.comments)
+        : parsedContent.comments),
   );
+  // The controlled map and a newly selected reply arrive in the same render.
+  // Reading a delayed local copy would clear that reply as "missing" and
+  // collapse its native feedback thread before the editor can receive focus.
+  const comments = controlledReview?.comments ?? localComments;
+  const suppliedSuggestions = controlledReview?.suggestions;
+  const reviewSuggestions = useMemo(() => {
+    if (isEditableReview) {
+      return criticChanges.map((suggestion) => {
+        const rootIds = [...comments.values()]
+          .filter((comment) =>
+            [
+              suggestion.changeId,
+              ...(suggestion.sourceChangeIds ?? []),
+            ].includes(comment.parentCommentId ?? ""),
+          )
+          .map((comment) => comment.id);
+        return {
+          ...suggestion,
+          commentIds: [
+            ...new Set([
+              ...suggestion.commentIds.filter((id) => comments.has(id)),
+              ...rootIds,
+              ...rootIds.flatMap((id) => getCommentDescendantIds(id, comments)),
+            ]),
+          ],
+        };
+      });
+    }
+    if (!suppliedSuggestions) return criticChanges;
+    const measured = new Map(
+      criticChanges.map((change) => [change.changeId, change]),
+    );
+    // Membership and comments must follow the model immediately. Only visual
+    // coordinates can lag a frame; moving a new reply between lists loses its
+    // native draft editor after it has already received focus.
+    return suppliedSuggestions.map((suggestion) => {
+      const anchor = measured.get(suggestion.changeId);
+      return anchor
+        ? {
+            ...suggestion,
+            anchorTop: anchor.anchorTop,
+            anchorBottom: anchor.anchorBottom,
+          }
+        : suggestion;
+    });
+  }, [suppliedSuggestions, criticChanges, isEditableReview, comments]);
+  const reviewSuggestionsRef = useRef(reviewSuggestions);
+  reviewSuggestionsRef.current = reviewSuggestions;
   const frontmatterRef = useRef<string | null>(parsedContent.frontmatter);
   const endmatterRef = useRef<string | null>(parsedContent.endmatter);
+  const sourceCommentsRef = useRef<Map<string, CriticComment> | null>(null);
 
   useEffect(() => {
     commentsRef.current = comments;
@@ -662,36 +1042,169 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     interactionModeRef.current = interactionMode;
   }, [interactionMode]);
 
+  const hasReviewRail = comments.size > 0 || reviewSuggestions.length > 0;
   useEffect(() => {
-    onCommentRailPresenceChange?.(
-      comments.size > 0 || criticChanges.length > 0,
-    );
-  }, [comments.size, criticChanges.length, onCommentRailPresenceChange]);
+    onCommentRailPresenceChange?.(hasReviewRail);
+  }, [hasReviewRail, onCommentRailPresenceChange]);
+
+  const refreshCriticChanges = useCallback(() => {
+    if (criticChangeFrameRef.current !== null || markdownTimer.current !== null)
+      return;
+    criticChangeFrameRef.current = requestAnimationFrame(() => {
+      criticChangeFrameRef.current = null;
+      if (markdownTimer.current !== null) return;
+      setCriticChanges(
+        measureRevision("rail-layout", () =>
+          getDocumentCriticChangeRailItems(
+            editorRef.current,
+            commentsRef.current,
+            controlledReviewRef.current?.suggestions ??
+              editableReviewRef.current?.suggestions,
+            Boolean(editableReviewRef.current),
+          ),
+        ),
+      );
+    });
+  }, []);
 
   const emitMarkdownChange = useCallback(
     (doc?: JSONContent, nextComments?: Map<string, CriticComment>) => {
+      if (controlledReviewRef.current || compositionSessionRef.current) return;
+      if (markdownTimer.current !== null) {
+        window.clearTimeout(markdownTimer.current);
+        markdownTimer.current = null;
+      }
       const currentEditor = editorRef.current;
-      const currentDoc = doc ?? currentEditor?.getJSON();
-      if (!currentDoc) return;
+      if (!doc && !currentEditor) return;
 
-      onMarkdownChange(
-        editorStateToCriticMarkdown(
-          currentDoc,
-          nextComments ?? commentsRef.current,
-          {
-            frontmatter: frontmatterRef.current,
-            endmatter: endmatterRef.current,
-          },
-        ),
+      const sourceMetadata = currentEditor
+        ? revisionSourceMetadata(currentEditor.state.doc)
+        : null;
+      const serializationOptions = {
+        frontmatter: sourceMetadata
+          ? sourceMetadata.frontmatter
+          : frontmatterRef.current,
+        endmatter: sourceMetadata
+          ? sourceMetadata.endmatter
+          : endmatterRef.current,
+      };
+      const nextMarkdown = measureRevision("review-serialize", () =>
+        currentEditor
+          ? serializeRevisionNode(
+              currentEditor.state.doc,
+              nextComments ?? commentsRef.current,
+              serializationOptions,
+              editableReviewRef.current?.uiDraftStore?.privateCommentIds(
+                nextComments ?? commentsRef.current,
+              ),
+            )
+          : editorStateToCriticMarkdown(
+              doc ?? { type: "doc", content: [] },
+              nextComments ?? commentsRef.current,
+              serializationOptions,
+            ),
       );
+      currentMarkdownRef.current = nextMarkdown;
+      // Serializing a native edit does not change the editor document. Keep
+      // its snapshot here; an actual source edit installs the exact baseline
+      // in sourceUpdateRef so source Undo still restores the original spelling.
+      if (currentEditor) {
+        sourceDocSnapshots.current.set(
+          nextMarkdown,
+          publicRevisionNode(
+            currentEditor.state.doc,
+            editableReviewRef.current?.uiDraftStore?.privateCommentIds(
+              nextComments ?? commentsRef.current,
+            ),
+          ),
+        );
+        while (sourceDocSnapshots.current.size > 16)
+          sourceDocSnapshots.current.delete(
+            sourceDocSnapshots.current.keys().next().value as string,
+          );
+      }
+      onMarkdownChange(nextMarkdown);
     },
     [onMarkdownChange],
   );
 
+  const compositionFinished = useCallback(
+    (session: NativeCompositionSession) => {
+      if (compositionSessionRef.current !== session) return;
+      compositionSessionRef.current = null;
+      emitMarkdownChange();
+      refreshCriticChanges();
+    },
+    [emitMarkdownChange, refreshCriticChanges],
+  );
+
+  const flushPendingMarkdown = useCallback(() => {
+    const session = compositionSessionRef.current;
+    const view = editorRef.current?.view;
+    if (session && view && !view.composing)
+      finishNativeComposition(view, session, () =>
+        compositionFinished(session),
+      );
+    if (compositionSessionRef.current) return;
+    if (markdownTimer.current === null) return;
+    emitMarkdownChange();
+    refreshCriticChanges();
+  }, [compositionFinished, emitMarkdownChange, refreshCriticChanges]);
+
+  const markdownFlushRef = editableReview?.markdownFlushRef;
+  useLayoutEffect(() => {
+    if (!markdownFlushRef) return;
+    markdownFlushRef.current = flushPendingMarkdown;
+    return () => {
+      markdownFlushRef.current = null;
+      if (markdownTimer.current !== null) {
+        window.clearTimeout(markdownTimer.current);
+        markdownTimer.current = null;
+      }
+    };
+  }, [flushPendingMarkdown, markdownFlushRef]);
+
+  const lastReviewComments = useRef(editableReview?.comments);
+  useEffect(() => {
+    if (
+      !editableReview?.comments ||
+      editableReview.comments === lastReviewComments.current
+    )
+      return;
+    lastReviewComments.current = editableReview.comments;
+    const next = new Map(editableReview.comments);
+    // Unsubmitted comment editors retain their local drafts.
+    for (const [id, comment] of commentsRef.current) {
+      if (!comment.content.trim() && !next.has(id)) next.set(id, comment);
+    }
+    commentsRef.current = next;
+    setComments(next);
+    const sourceComments = sourceCommentsRef.current;
+    sourceCommentsRef.current = null;
+    if (
+      sourceComments &&
+      sourceComments.size === next.size &&
+      [...sourceComments].every(([id, comment]) => {
+        const saved = next.get(id);
+        return (
+          saved?.content === comment.content &&
+          saved?.createdAt === comment.createdAt &&
+          saved?.parentCommentId === comment.parentCommentId &&
+          saved?.authorType === comment.authorType &&
+          saved?.authorId === comment.authorId &&
+          saved?.scope === comment.scope
+        );
+      })
+    )
+      return;
+    emitMarkdownChange(undefined, next);
+  }, [editableReview?.comments, emitMarkdownChange]);
+
   const insertFiles = useCallback(
     async (files: File[]) => {
       const currentEditor = editorRef.current;
-      if (!currentEditor || files.length === 0) return;
+      if (controlledReviewRef.current || !currentEditor || files.length === 0)
+        return;
 
       const assets = await Promise.all(
         files.map((file) => backend.saveAsset(file)),
@@ -710,49 +1223,95 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
         .chain()
         .focus()
         .insertContent(
-          toHtml(markdown, {
-            resolveFileUrl,
-            resolveLinkUrl,
-          }),
+          toHtml(
+            markdown,
+            isEditableReview
+              ? editableMarkdownOptions
+              : { resolveFileUrl, resolveLinkUrl },
+          ),
         )
         .run();
     },
-    [backend, resolveFileUrl, resolveLinkUrl],
+    [backend, isEditableReview, resolveFileUrl, resolveLinkUrl],
   );
-
-  const refreshCriticChanges = useCallback(() => {
-    if (criticChangeFrameRef.current != null) {
-      cancelAnimationFrame(criticChangeFrameRef.current);
-    }
-
-    criticChangeFrameRef.current = requestAnimationFrame(() => {
-      criticChangeFrameRef.current = null;
-      setCriticChanges(
-        getDocumentCriticChangeRailItems(
-          editorRef.current,
-          commentsRef.current,
-        ),
-      );
-    });
-  }, []);
 
   useEffect(() => {
     return () => {
-      if (criticChangeFrameRef.current != null) {
+      if (criticChangeFrameRef.current !== null) {
         cancelAnimationFrame(criticChangeFrameRef.current);
+        criticChangeFrameRef.current = null;
       }
     };
   }, []);
 
   const editor = useEditor(
     {
-      extensions: createEditorExtensions("Start writing..."),
-      content: parsedContent.doc,
+      extensions: [
+        ...createEditorExtensions(
+          "Start writing...",
+          isEditableReview || isControlled
+            ? {
+                resolveFileUrl: (path) =>
+                  previewResolversRef.current.resolveFileUrl(path),
+                resolveLinkUrl: (path) =>
+                  previewResolversRef.current.resolveLinkUrl(path),
+              }
+            : undefined,
+        ),
+        ...(isEditableReview ? [ReviewDecisions, RevisionSource] : []),
+      ],
+      content:
+        controlledReview?.doc ??
+        (editableReview
+          ? {
+              ...parsedContent.doc,
+              attrs: {
+                ...parsedContent.doc.attrs,
+                kept: editableReview.decisions,
+                materializedReferences:
+                  editableReview.materializedReferences ?? [],
+                reviewed: hydrateReviewedChanges(
+                  parsedContent.doc,
+                  editableReview.reviewed ?? [],
+                ),
+                sourceMetadata: {
+                  markdown: sourceMarkdown,
+                  sourceSpelling: sourceMarkdown,
+                  sourceComments: [...editableReview.comments.values()],
+                  frontmatter: parsedContent.frontmatter,
+                  endmatter: parsedContent.endmatter,
+                },
+              },
+            }
+          : parsedContent.doc),
       immediatelyRender: false,
       shouldRerenderOnTransaction: false,
       editorProps: {
+        handleDOMEvents: {
+          compositionstart: (view) => {
+            const previous = compositionSessionRef.current;
+            if (previous && view.composing) return false;
+            if (previous)
+              finishNativeComposition(view, previous, () =>
+                compositionFinished(previous),
+              );
+            flushPendingMarkdown();
+            compositionSessionRef.current = beginNativeComposition(view);
+            return false;
+          },
+          compositionend: (view, event) => {
+            const session = compositionSessionRef.current;
+            if (session)
+              scheduleCompositionFinish(view, session, event.data, () =>
+                compositionFinished(session),
+              );
+            return false;
+          },
+        },
         attributes: {
           class: "tiptap min-h-[70vh]",
+          tabindex: "0",
+          ...(isEditableReview ? { "data-comparison-anchor": "unit-0" } : {}),
         },
         handleDrop: (_view, event) => {
           const files = Array.from(event.dataTransfer?.files ?? []);
@@ -761,7 +1320,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
           void insertFiles(files);
           return true;
         },
-        handlePaste: (view, event) => {
+        handlePaste: (view, event, slice) => {
           const files = Array.from(event.clipboardData?.files ?? []);
           if (files.length > 0) {
             event.preventDefault();
@@ -769,10 +1328,50 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
             return true;
           }
 
-          if (interactionModeRef.current !== "suggesting") return false;
+          const proposalSelection = view.state.selection;
+          const proposalMark = pendingProposalMark(
+            view.state.doc,
+            proposalSelection.from,
+            proposalSelection.to,
+          );
+          if (proposalMark && slice.size) {
+            const tr = view.state.tr.replaceSelection(slice);
+            tr.addMark(
+              tr.mapping.map(proposalSelection.from, -1),
+              tr.selection.to,
+              proposalMark,
+            );
+            const comment = replacementCommentMark(
+              view.state.doc,
+              proposalSelection.from,
+              proposalSelection.to,
+            );
+            if (comment)
+              tr.addMark(
+                tr.mapping.map(proposalSelection.from, -1),
+                tr.selection.to,
+                comment,
+              );
+            event.preventDefault();
+            view.dispatch(tr.setMeta("uiEvent", "paste").scrollIntoView());
+            return true;
+          }
+
+          if (interactionModeRef.current !== "suggesting") {
+            const { from, to } = view.state.selection;
+            const mark = replacementCommentMark(view.state.doc, from, to);
+            if (!mark || !slice.size) return false;
+            const tr = view.state.tr.replaceSelection(slice);
+            tr.addMark(tr.mapping.map(from, -1), tr.selection.to, mark);
+            event.preventDefault();
+            view.dispatch(tr.setMeta("uiEvent", "paste").scrollIntoView());
+            return true;
+          }
 
           const text = event.clipboardData?.getData("text/plain");
           if (!text) return false;
+          if (text.includes("\n") || needsBlockSuggestion(view.state))
+            return false;
 
           const currentEditor = editorRef.current;
           if (!currentEditor) return false;
@@ -843,7 +1442,10 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
               }
 
               const insertPos = tr.mapping.map(to, -1);
-              tr.insert(insertPos, view.state.schema.text(text, [newMark]));
+              tr.insert(
+                insertPos,
+                suggestionText(view.state, text, newMark, from, to),
+              );
               tr.setSelection(
                 TextSelection.create(tr.doc, insertPos + text.length),
               );
@@ -863,7 +1465,10 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
                     existingChanges: getDocumentCriticChanges(currentEditor),
                   }),
                 );
-              tr.insert(insertPos, view.state.schema.text(text, [mark]));
+              tr.insert(
+                insertPos,
+                suggestionText(view.state, text, mark, from, to),
+              );
               tr.setSelection(
                 TextSelection.create(tr.doc, insertPos + text.length),
               );
@@ -880,7 +1485,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
                   existingChanges: getDocumentCriticChanges(currentEditor),
                 }),
               );
-            tr.insert(from, view.state.schema.text(text, [mark]));
+            tr.insert(from, suggestionText(view.state, text, mark, from, to));
             tr.setSelection(TextSelection.create(tr.doc, from + text.length));
           }
 
@@ -888,11 +1493,38 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
           return true;
         },
         handleTextInput: (view, from, to, text) => {
-          if (interactionModeRef.current !== "suggesting") return false;
+          if (compositionSessionRef.current || view.composing) return false;
           if (!text) return false;
+          const proposalMark = pendingProposalMark(view.state.doc, from, to);
+          if (proposalMark) {
+            const tr = view.state.tr.replaceWith(
+              from,
+              to,
+              suggestionText(view.state, text, proposalMark, from, to),
+            );
+            tr.setSelection(TextSelection.create(tr.doc, from + text.length));
+            view.dispatch(tr.scrollIntoView());
+            return true;
+          }
+          if (interactionModeRef.current !== "suggesting") {
+            const mark =
+              replacementCommentMark(view.state.doc, from, to) ??
+              view.state.storedMarks?.find(
+                (mark) => mark.type.name === "commentRef",
+              );
+            if (!mark) return false;
+            const tr = view.state.tr.insertText(text, from, to);
+            tr.addMark(from, from + text.length, mark);
+            tr.ensureMarks(
+              mark.addToSet(tr.storedMarks ?? tr.selection.$from.marks()),
+            );
+            view.dispatch(tr.scrollIntoView());
+            return true;
+          }
 
           const currentEditor = editorRef.current;
           if (!currentEditor) return false;
+          if (needsBlockSuggestion(view.state, from, to)) return false;
 
           const tr = view.state.tr;
 
@@ -955,7 +1587,10 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
               }
 
               const insertPos = tr.mapping.map(to, -1);
-              tr.insert(insertPos, view.state.schema.text(text, [newMark]));
+              tr.insert(
+                insertPos,
+                suggestionText(view.state, text, newMark, from, to),
+              );
               tr.setSelection(
                 TextSelection.create(tr.doc, insertPos + text.length),
               );
@@ -975,7 +1610,10 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
                     existingChanges: getDocumentCriticChanges(currentEditor),
                   }),
                 );
-              tr.insert(insertPos, view.state.schema.text(text, [mark]));
+              tr.insert(
+                insertPos,
+                suggestionText(view.state, text, mark, from, to),
+              );
               tr.setSelection(
                 TextSelection.create(tr.doc, insertPos + text.length),
               );
@@ -992,50 +1630,25 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
                   existingChanges: getDocumentCriticChanges(currentEditor),
                 }),
               );
-            tr.insert(from, view.state.schema.text(text, [mark]));
+            tr.insert(from, suggestionText(view.state, text, mark, from, to));
             tr.setSelection(TextSelection.create(tr.doc, from + text.length));
           }
 
+          const insertedMarks = tr.selection.$from.nodeBefore?.marks ?? [];
+          if (insertedMarks.some((mark) => mark.type.name === "commentRef"))
+            tr.ensureMarks(
+              insertedMarks.filter((mark) => mark.type.name !== "criticChange"),
+            );
           view.dispatch(tr.scrollIntoView());
           return true;
         },
         handleKeyDown: (view, event) => {
           if (interactionModeRef.current !== "suggesting") return false;
 
-          if (event.key === "Enter") {
-            event.preventDefault();
-
-            const currentEditor = editorRef.current;
-            if (!currentEditor) return true;
-
-            const { selection } = view.state;
-            if (!selection.empty) return true;
-
-            const $from = selection.$from;
-            if (!$from.parent.isTextblock) return true;
-            if ($from.parentOffset !== $from.parent.content.size) return true;
-
-            const change = createCriticChange("addition", undefined, {
-              existingChanges: getDocumentCriticChanges(currentEditor),
-            });
-            const mark = view.state.schema.marks.criticChange.create(change);
-            const tr = view.state.tr.split(selection.from);
-            const insertPos = tr.selection.from;
-
-            tr.insert(
-              insertPos,
-              view.state.schema.text(SUGGESTED_PARAGRAPH_SENTINEL, [mark]),
-            );
-            tr.setSelection(
-              TextSelection.create(
-                tr.doc,
-                insertPos + SUGGESTED_PARAGRAPH_SENTINEL.length,
-              ),
-            );
-            tr.scrollIntoView();
-            view.dispatch(tr);
-            return true;
-          }
+          if (event.isComposing) return false;
+          // Let native commands handle code, selected images and structural
+          // selections; the block proposal tracks their complete result.
+          if (needsBlockSuggestion(view.state)) return false;
 
           // Handle Cut (Ctrl+X / Cmd+X)
           if (
@@ -1043,7 +1656,12 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
             event.key.toLowerCase() === "x"
           ) {
             const { selection } = view.state;
-            if (selection.empty) return false;
+            if (
+              selection.empty ||
+              !selection.$from.sameParent(selection.$to) ||
+              !navigator.clipboard
+            )
+              return false;
 
             const currentEditor = editorRef.current;
             if (!currentEditor) return false;
@@ -1051,7 +1669,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
             event.preventDefault();
             const from = selection.from;
             const to = selection.to;
-            const selectedText = view.state.doc.textBetween(from, to);
+            const selectedText = view.state.doc.textBetween(from, to, "\n\n");
             void navigator.clipboard.writeText(selectedText);
 
             const criticMarkType = view.state.schema.marks.criticChange;
@@ -1115,6 +1733,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
           const { selection } = view.state;
           let from = selection.from;
           let to = selection.to;
+          if (!selection.$from.sameParent(selection.$to)) return false;
 
           if (selection.empty) {
             const $pos = view.state.doc.resolve(selection.from);
@@ -1132,7 +1751,15 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
                   ? selection.from - match[0].length
                   : Math.max(blockStart, selection.from - 1);
               } else {
-                from = Math.max(blockStart, selection.from - 1);
+                const text = $pos.parent.textBetween(
+                  0,
+                  $pos.parent.content.size,
+                  "\n",
+                  "\ufffc",
+                );
+                from =
+                  blockStart +
+                  graphemeBoundary(text, selection.from - blockStart, true);
               }
             } else {
               if (event.ctrlKey || event.altKey) {
@@ -1145,15 +1772,21 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
                   ? selection.to + match[0].length
                   : Math.min(blockEnd, selection.to + 1);
               } else {
-                to = Math.min(blockEnd, selection.to + 1);
+                const text = $pos.parent.textBetween(
+                  0,
+                  $pos.parent.content.size,
+                  "\n",
+                  "\ufffc",
+                );
+                to =
+                  blockStart +
+                  graphemeBoundary(text, selection.to - blockStart, false);
               }
             }
           }
 
-          if (from === to) {
-            event.preventDefault();
-            return true;
-          }
+          if (from === to) return false;
+          if (needsBlockSuggestion(view.state, from, to)) return false;
 
           event.preventDefault();
 
@@ -1217,13 +1850,158 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
           return true;
         },
       },
-      onUpdate: ({ editor: currentEditor }) => {
+      onTransaction: (event) => {
+        const {
+          editor: currentEditor,
+          transaction,
+          appendedTransactions,
+        } = event;
+        // TipTap suppresses updates for equal document markup. Review-only
+        // decisions still need the normal persistence and History listeners.
+        if (
+          !transaction.getMeta("preventUpdate") &&
+          [transaction, ...appendedTransactions].some((tr) => tr.docChanged) &&
+          transaction.before.eq(currentEditor.state.doc) &&
+          reviewState(transaction.before) !==
+            reviewState(currentEditor.state.doc)
+        )
+          currentEditor.emit("update", event);
+      },
+      onUpdate: ({ editor: currentEditor, transaction }) => {
+        if (
+          controlledReviewRef.current ||
+          transaction.getMeta("roughdraftProjection") ||
+          resolvingSuggestionRef.current ||
+          compositionSessionRef.current
+        )
+          return;
         if (suppressNextMarkdownUpdateRef.current) {
           suppressNextMarkdownUpdateRef.current = false;
           return;
         }
 
-        emitMarkdownChange(currentEditor.getJSON());
+        const before = transaction.before;
+        const after = currentEditor.state.doc;
+        const sourceMetadata = revisionSourceMetadata(after);
+        if (
+          isHistoryTransaction(transaction) &&
+          sourceMetadata &&
+          sourceMetadata.markdown !== undefined &&
+          reviewState(before).sourceMetadata !==
+            reviewState(after).sourceMetadata
+        ) {
+          const nextComments = mergeSourceHistoryComments(
+            revisionSourceMetadata(before)?.sourceComments,
+            sourceMetadata.sourceComments,
+            commentsRef.current,
+          );
+          const options = {
+            frontmatter: sourceMetadata.frontmatter,
+            endmatter: sourceMetadata.endmatter,
+          };
+          const canonicalNext = editorStateToCriticMarkdown(
+            reviewDocumentJSON(after),
+            nextComments,
+            options,
+          );
+          const raw = sourceMetadata.sourceSpelling;
+          const canRestoreRaw =
+            raw !== undefined &&
+            sameSourceContent(
+              replaceRevisionSource(currentEditor.state, raw).transaction.doc,
+              after,
+            );
+          let markdown = canonicalNext;
+          if (canRestoreRaw && raw !== undefined) {
+            const parsed = criticMarkdownToEditorState(
+              raw,
+              editableMarkdownOptions,
+            );
+            const beforeComments = new Map(
+              [...parsed.comments].map(([id, comment]) => [
+                id,
+                {
+                  ...comment,
+                  createdAt:
+                    nextComments.get(id)?.createdAt ?? comment.createdAt,
+                },
+              ]),
+            );
+            const canonicalBefore = editorStateToCriticMarkdown(
+              reviewDocumentJSON(after),
+              beforeComments,
+              options,
+            );
+            const preserved = createSourceSpellingPreserver(
+              raw,
+              canonicalBefore,
+            )(canonicalNext);
+            if (
+              preserved !== null &&
+              sameRevisionMarkup(preserved, canonicalNext)
+            )
+              markdown = preserved;
+          }
+          frontmatterRef.current = sourceMetadata.frontmatter;
+          endmatterRef.current = sourceMetadata.endmatter;
+          commentsRef.current = nextComments;
+          setComments(nextComments);
+          sourceCommentsRef.current = nextComments;
+          editableReviewRef.current?.onCommentsChange(nextComments);
+          if (sourceMetadata.markdown !== markdown) {
+            resolvingSuggestionRef.current = true;
+            try {
+              currentEditor.view.dispatch(
+                setReviewState(currentEditor.state.tr, "sourceMetadata", {
+                  ...sourceMetadata,
+                  markdown,
+                }).setMeta("addToHistory", false),
+              );
+            } finally {
+              resolvingSuggestionRef.current = false;
+            }
+          }
+          currentMarkdownRef.current = markdown;
+          onMarkdownChange(markdown, canRestoreRaw ? "source" : undefined);
+          refreshCriticChanges();
+          return;
+        }
+        const trailing = after.lastChild;
+        // StarterKit adds an empty typing paragraph after an endnote, table or
+        // other final block. This reading-only normalization must not serialize
+        // the source; actual edits still pass through the ordinary save path.
+        if (
+          reviewState(before) === reviewState(after) &&
+          (before.eq(after) ||
+            (after.childCount === before.childCount + 1 &&
+              trailing?.type.name === "paragraph" &&
+              trailing.content.size === 0 &&
+              after.content
+                .cut(0, after.content.size - trailing.nodeSize)
+                .eq(before.content)))
+        ) {
+          refreshCriticChanges();
+          return;
+        }
+
+        const review = editableReviewRef.current;
+        if (
+          review?.markdownFlushRef &&
+          !transaction.getMeta(explicitReviewEdit)
+        ) {
+          // Serialize and remeasure at a fixed cadence while typing. The live
+          // editor still owns selection, decisions and navigation positions.
+          // Explicit file/export actions flush the draft before reading it.
+          if (markdownTimer.current === null) {
+            review.onMarkdownQueued?.();
+            markdownTimer.current = window.setTimeout(
+              flushPendingMarkdown,
+              225,
+            );
+          }
+        } else {
+          emitMarkdownChange(reviewDocumentJSON(currentEditor.state.doc));
+        }
         refreshCriticChanges();
       },
     },
@@ -1231,12 +2009,773 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   );
 
   editorRef.current = editor;
+  useEffect(() => {
+    const store = editableReview?.uiDraftStore;
+    if (!store) return;
+    const restorePrivateReplies = () => {
+      let next: Map<string, CriticComment> | undefined;
+      let anchors: Transaction | undefined;
+      const added: string[] = [];
+      for (const [id, value] of Object.entries(store.getSnapshot().comments)) {
+        if (commentsRef.current.has(id)) continue;
+        const root = privateRootTarget(id, value);
+        const target = privateReplyTarget(id, value) ?? root;
+        if (root) {
+          if (!editor || rangesOfId(editor.state.doc, id)) continue;
+          const anchor =
+            value.anchor &&
+            resolvePrivateCommentAnchor(editor.state.doc, value.anchor);
+          const markType = editor.schema.marks.commentRef;
+          if (!anchor || !markType) continue;
+          anchors ??= editor.state.tr;
+          anchors.doc.nodesBetween(anchor.from, anchor.to, (node, pos) => {
+            if (!node.isText) return;
+            const previous = markType.isInSet(node.marks);
+            anchors?.addMark(
+              Math.max(anchor.from, pos),
+              Math.min(anchor.to, pos + node.nodeSize),
+              markType.create({
+                commentIds: [
+                  ...new Set([...(previous?.attrs.commentIds ?? []), id]),
+                ],
+              }),
+            );
+          });
+        }
+        const parent = target?.parentCommentId ?? "";
+        const parentSuggestion =
+          target && editor && suggestionPositions(editor.state.doc).has(parent);
+        if (
+          !target ||
+          (!root &&
+            !parentSuggestion &&
+            (!comments.has(parent) || !commentsRef.current.has(parent)))
+        )
+          continue;
+        next ??= new Map(commentsRef.current);
+        next.set(id, target);
+        added.push(id);
+      }
+      if (!next) return;
+      commentsRef.current = next;
+      if (anchors && editor) {
+        resolvingSuggestionRef.current = true;
+        try {
+          editor.view.dispatch(
+            anchors
+              .setMeta("addToHistory", false)
+              .setMeta(explicitReviewEdit, true),
+          );
+        } finally {
+          resolvingSuggestionRef.current = false;
+        }
+      }
+      setComments(next);
+      setNewCommentDraftIds((ids) => [...new Set([...ids, ...added])]);
+      setSelectedCommentId((id) => id ?? added[0] ?? null);
+      // Recreate editors only. Save is the operation that submits their text.
+    };
+    restorePrivateReplies();
+    return store.subscribe(restorePrivateReplies);
+  }, [editableReview?.uiDraftStore, comments, editor]);
+  useEffect(() => {
+    if (!editor) return;
+    return () => {
+      const session = compositionSessionRef.current;
+      if (session) cancelCompositionTimer(session);
+      compositionSessionRef.current = null;
+    };
+  }, [editor]);
   selectedCommentIdRef.current = selectedCommentId;
   selectedChangeIdRef.current = selectedChangeId;
+  hoveredChangeIdRef.current = hoveredChangeId;
+  hoveredCommentIdRef.current = hoveredCommentId;
+
+  const sourceUpdateRef = editableReview?.sourceUpdateRef;
+  useLayoutEffect(() => {
+    if (!sourceUpdateRef || !editor) return;
+    sourceUpdateRef.current = (markdown, previous) => {
+      const review = editableReviewRef.current;
+      if (
+        !review ||
+        editor.isDestroyed ||
+        interactionModeRef.current !== "editing"
+      )
+        return;
+      flushPendingMarkdown();
+      const baseline = previous ?? currentMarkdownRef.current;
+      resolvingSuggestionRef.current = true;
+      try {
+        const snapshot = revisionSourceMetadata(editor.state.doc);
+        if (
+          snapshot?.markdown !== baseline ||
+          JSON.stringify(snapshot.sourceComments ?? []) !==
+            JSON.stringify([...commentsRef.current.values()])
+        ) {
+          const baselineMetadata = criticMarkdownToEditorState(
+            baseline,
+            editableMarkdownOptions,
+          );
+          editor.view.dispatch(
+            closeHistory(
+              setReviewState(editor.state.tr, "sourceMetadata", {
+                markdown: baseline,
+                sourceSpelling: baseline,
+                frontmatter: baselineMetadata.frontmatter,
+                endmatter: baselineMetadata.endmatter,
+                sourceComments: [...commentsRef.current.values()],
+              }),
+            )
+              .setMeta("addToHistory", false)
+              .setMeta(explicitReviewEdit, true),
+          );
+        }
+        const parsed = replaceRevisionSource(editor.state, markdown);
+        const nextComments = revisionSourceComments(
+          markdown,
+          currentMarkdownRef.current,
+          parsed.comments,
+          commentsRef.current,
+        );
+        frontmatterRef.current = parsed.frontmatter;
+        endmatterRef.current = parsed.endmatter;
+        commentsRef.current = nextComments;
+        setComments(nextComments);
+        sourceCommentsRef.current = nextComments;
+        editor.view.dispatch(
+          setReviewState(parsed.transaction, "sourceMetadata", {
+            ...reviewState(parsed.transaction.doc).sourceMetadata,
+            sourceSpelling: markdown,
+            sourceComments: [...nextComments.values()],
+          }).setMeta(explicitReviewEdit, true),
+        );
+        review.onCommentsChange(nextComments);
+        currentMarkdownRef.current = markdown;
+        sourceDocSnapshots.current.set(
+          markdown,
+          publicRevisionNode(
+            editor.state.doc,
+            editableReviewRef.current?.uiDraftStore?.privateCommentIds(
+              nextComments,
+            ),
+          ),
+        );
+        while (sourceDocSnapshots.current.size > 16)
+          sourceDocSnapshots.current.delete(
+            sourceDocSnapshots.current.keys().next().value as string,
+          );
+        onMarkdownChange(markdown, "source");
+        refreshCriticChanges();
+      } finally {
+        resolvingSuggestionRef.current = false;
+      }
+    };
+    return () => {
+      sourceUpdateRef.current = null;
+    };
+  }, [
+    editor,
+    flushPendingMarkdown,
+    onMarkdownChange,
+    refreshCriticChanges,
+    sourceUpdateRef,
+  ]);
+
+  const remoteUpdateRef = editableReview?.remoteUpdateRef;
+  useLayoutEffect(() => {
+    if (!remoteUpdateRef || !editor) return;
+    sourceDocSnapshots.current.set(
+      currentMarkdownRef.current,
+      publicRevisionNode(
+        editor.state.doc,
+        editableReviewRef.current?.uiDraftStore?.privateCommentIds(
+          commentsRef.current,
+        ),
+      ),
+    );
+    remoteUpdateRef.current = (draft, options) => {
+      const blocked = (reason: string) => {
+        measureRevision(`remote-blocked-${reason}`, () => {});
+        return null;
+      };
+      if (editor.isDestroyed) return blocked("destroyed");
+      const active = document.activeElement;
+      const sourceHost =
+        active instanceof HTMLElement ? active.closest(".cm-editor") : null;
+      const source =
+        sourceHost instanceof HTMLElement
+          ? markdownSourceGuard(sourceHost)
+          : null;
+      if (
+        options?.idRemap &&
+        (compositionSessionRef.current ||
+          editor.view.composing ||
+          (active instanceof HTMLTextAreaElement &&
+            active.dataset.composing === "true"))
+      )
+        return blocked("composing-identity");
+      const previous = editor.state;
+      const previousMarkdown = currentMarkdownRef.current;
+      // Source spelling belongs to the last serialized snapshot. The live
+      // document may already contain buffered keystrokes absent from that
+      // source; aligning against it would silently omit those newer edits.
+      let previousSourceDoc = sourceDocSnapshots.current.get(previousMarkdown);
+      if (!previousSourceDoc) {
+        const parsedSource = parseRemoteRevision(previousMarkdown, previous);
+        previousSourceDoc = parsedSource.doc.type.create(
+          {
+            ...parsedSource.doc.attrs,
+            sourceMetadata: {
+              markdown: previousMarkdown,
+              frontmatter: parsedSource.frontmatter,
+              endmatter: parsedSource.endmatter,
+            },
+          },
+          parsedSource.doc.content,
+        );
+      }
+      const previousClean = cleanRevisionNode(previousSourceDoc);
+      const previousComments = new Map(commentsRef.current);
+      const previousPrivateIds =
+        editableReviewRef.current?.uiDraftStore?.privateCommentIds(
+          previousComments,
+        );
+      const nextPrivateIds =
+        previousPrivateIds &&
+        new Set(
+          [...previousPrivateIds].map((id) => options?.idRemap?.[id] ?? id),
+        );
+      if (options?.localBase) {
+        const rebased = rebaseRemoteMetadata(
+          options.localBase.markdown,
+          previousMarkdown,
+          draft.markdown,
+        );
+        if (rebased === null) return blocked("metadata");
+        if (rebased !== draft.markdown)
+          draft = { ...draft, markdown: rebased, cleanMarkdown: undefined };
+      }
+      let baseDoc = options?.localBase
+        ? (sourceDocSnapshots.current.get(options.localBase.markdown) ??
+          parseRemoteRevision(options.localBase.markdown, previous).doc)
+        : previousSourceDoc;
+      if (options?.idRemap)
+        for (const target of Object.values(options.idRemap)) {
+          const existing = rangesOfId(previous.doc, target);
+          if (existing && !rangesOfId(baseDoc, target))
+            return blocked("identity-target");
+        }
+      const parsed = measureRevision("remote-parse", () =>
+        parseRemoteRevision(draft.markdown, previous),
+      );
+      let identityState = previous;
+      let identityComments = previousComments;
+      let commitIdentity = () => {};
+      resolvingSuggestionRef.current = true;
+      try {
+        if (options?.idRemap && Object.keys(options.idRemap).length) {
+          const ids = options.idRemap;
+          const identityTransaction = remapReviewIdentity(previous, ids);
+          identityState = previous.apply(identityTransaction);
+          identityComments = new Map(
+            [...commentsRef.current].map(([id, comment]) => [
+              ids[id] ?? id,
+              {
+                ...comment,
+                id: ids[id] ?? id,
+                parentCommentId: comment.parentCommentId
+                  ? (ids[comment.parentCommentId] ?? comment.parentCommentId)
+                  : comment.parentCommentId,
+              },
+            ]),
+          );
+          commitIdentity = () => {
+            const activeId = selectedCommentIdRef.current;
+            editableReviewRef.current?.uiDraftStore?.remap(ids);
+            commentsRef.current = identityComments;
+            if (activeId && ids[activeId]) {
+              setSelectedCommentId(ids[activeId]);
+              selectedCommentIdRef.current = ids[activeId];
+              if (active instanceof HTMLTextAreaElement)
+                setPendingFocusCommentId(ids[activeId]);
+            }
+            setPendingFocusCommentId((id) => (id ? (ids[id] ?? id) : id));
+            setNewCommentDraftIds((current) =>
+              current.map((id) => ids[id] ?? id),
+            );
+            setSelectedChangeId((id) => (id ? (ids[id] ?? id) : id));
+            editor.view.dispatch(identityTransaction);
+          };
+          const baseState = EditorState.create({
+            schema: editor.schema,
+            doc: baseDoc,
+          });
+          baseDoc = baseState.apply(remapReviewIdentity(baseState, ids)).doc;
+        }
+        const baseState = EditorState.create({
+          schema: editor.schema,
+          doc: baseDoc,
+        });
+        // A proposal can be created in the native buffer after the worker's
+        // snapshot. Defer its ID collision before any document/UI mutation;
+        // the coalesced source will resume browser renumbering automatically.
+        const originalIds = new Set([
+          ...documentProposalIdentities(baseDoc).map((item) => item.changeId),
+          // A parsed Markdown base has no sidecar History attributes. Its
+          // known inverse IDs still belong to the same original proposals.
+          ...[...reviewHistoryProposalIds(options?.localBase?.reviewed)].map(
+            (id) => options?.idRemap?.[id] ?? id,
+          ),
+        ]);
+        const liveIds = new Set(
+          documentProposalIdentities(identityState.doc).map(
+            (item) => item.changeId,
+          ),
+        );
+        const incomingDoc = parsed.doc.type.create(
+          {
+            ...parsed.doc.attrs,
+            reviewed: hydrateReviewedChanges(parsed.doc, draft.reviewed ?? []),
+          },
+          parsed.doc.content,
+        );
+        if (
+          documentProposalIdentities(incomingDoc).some(
+            (item) =>
+              !originalIds.has(item.changeId) && liveIds.has(item.changeId),
+          )
+        )
+          return blocked("new-proposal-identity");
+        const newerLocal = !baseDoc.content.eq(identityState.doc.content);
+        const transaction = rebaseRemoteTransaction(
+          baseState,
+          identityState,
+          parsed.doc,
+        );
+        if (!transaction) return blocked("document-rebase");
+        const composing = compositionSessionRef.current;
+        if (composing || editor.view.composing) {
+          const $from = editor.state.selection.$from;
+          const depth = Math.max(1, $from.depth);
+          const from = $from.before(depth);
+          const to = $from.after(depth);
+          const partial = outsideComposition(editor.state, transaction, {
+            from,
+            to,
+          });
+          if (!partial) return null;
+          if (partial.docChanged) {
+            if (composing) {
+              const native = replaceRevisionContent(
+                composing.before,
+                editor.state.doc,
+              );
+              let mapping = native.mapping.invert();
+              const before = composing.before.tr;
+              for (const step of partial.steps) {
+                const mapped = step.map(mapping);
+                if (!mapped || before.maybeStep(mapped).failed) return null;
+                const next = new Mapping();
+                next.appendMap(step.getMap().invert());
+                next.appendMapping(mapping);
+                next.appendMap(mapped.getMap());
+                mapping = next;
+              }
+              composing.before = composing.before.apply(before);
+            }
+            editor.view.dispatch(
+              partial
+                .setMeta("addToHistory", false)
+                .setMeta(explicitReviewEdit, true),
+            );
+          }
+          return null;
+        }
+        setReviewState(transaction, "sourceMetadata", {
+          ...reviewState(transaction.doc).sourceMetadata,
+          markdown: draft.markdown,
+          frontmatter: parsed.frontmatter,
+          endmatter: parsed.endmatter,
+        });
+        setReviewState(transaction, "materializedReferences", [
+          ...new Set([
+            ...(reviewState(identityState.doc).materializedReferences ?? []),
+            ...(draft.materializedReferences ?? []),
+          ]),
+        ]);
+        const localHistory = new Map(
+          mapRemoteReviewedChanges(
+            reviewedChanges(identityState.doc),
+            transaction,
+          ).map((change) => [change.id, change]),
+        );
+        const history = hydrateReviewedChanges(
+          parsed.doc,
+          draft.reviewed ?? [],
+        ).map((change) => {
+          const local = localHistory.get(change.id);
+          if (local && local.decision === change.decision) return local;
+          const origin = change.originSignature
+            ? options?.originDrafts?.[change.originSignature]
+            : undefined;
+          if (!origin && !newerLocal)
+            return change.staleReason === "needs-remap"
+              ? { ...change, stale: true }
+              : change;
+          if (!origin && change.staleReason === "needs-remap")
+            return { ...change, stale: true };
+          const source = origin
+            ? parseRemoteRevision(origin.markdown, identityState)
+            : parsed;
+          const originState = EditorState.create({
+            schema: editor.schema,
+            doc: source.doc.type.create(
+              {
+                ...source.doc.attrs,
+                sourceMetadata: {
+                  markdown: origin?.markdown ?? draft.markdown,
+                  frontmatter: source.frontmatter,
+                  endmatter: source.endmatter,
+                },
+              },
+              source.doc.content,
+            ),
+          });
+          const mapping = replaceRevisionContent(originState, transaction.doc);
+          return mapRemoteReviewedChanges([change], mapping)[0];
+        });
+        const nextComments = new Map(
+          draft.reviewComments.map((comment) => [comment.id, comment]),
+        );
+        // Empty unsubmitted comments remain UI drafts and keep their semantic target.
+        for (const [id, comment] of identityComments)
+          if (!comment.content.trim() && !nextComments.has(id))
+            nextComments.set(
+              id,
+              comment as (typeof draft.reviewComments)[number],
+            );
+        // History, private anchors and the final typing paragraph can differ
+        // from the serialized base without adding public review content.
+        const newerPublicContent =
+          newerLocal &&
+          !sameSourceContent(
+            publicRevisionNode(transaction.doc, nextPrivateIds),
+            parsed.doc,
+          );
+        const nextMarkdown = newerPublicContent
+          ? (createSourceSpellingPreserver(
+              previousMarkdown,
+              serializeRevisionNode(
+                previousSourceDoc,
+                previousComments,
+                {
+                  frontmatter:
+                    revisionSourceMetadata(previousSourceDoc)?.frontmatter,
+                  endmatter:
+                    revisionSourceMetadata(previousSourceDoc)?.endmatter,
+                },
+                previousPrivateIds,
+              ),
+            )(
+              serializeRevisionNode(
+                transaction.doc,
+                nextComments,
+                {
+                  frontmatter: parsed.frontmatter,
+                  endmatter: parsed.endmatter,
+                },
+                nextPrivateIds,
+              ),
+            ) ??
+            serializeRevisionNode(
+              transaction.doc,
+              nextComments,
+              {
+                frontmatter: parsed.frontmatter,
+                endmatter: parsed.endmatter,
+              },
+              nextPrivateIds,
+            ))
+          : draft.markdown;
+        if (source && !source.canApplyUpdate(nextMarkdown))
+          return blocked("source-composing");
+        setReviewState(transaction, "kept", Object.keys(draft.decisions));
+        setReviewState(transaction, "reviewed", history);
+        setReviewState(transaction, "sourceMetadata", {
+          markdown: nextMarkdown,
+          frontmatter: parsed.frontmatter,
+          endmatter: parsed.endmatter,
+          sourceSpelling: nextMarkdown,
+          sourceComments: [...nextComments.values()],
+          identityGeneration: reviewIdentityGeneration(identityState),
+        });
+        const canonicalClean = cleanRevisionNode(transaction.doc);
+        const sourceClean = options?.forceCleanProjection
+          ? measureRevision("accepted-source-projection", () =>
+              cleanSourceFromNode(
+                nextMarkdown,
+                transaction.doc,
+                nextComments,
+                nextPrivateIds,
+              ),
+            )
+          : draft.cleanMarkdown === undefined ||
+              (newerPublicContent &&
+                !sameSourceContent(
+                  projectCleanRevisionNode(transaction.doc),
+                  projectCleanRevisionNode(parsed.doc),
+                ))
+            ? (createSourceSpellingPreserver(
+                options?.currentCleanMarkdown ??
+                  editableReviewRef.current?.cleanMarkdown ??
+                  previousClean,
+                previousClean,
+              )(canonicalClean) ?? canonicalClean)
+            : draft.cleanMarkdown;
+        commitIdentity();
+        frontmatterRef.current = parsed.frontmatter;
+        endmatterRef.current = parsed.endmatter;
+        commentsRef.current = nextComments;
+        sourceCommentsRef.current = nextComments;
+        setComments(nextComments);
+        editor.view.dispatch(
+          transaction
+            .setMeta("addToHistory", false)
+            .setMeta(explicitReviewEdit, true)
+            .setMeta("roughdraftRemote", true),
+        );
+        currentMarkdownRef.current = nextMarkdown;
+        sourceDocSnapshots.current.set(
+          nextMarkdown,
+          publicRevisionNode(editor.state.doc, nextPrivateIds),
+        );
+        while (sourceDocSnapshots.current.size > 16)
+          sourceDocSnapshots.current.delete(
+            sourceDocSnapshots.current.keys().next().value as string,
+          );
+        refreshCriticChanges();
+        return {
+          ...draft,
+          markdown: nextMarkdown,
+          cleanMarkdown: sourceClean,
+          ...(reviewState(transaction.doc).materializedReferences?.length
+            ? {
+                materializedReferences: reviewState(transaction.doc)
+                  .materializedReferences,
+              }
+            : {}),
+          reviewed: reviewedChanges(
+            publicRevisionNode(transaction.doc, nextPrivateIds),
+          ),
+        };
+      } finally {
+        resolvingSuggestionRef.current = false;
+      }
+    };
+    return () => {
+      remoteUpdateRef.current = null;
+    };
+  }, [editor, remoteUpdateRef, refreshCriticChanges]);
 
   useEffect(() => {
-    editor?.setEditable(interactionMode !== "viewing", false);
-  }, [editor, interactionMode]);
+    editor?.setEditable(
+      !isControlled &&
+        interactionMode !== "viewing" &&
+        !editableReview?.copyLocked,
+      false,
+    );
+  }, [editor, interactionMode, isControlled, editableReview?.copyLocked]);
+
+  useLayoutEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    // Outcome previews also receive source-relative models. Resolve only their
+    // displayed URLs, leaving the supplied document and Markdown unchanged.
+    if (!isEditableReview && !isControlled) {
+      editor.unregisterPlugin(markdownPreviewUrlsKey);
+      return;
+    }
+    editor.registerPlugin(
+      markdownPreviewUrlsPlugin({ resolveFileUrl, resolveLinkUrl }),
+      (next, plugins) => [
+        ...plugins.filter(
+          (plugin) => plugin.spec.key !== markdownPreviewUrlsKey,
+        ),
+        next,
+      ],
+    );
+  }, [editor, isControlled, isEditableReview, resolveFileUrl, resolveLinkUrl]);
+
+  useEffect(() => {
+    if (!editor || isControlled) return;
+    editor.registerPlugin(
+      structuralSuggestionsPlugin({
+        enabled: () =>
+          interactionModeRef.current === "suggesting" &&
+          (!compositionSessionRef.current ||
+            compositionSessionRef.current.finishing) &&
+          !resolvingSuggestionRef.current,
+        onMerged: (ids, changeId) => {
+          const merged = new Set(ids.filter((id) => id !== changeId));
+          const moves: SuggestionCommentParents = {};
+          for (const [id, comment] of commentsRef.current) {
+            if (comment.parentCommentId && merged.has(comment.parentCommentId))
+              moves[id] = { from: comment.parentCommentId, to: changeId };
+          }
+          return moves;
+        },
+        onBlocked: () => editableReviewRef.current?.onBlockedSuggestionEdit(),
+      }),
+    );
+    let previousParents: SuggestionCommentParents =
+      reviewState(editor.state.doc).suggestionCommentParents ?? {};
+    const reconcileParents = ({
+      transaction,
+    }: {
+      transaction: import("@tiptap/pm/state").Transaction;
+    }) => {
+      if (!transaction.docChanged) return;
+      const nextParents: SuggestionCommentParents =
+        reviewState(editor.state.doc).suggestionCommentParents ?? {};
+      const previous = previousParents;
+      previousParents = nextParents;
+      if (transaction.getMeta("preventUpdate")) return;
+      const nextComments = new Map(commentsRef.current);
+      let changed = false;
+      for (const id of new Set([
+        ...Object.keys(previous),
+        ...Object.keys(nextParents),
+      ])) {
+        const from = previous[id]?.to ?? nextParents[id]?.from;
+        const to = nextParents[id]?.to ?? previous[id]?.from;
+        const comment = nextComments.get(id);
+        if (
+          !comment ||
+          from === to ||
+          (comment.parentCommentId ?? null) !== from
+        )
+          continue;
+        nextComments.set(id, { ...comment, parentCommentId: to });
+        changed = true;
+      }
+      if (!changed) return;
+      commentsRef.current = nextComments;
+      setComments(nextComments);
+      editableReviewRef.current?.onCommentsChange(nextComments, "document");
+    };
+    editor.on("transaction", reconcileParents);
+    return () => {
+      editor.off("transaction", reconcileParents);
+      editor.unregisterPlugin(structuralSuggestionsKey);
+    };
+  }, [editor, isControlled]);
+
+  useEffect(() => {
+    if (editableReview?.suggestions) refreshCriticChanges();
+  }, [editableReview?.suggestions, refreshCriticChanges]);
+
+  useEffect(() => {
+    if (!editor || !isControlled) return;
+    editor.registerPlugin(
+      new Plugin({
+        key: controlledReviewHighlightKey,
+        props: {
+          decorations: (state) => {
+            const review = controlledReviewRef.current;
+            if (!review) return DecorationSet.empty;
+            const highlights = review.blockHighlights;
+            return DecorationSet.create(
+              state.doc,
+              highlights.flatMap((item) => {
+                if (
+                  item.from < 0 ||
+                  item.to > state.doc.content.size ||
+                  item.to <= item.from
+                )
+                  return [];
+                const isSuggestion = review?.suggestions.some(
+                  (suggestion) => suggestion.changeId === item.changeId,
+                );
+                const directCommentIds = [...(review?.comments.values() ?? [])]
+                  .filter(
+                    (comment) => comment.parentCommentId === item.changeId,
+                  )
+                  .map((comment) => comment.id);
+                const commentIds = [
+                  ...new Set(
+                    directCommentIds.flatMap((id) => [
+                      id,
+                      ...getCommentDescendantIds(id, review.comments),
+                    ]),
+                  ),
+                ];
+                const commentActive = Boolean(
+                  selectedCommentIdRef.current &&
+                    commentIds.includes(selectedCommentIdRef.current),
+                );
+                const commentHovered = Boolean(
+                  hoveredCommentIdRef.current &&
+                    commentIds.includes(hoveredCommentIdRef.current),
+                );
+                const active = selectedChangeIdRef.current === item.changeId;
+                const hovered = hoveredChangeIdRef.current === item.changeId;
+                return [
+                  Decoration.node(item.from, item.to, {
+                    class: cn(
+                      isSuggestion && [
+                        "critic-change",
+                        `critic-change-${item.kind}`,
+                        active
+                          ? "critic-change-decoration-active"
+                          : hovered
+                            ? "critic-change-decoration-hovered"
+                            : null,
+                        (active || hovered) &&
+                          `critic-change-decoration-${item.kind}`,
+                      ],
+                      commentIds.length > 0 && [
+                        "comment-anchor",
+                        "comment-decoration",
+                        commentActive
+                          ? "comment-decoration-active"
+                          : commentHovered
+                            ? "comment-decoration-hovered"
+                            : null,
+                      ],
+                    ),
+                    "data-comment-ids": JSON.stringify(commentIds),
+                    "data-critic-change-id": item.changeId,
+                    "data-critic-change-kind": item.kind,
+                  }),
+                ];
+              }),
+            );
+          },
+        },
+      }),
+    );
+    return () => {
+      editor.unregisterPlugin(controlledReviewHighlightKey);
+    };
+  }, [editor, isControlled]);
+
+  useEffect(() => {
+    if (!editor || !isControlled) return;
+    editor.view.dispatch(
+      highlightTransaction(editor).setMeta(controlledReviewHighlightKey, {
+        blockHighlights: controlledReview?.blockHighlights,
+        suggestions: controlledReview?.suggestions,
+        comments: controlledReview?.comments,
+      }),
+    );
+    refreshCriticChanges();
+  }, [
+    editor,
+    isControlled,
+    controlledReview?.blockHighlights,
+    controlledReview?.suggestions,
+    controlledReview?.comments,
+    refreshCriticChanges,
+  ]);
 
   const activeCommentIds =
     useEditorState({
@@ -1256,6 +2795,53 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   const { commentGroups, contentHeight, measureLayout } =
     useCommentAnchorLayout(editor, comments.size > 0);
 
+  const reviewCommentGroups = useMemo(() => {
+    if (!isControlled && !isEditableReview) return commentGroups;
+    const suggestionIds = new Set(
+      reviewSuggestions.flatMap((change) => change.commentIds),
+    );
+    const threads = new Map<string, string[]>();
+    for (const id of comments.keys()) {
+      if (suggestionIds.has(id)) continue;
+      const rootId = getRootThreadIdForCommentId(id, comments) ?? id;
+      const ids = threads.get(rootId) ?? [];
+      ids.push(id);
+      threads.set(rootId, ids);
+    }
+    // Keep every thread together while DOM measurements catch up to new reply
+    // anchors. A partial anchor group must not briefly mount a second list.
+    return [...threads].map(([rootId, ids]) => {
+      const anchor = commentGroups.find((group) =>
+        group.commentIds.some((id) => ids.includes(id)),
+      );
+      return {
+        key: rootId,
+        commentIds: ids,
+        anchorTop: anchor?.anchorTop ?? contentHeight + 24,
+        anchorBottom: anchor?.anchorBottom ?? contentHeight + 48,
+      };
+    });
+  }, [
+    isControlled,
+    isEditableReview,
+    commentGroups,
+    comments,
+    reviewSuggestions,
+    contentHeight,
+  ]);
+
+  useEffect(() => {
+    if (!editor || !isControlled) return;
+    const update = () => {
+      measureLayout();
+      refreshCriticChanges();
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(editor.view.dom);
+    return () => observer.disconnect();
+  }, [editor, isControlled, measureLayout, refreshCriticChanges]);
+
   useEffect(() => {
     onEditorReady?.(editor);
 
@@ -1274,10 +2860,43 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     setSelectedChangeId((current) =>
       getPreferredCriticChangeId(activeChangeIds, current),
     );
+    const preferred = getPreferredCriticChangeId(
+      activeChangeIds,
+      selectedChangeIdRef.current,
+    );
+    if (preferred) {
+      editableReviewRef.current?.onActiveChangeIdChange?.(preferred);
+    }
   }, [activeChangeIds]);
 
+  const prevEditableActiveChangeRef = useRef<{
+    id: string | null;
+    nonce: number;
+  } | null>(null);
   useEffect(() => {
-    if (!editor) return;
+    if (!isEditableReview) return;
+    const nextId = editableReview?.activeChangeId ?? null;
+    const nextNonce = editableReview?.activeChangeFocusNonce ?? 0;
+    const previous = prevEditableActiveChangeRef.current;
+    if (previous && previous.id === nextId && previous.nonce === nextNonce) {
+      return;
+    }
+    prevEditableActiveChangeRef.current = { id: nextId, nonce: nextNonce };
+    setSelectedChangeId(nextId);
+    if (nextId && selectedCommentIdRef.current) {
+      const attached = reviewSuggestionsRef.current
+        .find((item) => item.changeId === nextId)
+        ?.commentIds.includes(selectedCommentIdRef.current);
+      if (!attached) setSelectedCommentId(null);
+    }
+  }, [
+    editableReview?.activeChangeFocusNonce,
+    editableReview?.activeChangeId,
+    isEditableReview,
+  ]);
+
+  useEffect(() => {
+    if (!editor || isControlled || isEditableReview) return;
 
     frontmatterRef.current = parsedContent.frontmatter;
     endmatterRef.current = parsedContent.endmatter;
@@ -1287,16 +2906,50 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     setHoveredCommentId(null);
     setSelectedChangeId(null);
     setHoveredChangeId(null);
-    setDraftSuggestion(null);
     setPendingFocusCommentId(null);
 
     const nextDoc = parsedContent.doc;
-    if (JSON.stringify(editor.getJSON()) !== JSON.stringify(nextDoc)) {
+    if (
+      JSON.stringify(reviewDocumentJSON(editor.state.doc)) !==
+      JSON.stringify(nextDoc)
+    ) {
       editor.commands.setContent(nextDoc, { emitUpdate: false });
     }
 
     refreshCriticChanges();
-  }, [editor, parsedContent, refreshCriticChanges]);
+  }, [
+    editor,
+    isControlled,
+    isEditableReview,
+    parsedContent,
+    refreshCriticChanges,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!editor || !controlledReview?.doc) {
+      lastControlledDocumentRef.current = null;
+      return;
+    }
+    // Compare supplied schema nodes: native plugins add default attributes and
+    // a trailing paragraph. Those normalizations must not reset selection when
+    // an unrelated comment is saved.
+    const nextDoc = editor.schema.nodeFromJSON(controlledReview.doc);
+    const previous = lastControlledDocumentRef.current;
+    if (previous?.editor === editor && previous.doc.eq(nextDoc)) return;
+    lastControlledDocumentRef.current = { editor, doc: nextDoc };
+    if (!editor.state.doc.eq(nextDoc)) {
+      editor.commands.setContent(controlledReview.doc, { emitUpdate: false });
+    }
+    refreshCriticChanges();
+    measureLayout();
+  }, [editor, controlledReview?.doc, refreshCriticChanges, measureLayout]);
+
+  useEffect(() => {
+    if (!controlledReview?.comments) return;
+    commentsRef.current = controlledReview.comments;
+    refreshCriticChanges();
+    measureLayout();
+  }, [controlledReview?.comments, refreshCriticChanges, measureLayout]);
 
   useEffect(() => {
     if (!editor || !selected || !focusRequestKey) return;
@@ -1327,7 +2980,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       : null;
 
     editor.view.dispatch(
-      editor.state.tr.setMeta(commentHighlightPluginKey, {
+      highlightTransaction(editor).setMeta(commentHighlightPluginKey, {
         selectedCommentId,
         hoveredCommentId: effectiveHoveredCommentId,
       }),
@@ -1340,7 +2993,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     const effectiveHoveredChangeId = selectedChangeId ? hoveredChangeId : null;
 
     editor.view.dispatch(
-      editor.state.tr.setMeta(criticChangeHighlightPluginKey, {
+      highlightTransaction(editor).setMeta(criticChangeHighlightPluginKey, {
         selectedChangeId,
         hoveredChangeId: effectiveHoveredChangeId,
       }),
@@ -1349,99 +3002,97 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
   useEffect(() => {
     if (!editor) return;
-
-    const anchorElements = editor.view.dom.querySelectorAll<HTMLElement>(
-      ".comment-anchor[data-comment-ids]",
-    );
-    const cleanupCallbacks: Array<() => void> = [];
-
-    for (const anchor of anchorElements) {
-      const commentIds = parseCommentIds(anchor.dataset.commentIds);
-      if (commentIds.length === 0) continue;
-
-      const handleMouseEnter = () => {
-        const nextCommentId = getPreferredCommentId(
-          commentIds,
-          selectedCommentIdRef.current,
-        );
-        if (nextCommentId) {
-          setHoveredCommentId(nextCommentId);
-        }
-      };
-
-      const handleMouseLeave = () => {
+    const root = editor.view.dom;
+    // Delegate events so new rendered nodes work without resetting selection or
+    // reattaching handlers whenever controlled comments/decisions are saved.
+    const findAnchor = (target: EventTarget | null, selector: string) => {
+      if (!(target instanceof Element)) return null;
+      const element = target.closest<HTMLElement>(selector);
+      return element && root.contains(element) ? element : null;
+    };
+    const handleMouseOver = (event: MouseEvent) => {
+      const comment = findAnchor(
+        event.target,
+        ".comment-anchor[data-comment-ids]",
+      );
+      const ids = parseCommentIds(comment?.dataset.commentIds);
+      const commentId = getPreferredCommentId(
+        ids,
+        selectedCommentIdRef.current,
+      );
+      if (commentId) setHoveredCommentId(commentId);
+      const change = findAnchor(
+        event.target,
+        ".critic-change[data-critic-change-id]",
+      );
+      if (change?.dataset.criticChangeId)
+        setHoveredChangeId(change.dataset.criticChangeId);
+    };
+    const handleMouseOut = (event: MouseEvent) => {
+      const comment = findAnchor(
+        event.target,
+        ".comment-anchor[data-comment-ids]",
+      );
+      if (
+        comment &&
+        (!(event.relatedTarget instanceof Node) ||
+          !comment.contains(event.relatedTarget))
+      ) {
+        const ids = parseCommentIds(comment.dataset.commentIds);
         setHoveredCommentId((current) =>
-          current && commentIds.includes(current) ? null : current,
+          current && ids.includes(current) ? null : current,
         );
-      };
-
-      const handleClick = () => {
-        const nextCommentId = getPreferredCommentId(
-          commentIds,
-          selectedCommentIdRef.current,
+      }
+      const change = findAnchor(
+        event.target,
+        ".critic-change[data-critic-change-id]",
+      );
+      if (
+        change &&
+        (!(event.relatedTarget instanceof Node) ||
+          !change.contains(event.relatedTarget))
+      ) {
+        setHoveredChangeId((current) =>
+          current === change.dataset.criticChangeId ? null : current,
         );
-        if (nextCommentId) {
-          setSelectedCommentId(nextCommentId);
-        }
-      };
-
-      anchor.addEventListener("mouseenter", handleMouseEnter);
-      anchor.addEventListener("mouseleave", handleMouseLeave);
-      anchor.addEventListener("click", handleClick);
-      cleanupCallbacks.push(() => {
-        anchor.removeEventListener("mouseenter", handleMouseEnter);
-        anchor.removeEventListener("mouseleave", handleMouseLeave);
-        anchor.removeEventListener("click", handleClick);
-      });
-    }
-
-    return () => {
-      for (const cleanup of cleanupCallbacks) {
-        cleanup();
       }
     };
-  }, [editor]);
-
-  useEffect(() => {
-    if (!editor) return;
-
-    const changeElements = editor.view.dom.querySelectorAll<HTMLElement>(
-      ".critic-change[data-critic-change-id]",
-    );
-    const cleanupCallbacks: Array<() => void> = [];
-
-    for (const element of changeElements) {
-      const changeId = element.dataset.criticChangeId;
-      if (!changeId) continue;
-
-      const handleMouseEnter = () => {
-        setHoveredChangeId(changeId);
-      };
-
-      const handleMouseLeave = () => {
-        setHoveredChangeId((current) =>
-          current === changeId ? null : current,
-        );
-      };
-
-      const handleClick = () => {
-        setSelectedChangeId(changeId);
-      };
-
-      element.addEventListener("mouseenter", handleMouseEnter);
-      element.addEventListener("mouseleave", handleMouseLeave);
-      element.addEventListener("click", handleClick);
-      cleanupCallbacks.push(() => {
-        element.removeEventListener("mouseenter", handleMouseEnter);
-        element.removeEventListener("mouseleave", handleMouseLeave);
-        element.removeEventListener("click", handleClick);
-      });
-    }
-
-    return () => {
-      for (const cleanup of cleanupCallbacks) {
-        cleanup();
+    const handleClick = (event: MouseEvent) => {
+      const clickedChangeId =
+        event.target instanceof Node
+          ? findChangeIdFromElement(event.target, root)
+          : null;
+      const comment = findAnchor(
+        event.target,
+        ".comment-anchor[data-comment-ids]",
+      );
+      const id = getPreferredCommentId(
+        parseCommentIds(comment?.dataset.commentIds),
+        selectedCommentIdRef.current,
+      );
+      if (id) {
+        setSelectedCommentId(id);
+        if (!clickedChangeId) {
+          const attached = selectedChangeIdRef.current
+            ? reviewSuggestionsRef.current
+                .find((item) => item.changeId === selectedChangeIdRef.current)
+                ?.commentIds.includes(id)
+            : false;
+          if (!attached) setSelectedChangeId(null);
+        }
       }
+      if (clickedChangeId) {
+        setSelectedChangeId(clickedChangeId);
+        editableReviewRef.current?.onActiveChangeIdChange?.(clickedChangeId);
+      }
+    };
+    root.addEventListener("mouseover", handleMouseOver);
+    root.addEventListener("mouseout", handleMouseOut);
+    root.addEventListener("click", handleClick);
+    return () => {
+      root.removeEventListener("mouseover", handleMouseOver);
+      root.removeEventListener("mouseout", handleMouseOut);
+      root.removeEventListener("click", handleClick);
     };
   }, [editor]);
 
@@ -1472,24 +3123,42 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     const currentEditor = editorRef.current;
     if (!currentEditor || currentEditor.state.selection.empty) return;
 
-    const existingIds = getSelectionCommentIds(currentEditor);
-    const comment = createCriticComment(undefined, {
-      existingComments: commentsRef.current.values(),
-    });
+    const comment = createCriticComment(
+      editableReviewRef.current ? { id: createPrivateCommentId() } : undefined,
+      {
+        existingComments: [
+          ...commentsRef.current.values(),
+          ...literalFrontmatterReviewIds(currentEditor.state.doc).map((id) => ({
+            id,
+          })),
+        ],
+      },
+    );
+    const anchor = capturePrivateCommentAnchor(
+      currentEditor.state.doc,
+      currentEditor.state.selection.from,
+      currentEditor.state.selection.to,
+    );
     const nextComments = new Map(commentsRef.current);
     nextComments.set(comment.id, comment);
     commentsRef.current = nextComments;
+    if (anchor)
+      editableReviewRef.current?.uiDraftStore?.setComment(comment.id, {
+        value: "",
+        original: "",
+        editing: true,
+        target: comment,
+        anchor,
+      });
     setComments(nextComments);
     setNewCommentDraftIds((current) =>
       current.includes(comment.id) ? current : [...current, comment.id],
     );
 
     suppressNextMarkdownUpdateRef.current = true;
-    currentEditor
-      .chain()
-      .focus()
-      .setCommentRef({ commentIds: [...existingIds, comment.id] })
-      .run();
+    const chain = currentEditor.chain().focus();
+    if (editableReviewRef.current) chain.setMeta("addToHistory", false);
+    chain.setCommentRef({ commentIds: [comment.id] }).run();
     if (suppressNextMarkdownUpdateRef.current) {
       suppressNextMarkdownUpdateRef.current = false;
     }
@@ -1501,128 +3170,22 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     });
   }, [measureLayout]);
 
-  const handleSuggestDeletion = useCallback(() => {
-    const currentEditor = editorRef.current;
-    if (!currentEditor || currentEditor.state.selection.empty) return;
-
-    const change = createCriticChange("deletion", undefined, {
-      existingChanges: getDocumentCriticChanges(currentEditor),
-    });
-
-    currentEditor.chain().focus().setCriticChange(change).run();
-    emitMarkdownChange(currentEditor.getJSON());
-    refreshCriticChanges();
-  }, [emitMarkdownChange, refreshCriticChanges]);
-
-  const handleSuggestReplacement = useCallback(() => {
-    const currentEditor = editorRef.current;
-    if (!currentEditor || currentEditor.state.selection.empty) return;
-
-    const { from, to } = currentEditor.state.selection;
-    setDraftSuggestion({
-      type: "replacement",
-      from,
-      to,
-      sourceText: currentEditor.state.doc.textBetween(from, to, "\n"),
-      text: "",
-    });
-  }, []);
-
-  const applyDraftSuggestion = useCallback(() => {
-    const currentEditor = editorRef.current;
-    if (!currentEditor || !draftSuggestion) return;
-
-    const nextText = draftSuggestion.text;
-    if (!nextText) {
-      setDraftSuggestion(null);
-      return;
-    }
-
-    if (draftSuggestion.type === "insertion") {
-      const change = createCriticChange("addition", undefined, {
-        existingChanges: getDocumentCriticChanges(currentEditor),
-      });
-
-      currentEditor
-        .chain()
-        .focus()
-        .insertContentAt(draftSuggestion.from, {
-          type: "text",
-          text: nextText,
-          marks: [
-            {
-              type: "criticChange",
-              attrs: change,
-            },
-          ],
-        })
-        .run();
-      setSelectedChangeId(change.changeId);
-      setDraftSuggestion(null);
-      emitMarkdownChange(currentEditor.getJSON());
-      refreshCriticChanges();
-      return;
-    }
-
-    const change = createCriticChange("substitution-old", undefined, {
-      existingChanges: getDocumentCriticChanges(currentEditor),
-    });
-    const replacementChange: CriticChangeAttrs = {
-      ...change,
-      kind: "substitution-new",
-    };
-
-    currentEditor
-      .chain()
-      .focus()
-      .setTextSelection({ from: draftSuggestion.from, to: draftSuggestion.to })
-      .setCriticChange(change)
-      .insertContentAt(draftSuggestion.to, {
-        type: "text",
-        text: nextText,
-        marks: [
-          {
-            type: "criticChange",
-            attrs: replacementChange,
-          },
-        ],
-      })
-      .run();
-    setSelectedChangeId(change.changeId);
-    setDraftSuggestion(null);
-    emitMarkdownChange(currentEditor.getJSON());
-    refreshCriticChanges();
-  }, [draftSuggestion, emitMarkdownChange, refreshCriticChanges]);
-
-  const handleSuggestInsertion = useCallback(() => {
-    const currentEditor = editorRef.current;
-    if (!currentEditor) return;
-
-    const { from } = currentEditor.state.selection;
-    const before = currentEditor.state.doc.textBetween(
-      Math.max(1, from - 24),
-      from,
-      " ",
-    );
-    const after = currentEditor.state.doc.textBetween(
-      from,
-      Math.min(currentEditor.state.doc.content.size, from + 24),
-      " ",
-    );
-
-    setDraftSuggestion({
-      type: "insertion",
-      from,
-      to: from,
-      sourceText: `${before}▮${after}`.trim(),
-      text: "",
-    });
-  }, []);
-
   const updateComment = useCallback(
     (commentId: string, updater: (comment: CriticComment) => CriticComment) => {
       const existingComment = commentsRef.current.get(commentId);
       if (!existingComment) return;
+      const controlled = controlledReviewRef.current;
+      if (controlled) {
+        if (!controlled.disabled)
+          controlled.onUpdateComment(
+            commentId,
+            updater(existingComment).content,
+          );
+        setNewCommentDraftIds((current) =>
+          current.filter((id) => id !== commentId),
+        );
+        return;
+      }
 
       const nextComments = new Map(commentsRef.current);
       nextComments.set(commentId, updater(existingComment));
@@ -1631,22 +3194,50 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       setNewCommentDraftIds((current) =>
         current.filter((currentCommentId) => currentCommentId !== commentId),
       );
+      editableReviewRef.current?.onCommentsChange(nextComments);
       emitMarkdownChange(undefined, nextComments);
     },
     [emitMarkdownChange],
   );
 
+  const createControlledReply = useCallback(
+    (changeId: string | null, parentId: string) => {
+      const controlled = controlledReviewRef.current;
+      if (!controlled || controlled.disabled) return;
+      const id = controlled.onCreateComment(changeId, parentId);
+      if (!id) return;
+      setSelectedCommentId(id);
+      setHoveredCommentId(null);
+      setPendingFocusCommentId(id);
+      setNewCommentDraftIds((current) => [...current, id]);
+      if (changeId) setSelectedChangeId(changeId);
+    },
+    [],
+  );
+
   const replyToComment = useCallback(
     (commentId: string) => {
+      if (controlledReviewRef.current) {
+        createControlledReply(null, commentId);
+        return;
+      }
       const currentEditor = editorRef.current;
       if (!currentEditor) return;
 
       const comment = createCriticComment(
         {
           parentCommentId: commentId,
+          ...(editableReviewRef.current
+            ? { id: createPrivateCommentId() }
+            : {}),
         },
         {
-          existingComments: commentsRef.current.values(),
+          existingComments: [
+            ...commentsRef.current.values(),
+            ...literalFrontmatterReviewIds(currentEditor.state.doc).map(
+              (id) => ({ id }),
+            ),
+          ],
         },
       );
       suppressNextMarkdownUpdateRef.current = true;
@@ -1654,11 +3245,12 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
         currentEditor,
         commentId,
         [comment.id],
+        Boolean(editableReviewRef.current),
       );
       if (suppressNextMarkdownUpdateRef.current) {
         suppressNextMarkdownUpdateRef.current = false;
       }
-      if (!nextAnchorCommentIds) return;
+      if (!nextAnchorCommentIds && !editableReviewRef.current) return;
 
       const nextComments = new Map(commentsRef.current);
       nextComments.set(comment.id, comment);
@@ -1667,86 +3259,216 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       setSelectedCommentId(comment.id);
       setHoveredCommentId(null);
       setPendingFocusCommentId(comment.id);
+      if (editableReviewRef.current)
+        setNewCommentDraftIds((ids) => [...ids, comment.id]);
+      editableReviewRef.current?.uiDraftStore?.setComment(comment.id, {
+        value: "",
+        original: "",
+        editing: true,
+        target: comment,
+      });
       requestAnimationFrame(() => {
         measureLayout();
       });
     },
-    [measureLayout],
+    [createControlledReply, measureLayout],
   );
 
-  const removeSuggestionComments = useCallback(
-    (changeId: string, currentEditor: Editor) => {
-      const directCommentIds = [...commentsRef.current.values()]
-        .filter((comment) => comment.parentCommentId === changeId)
-        .map((comment) => comment.id);
-      const commentIdsToDelete = [
-        ...directCommentIds,
-        ...directCommentIds.flatMap((commentId) =>
-          getCommentDescendantIds(commentId, commentsRef.current),
-        ),
-      ];
+  const decideNativeSuggestions = useCallback(
+    (changeIds: string[], decision: ReviewDecision) => {
+      const currentEditor = editorRef.current;
+      if (!currentEditor || !changeIds.length) return false;
+      const tr = currentEditor.state.tr;
+      if (!applySuggestionDecisions(tr, changeIds, decision)) return false;
 
-      if (commentIdsToDelete.length === 0) return commentsRef.current;
-
-      const nextComments = new Map(commentsRef.current);
-      for (const id of commentIdsToDelete) {
-        nextComments.delete(id);
+      const resolvedSource = resolveSuggestionsSource(
+        currentMarkdownRef.current,
+        changeIds,
+        decision,
+      );
+      const existing = commentsRef.current;
+      const resolvedIds = new Set(changeIds);
+      const removedIds = new Set<string>();
+      for (const { id, parentCommentId } of existing.values()) {
+        if (!parentCommentId || !resolvedIds.has(parentCommentId)) continue;
+        removedIds.add(id);
+        for (const replyId of getCommentDescendantIds(id, existing))
+          removedIds.add(replyId);
+      }
+      let nextComments = existing;
+      const markType = tr.doc.type.schema.marks.commentRef;
+      if (removedIds.size > 0) {
+        nextComments = new Map(existing);
+        for (const id of removedIds) nextComments.delete(id);
+        if (markType) {
+          tr.doc.descendants((node, pos) => {
+            if (!node.isText) return;
+            const mark = markType.isInSet(node.marks);
+            if (!mark) return;
+            const ids = mark.attrs.commentIds as string[];
+            const remaining = ids.filter((id) => !removedIds.has(id));
+            if (remaining.length === ids.length) return;
+            tr.removeMark(pos, pos + node.nodeSize, mark);
+            if (remaining.length > 0) {
+              tr.addMark(
+                pos,
+                pos + node.nodeSize,
+                markType.create({ commentIds: remaining }),
+              );
+            }
+          });
+        }
       }
 
-      const chain = currentEditor.chain().focus();
-      for (const id of commentIdsToDelete) {
-        chain.removeCommentId(id);
+      // Save once, with the matching source and reply metadata. The complete
+      // operation is a single editor history event.
+      resolvingSuggestionRef.current = true;
+      try {
+        currentEditor.view.dispatch(
+          closeHistory(tr).setMeta(explicitReviewEdit, true),
+        );
+        currentEditor.view.dispatch(closeHistory(currentEditor.state.tr));
+        currentEditor.commands.focus();
+        if (nextComments !== existing) {
+          commentsRef.current = nextComments;
+          setComments(nextComments);
+        }
+        if (resolvedSource !== null) {
+          currentMarkdownRef.current = resolvedSource;
+          endmatterRef.current =
+            splitYamlDocumentMetadata(resolvedSource).endmatter;
+          onMarkdownChange(resolvedSource);
+        } else {
+          emitMarkdownChange(
+            reviewDocumentJSON(currentEditor.state.doc),
+            nextComments,
+          );
+        }
+        setSelectedChangeId((id) => (id && resolvedIds.has(id) ? null : id));
+        setHoveredChangeId((id) => (id && resolvedIds.has(id) ? null : id));
+        refreshCriticChanges();
+        return true;
+      } finally {
+        resolvingSuggestionRef.current = false;
       }
-      chain.run();
-
-      commentsRef.current = nextComments;
-      setComments(nextComments);
-      return nextComments;
     },
-    [],
+    [emitMarkdownChange, onMarkdownChange, refreshCriticChanges],
+  );
+
+  const decideSuggestion = useCallback(
+    (changeId: string, decision: ReviewDecision) => {
+      const controlled = controlledReviewRef.current;
+      if (controlled) {
+        if (controlled.canDecide && !controlled.disabled) {
+          if (decision === "accept") controlled.onAccept(changeId);
+          else controlled.onReject(changeId);
+        }
+        return;
+      }
+      const currentEditor = editorRef.current;
+      if (!currentEditor) return;
+      const live = editableReviewRef.current;
+      if (!live) {
+        decideNativeSuggestions([changeId], decision);
+        return;
+      }
+      if (live.disabled) return;
+      const applyNative = () => {
+        if (currentEditor.isDestroyed) return;
+        const command =
+          decision === "accept" ? "acceptCriticChange" : "rejectCriticChange";
+        currentEditor.view.dispatch(closeHistory(currentEditor.state.tr));
+        currentEditor.commands[command](changeId);
+        currentEditor.view.dispatch(closeHistory(currentEditor.state.tr));
+      };
+      const handle = decision === "accept" ? live.onAccept : live.onReject;
+      if (!handle(changeId, applyNative)) applyNative();
+      setSelectedChangeId((id) => (id === changeId ? null : id));
+      setHoveredChangeId((id) => (id === changeId ? null : id));
+      refreshCriticChanges();
+    },
+    [decideNativeSuggestions, refreshCriticChanges],
+  );
+
+  function decideAllNativeSuggestions(decision: ReviewDecision) {
+    const currentEditor = editorRef.current;
+    if (currentEditor) {
+      decideNativeSuggestions(
+        [...suggestionPositions(currentEditor.state.doc).keys()],
+        decision,
+      );
+    }
+  }
+
+  const decideSuggestions = useCallback(
+    (changeIds: string[], decision: ReviewDecision) => {
+      const ids = [...new Set(changeIds)];
+      if (!ids.length) return;
+      const controlled = controlledReviewRef.current;
+      if (controlled) {
+        if (controlled.canDecide && !controlled.disabled) {
+          for (const id of ids) {
+            if (decision === "accept") controlled.onAccept(id);
+            else controlled.onReject(id);
+          }
+        }
+        return;
+      }
+      const currentEditor = editorRef.current;
+      if (!currentEditor) return;
+      const live = editableReviewRef.current;
+      if (!live) {
+        decideNativeSuggestions(ids, decision);
+        return;
+      }
+      if (live.disabled) return;
+      const singleId = ids.length === 1 ? ids[0] : undefined;
+      if (singleId !== undefined) {
+        decideSuggestion(singleId, decision);
+        return;
+      }
+      if (live.onDecideMany?.(ids, decision)) {
+        const resolved = new Set(ids);
+        setSelectedChangeId((id) => (id && resolved.has(id) ? null : id));
+        setHoveredChangeId((id) => (id && resolved.has(id) ? null : id));
+        refreshCriticChanges();
+      }
+    },
+    [decideNativeSuggestions, decideSuggestion, refreshCriticChanges],
   );
 
   const acceptSuggestion = useCallback(
-    (changeId: string) => {
-      const currentEditor = editorRef.current;
-      if (!currentEditor) return;
-
-      currentEditor.chain().focus().acceptCriticChange(changeId).run();
-      const nextComments = removeSuggestionComments(changeId, currentEditor);
-      setSelectedChangeId((current) => (current === changeId ? null : current));
-      setHoveredChangeId((current) => (current === changeId ? null : current));
-      emitMarkdownChange(currentEditor.getJSON(), nextComments);
-      refreshCriticChanges();
-    },
-    [emitMarkdownChange, refreshCriticChanges, removeSuggestionComments],
+    (changeId: string) => decideSuggestion(changeId, "accept"),
+    [decideSuggestion],
   );
-
   const rejectSuggestion = useCallback(
-    (changeId: string) => {
-      const currentEditor = editorRef.current;
-      if (!currentEditor) return;
-
-      currentEditor.chain().focus().rejectCriticChange(changeId).run();
-      const nextComments = removeSuggestionComments(changeId, currentEditor);
-      setSelectedChangeId((current) => (current === changeId ? null : current));
-      setHoveredChangeId((current) => (current === changeId ? null : current));
-      emitMarkdownChange(currentEditor.getJSON(), nextComments);
-      refreshCriticChanges();
-    },
-    [emitMarkdownChange, refreshCriticChanges, removeSuggestionComments],
+    (changeId: string) => decideSuggestion(changeId, "reject"),
+    [decideSuggestion],
   );
 
   const replyToSuggestion = useCallback(
     (changeId: string) => {
+      if (controlledReviewRef.current) {
+        createControlledReply(changeId, changeId);
+        return;
+      }
       const currentEditor = editorRef.current;
       if (!currentEditor) return;
 
       const comment = createCriticComment(
         {
           parentCommentId: changeId,
+          ...(editableReviewRef.current
+            ? { id: createPrivateCommentId() }
+            : {}),
         },
         {
-          existingComments: commentsRef.current.values(),
+          existingComments: [
+            ...commentsRef.current.values(),
+            ...literalFrontmatterReviewIds(currentEditor.state.doc).map(
+              (id) => ({ id }),
+            ),
+          ],
         },
       );
       suppressNextMarkdownUpdateRef.current = true;
@@ -1754,32 +3476,46 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
         currentEditor,
         changeId,
         [comment.id],
+        Boolean(editableReviewRef.current),
       );
       if (suppressNextMarkdownUpdateRef.current) {
         suppressNextMarkdownUpdateRef.current = false;
       }
-      if (!didAddCommentId) {
+      if (!didAddCommentId && !editableReviewRef.current) {
         return;
       }
 
       const nextComments = new Map(commentsRef.current);
       nextComments.set(comment.id, comment);
       commentsRef.current = nextComments;
+      editableReviewRef.current?.uiDraftStore?.setComment(comment.id, {
+        value: "",
+        original: "",
+        editing: true,
+        target: comment,
+      });
       setComments(nextComments);
       setSelectedChangeId(changeId);
       setSelectedCommentId(comment.id);
       setHoveredCommentId(null);
       setPendingFocusCommentId(comment.id);
+      if (editableReviewRef.current)
+        setNewCommentDraftIds((ids) => [...ids, comment.id]);
       refreshCriticChanges();
       requestAnimationFrame(() => {
         measureLayout();
       });
     },
-    [measureLayout, refreshCriticChanges],
+    [createControlledReply, measureLayout, refreshCriticChanges],
   );
 
   const deleteComment = useCallback(
     (commentId: string) => {
+      const controlled = controlledReviewRef.current;
+      if (controlled) {
+        if (!controlled.disabled) controlled.onDeleteComment(commentId);
+        return;
+      }
       const currentEditor = editorRef.current;
       if (!currentEditor) return;
 
@@ -1796,11 +3532,13 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       commentsRef.current = nextComments;
       setComments(nextComments);
 
-      const chain = currentEditor.chain().focus();
-      for (const id of commentIdsToDelete) {
-        chain.removeCommentId(id);
+      if (editableReviewRef.current) {
+        editableReviewRef.current.onCommentsChange(nextComments);
+      } else {
+        const chain = currentEditor.chain().focus();
+        for (const id of commentIdsToDelete) chain.removeCommentId(id);
+        chain.run();
       }
-      chain.run();
       setSelectedCommentId((current) =>
         current && deletedIds.has(current) ? null : current,
       );
@@ -1813,7 +3551,10 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       setNewCommentDraftIds((current) =>
         current.filter((commentId) => !deletedIds.has(commentId)),
       );
-      emitMarkdownChange(currentEditor.getJSON(), nextComments);
+      emitMarkdownChange(
+        reviewDocumentJSON(currentEditor.state.doc),
+        nextComments,
+      );
       requestAnimationFrame(() => {
         measureLayout();
       });
@@ -1823,11 +3564,18 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
   const selectComment = useCallback((commentId: string) => {
     setSelectedCommentId(commentId);
+    const attached = selectedChangeIdRef.current
+      ? reviewSuggestionsRef.current
+          .find((item) => item.changeId === selectedChangeIdRef.current)
+          ?.commentIds.includes(commentId)
+      : false;
+    if (!attached) setSelectedChangeId(null);
   }, []);
 
   const selectSuggestion = useCallback((changeId: string) => {
     setSelectedChangeId(changeId);
     setSelectedCommentId(null);
+    editableReviewRef.current?.onActiveChangeIdChange?.(changeId);
   }, []);
 
   const focusComment = useCallback((commentId: string) => {
@@ -1835,6 +3583,12 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     if (!currentEditor) return;
 
     setSelectedCommentId(commentId);
+    const attached = selectedChangeIdRef.current
+      ? reviewSuggestionsRef.current
+          .find((item) => item.changeId === selectedChangeIdRef.current)
+          ?.commentIds.includes(commentId)
+      : false;
+    if (!attached) setSelectedChangeId(null);
 
     const range = findCommentRange(currentEditor, commentId);
     if (range) {
@@ -1858,9 +3612,18 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
     setSelectedChangeId(changeId);
     setSelectedCommentId(null);
+    editableReviewRef.current?.onActiveChangeIdChange?.(changeId);
 
     const range = getCriticChangeRange(currentEditor, changeId);
-    if (!range) return;
+    if (!range) {
+      const element = [
+        ...currentEditor.view.dom.querySelectorAll<HTMLElement>(
+          ".critic-change[data-critic-change-id]",
+        ),
+      ].find((item) => item.dataset.criticChangeId === changeId);
+      element?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
 
     currentEditor.commands.focus(undefined, { scrollIntoView: false });
     currentEditor.view.dispatch(
@@ -1870,9 +3633,89 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     );
   }, []);
 
-  const hasReviewRail = comments.size > 0 || criticChanges.length > 0;
+  // Comparison versions share one reading column, even without visible cards.
+  const hasReviewColumn =
+    reserveReviewColumn ?? (isControlled || isEditableReview || hasReviewRail);
   const documentShellRef =
-    useReviewLayoutShiftAnimation<HTMLDivElement>(hasReviewRail);
+    useReviewLayoutShiftAnimation<HTMLDivElement>(hasReviewColumn);
+  useEffect(() => {
+    void isWideReview;
+    if (!isControlled && !isEditableReview) return;
+    const frame = requestAnimationFrame(() => {
+      measureLayout();
+      refreshCriticChanges();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [
+    isControlled,
+    isEditableReview,
+    isWideReview,
+    measureLayout,
+    refreshCriticChanges,
+  ]);
+  useEffect(() => {
+    const shell = documentShellRef.current;
+    if (!shell || !editor) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const decision = reviewShortcut(event);
+      const target = event.target;
+      if (!decision || !(target instanceof Element)) return;
+      if (target.closest("input, textarea, select, [role=dialog]")) return;
+      const card = target.closest<HTMLElement>("[data-suggestion-change-id]");
+      if (!card && !editor.view.dom.contains(target)) return;
+      if (card && target.closest("[contenteditable=true]")) return;
+      const controlled = controlledReviewRef.current;
+      const live = editableReviewRef.current;
+      if (
+        (controlled && (!controlled.canDecide || controlled.disabled)) ||
+        live?.disabled
+      )
+        return;
+      const isPending = (id: string | null | undefined): id is string =>
+        !!id &&
+        (controlled
+          ? controlled.suggestions.some((item) => item.changeId === id)
+          : live?.suggestions.some((item) => item.changeId === id) ||
+            suggestionPositions(editor.state.doc).has(id));
+      const id = [
+        card?.dataset.suggestionChangeId,
+        selectedChangeIdRef.current,
+        ...getSelectionCriticChangeIds(editor),
+        live?.activeChangeId ?? controlled?.activeChangeId,
+      ].find(isPending);
+      if (!id) return;
+      event.preventDefault();
+      if (!event.repeat) decideSuggestion(id, decision);
+    };
+    shell.addEventListener("keydown", onKeyDown);
+    return () => shell.removeEventListener("keydown", onKeyDown);
+  }, [decideSuggestion, documentShellRef, editor]);
+
+  const editablePendingChangeIds = editableReview?.pendingChangeIds;
+  const pendingChangeIds = useMemo(
+    () =>
+      editablePendingChangeIds ??
+      (isControlled
+        ? undefined
+        : new Set(reviewSuggestions.map((item) => item.changeId))),
+    [editablePendingChangeIds, isControlled, reviewSuggestions],
+  );
+  const getSelectedChangeIds = useCallback(
+    (currentEditor: Editor) =>
+      collectSelectedReviewChangeIds({
+        doc: currentEditor.state.doc,
+        selection: currentEditor.state.selection,
+        referenceChanges: editableReviewRef.current?.referenceChanges,
+        pendingIds: pendingChangeIds,
+        domSelection: window.getSelection(),
+        editorDom: currentEditor.view.dom as HTMLElement,
+        orderedIds: editableReviewRef.current?.orderedChangeIds,
+      }),
+    [pendingChangeIds],
+  );
+  const canDecideFromMenu =
+    !isControlled && interactionMode !== "viewing" && !editableReview?.disabled;
+
   const activeComments = activeCommentIds
     .map((commentId) => comments.get(commentId))
     .filter((comment): comment is CriticComment => Boolean(comment));
@@ -1883,9 +3726,9 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     layout === "embedded-demo"
       ? "grid grid-cols-1 gap-3 p-4 min-[900px]:grid-cols-[minmax(0,min(100%,42rem))_minmax(13rem,16rem)] min-[900px]:items-start min-[900px]:justify-start"
       : "review-layout-grid",
-    !hasReviewRail && "document-page-shell-no-comments",
+    !hasReviewColumn && "document-page-shell-no-comments",
     layout !== "embedded-demo" &&
-      !hasReviewRail &&
+      !hasReviewColumn &&
       "review-layout-grid--centered",
   );
   const documentMainClass = cn(
@@ -1897,13 +3740,17 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   const contentInsetClass = layout === "embedded-demo" ? "pb-0" : "pb-24";
   const fallbackClass = cn(
     "document-comment-fallback mb-4",
-    layout === "embedded-demo" ? "hidden" : "min-[1100px]:hidden",
+    isControlled || isEditableReview || layout === "embedded-demo"
+      ? "hidden"
+      : "min-[700px]:hidden",
   );
   const reviewRailClass = cn(
     "document-comment-rail",
     layout === "embedded-demo"
       ? "block px-4 pb-4 min-[900px]:p-0"
-      : "review-layout-rail hidden min-[1100px]:block",
+      : isControlled || isEditableReview
+        ? "review-layout-rail block pb-6"
+        : "review-layout-rail hidden min-[700px]:block",
   );
 
   return (
@@ -1917,9 +3764,39 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
         className={documentShellClass}
       >
         <div className={documentMainClass}>
+          {!isControlled &&
+            !isEditableReview &&
+            reviewSuggestions.length > 0 && (
+              <div
+                className="mb-3 flex flex-wrap gap-2"
+                role="group"
+                aria-label="Review suggestions"
+              >
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="document-accept-all"
+                  onClick={() => decideAllNativeSuggestions("accept")}
+                >
+                  Accept all
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="document-reject-all"
+                  onClick={() => decideAllNativeSuggestions("reject")}
+                >
+                  Reject all
+                </Button>
+              </div>
+            )}
           {activeComments.length > 0 ? (
             <CommentEditorList
+              autosave={isEditableReview}
               comments={activeComments}
+              readOnly={controlledReview?.disabled}
               className={fallbackClass}
               testId="document-comment-fallback"
               selectedCommentId={selectedCommentId}
@@ -1946,33 +3823,41 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
           <div className={contentInsetClass}>
             <div
               data-testid="document-content-card"
-              className={cn(contentCardClass, "px-10 py-10 sm:px-14 sm:py-14")}
+              className={cn(
+                contentCardClass,
+                "document-content-card px-10 py-10 sm:px-14 sm:py-14",
+              )}
             >
               <EditorContextMenu
-                editor={editor}
+                editor={isControlled ? null : editor}
                 backend={backend}
                 resolveLinkUrl={resolveLinkUrl}
+                pendingChangeIds={pendingChangeIds}
+                getSelectedChangeIds={getSelectedChangeIds}
+                onAcceptChanges={
+                  canDecideFromMenu
+                    ? (ids) => decideSuggestions(ids, "accept")
+                    : undefined
+                }
+                onRejectChanges={
+                  canDecideFromMenu
+                    ? (ids) => decideSuggestions(ids, "reject")
+                    : undefined
+                }
                 onAddComment={
-                  interactionMode === "viewing" ? undefined : handleAddComment
-                }
-                onSuggestDeletion={
-                  interactionMode === "viewing"
+                  isControlled || interactionMode === "viewing"
                     ? undefined
-                    : handleSuggestDeletion
-                }
-                onSuggestReplacement={
-                  interactionMode === "viewing"
-                    ? undefined
-                    : handleSuggestReplacement
-                }
-                onSuggestInsertion={
-                  interactionMode === "viewing"
-                    ? undefined
-                    : handleSuggestInsertion
+                    : handleAddComment
                 }
               >
                 <div data-testid="rich-text-editor">
-                  <EditorContent editor={editor} />
+                  <LinkAffordances
+                    editor={editor}
+                    backend={backend}
+                    beforeNavigate={beforeNavigate}
+                  >
+                    <EditorContent editor={editor} />
+                  </LinkAffordances>
                 </div>
               </EditorContextMenu>
             </div>
@@ -1980,11 +3865,45 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
         </div>
         <DocumentReviewRail
           className={reviewRailClass}
-          layout={layout === "embedded-demo" ? "flow" : "anchored"}
+          layout={
+            layout === "embedded-demo" ||
+            ((isControlled || isEditableReview) && !isWideReview)
+              ? "flow"
+              : "anchored"
+          }
+          reviewControls={
+            controlledReview
+              ? {
+                  canDecide: controlledReview.canDecide,
+                  disabled: controlledReview.disabled,
+                  acceptLabel: controlledReview.acceptLabel,
+                  rejectLabel: controlledReview.rejectLabel,
+                }
+              : isEditableReview
+                ? {
+                    canDecide: true,
+                    disabled: Boolean(editableReview?.disabled),
+                    acceptLabel: (id) =>
+                      editableReview?.suggestions.some(
+                        (item) => item.changeId === id,
+                      )
+                        ? "Keep change: use New wording"
+                        : "Keep suggested edit",
+                    rejectLabel: (id) =>
+                      editableReview?.suggestions.some(
+                        (item) => item.changeId === id,
+                      )
+                        ? "Revert change: use Old wording"
+                        : "Revert suggested edit",
+                    allowDeleteThread: true,
+                  }
+                : undefined
+          }
           testId="document-review-rail"
-          commentGroups={commentGroups}
+          autosaveComments={false}
+          commentGroups={reviewCommentGroups}
           comments={comments}
-          suggestions={criticChanges}
+          suggestions={reviewSuggestions}
           selectedCommentId={selectedCommentId}
           hoveredCommentId={hoveredCommentId}
           selectedChangeId={selectedChangeId}
@@ -2014,15 +3933,6 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
               current === commentId ? null : current,
             );
           }}
-          draftSuggestion={draftSuggestion}
-          onDraftSuggestionTextChange={(text) => {
-            setDraftSuggestion((current) =>
-              current ? { ...current, text } : current,
-            );
-          }}
-          onApplyDraftSuggestion={applyDraftSuggestion}
-          onCancelDraftSuggestion={() => setDraftSuggestion(null)}
-          editor={editor}
         />
       </div>
     </div>
@@ -2057,7 +3967,7 @@ const CodeEditorSurface = memo(function CodeEditorSurface({
     "document-comment-rail pointer-events-none invisible",
     layout === "embedded-demo"
       ? "block px-4 pb-4 min-[900px]:p-0"
-      : "review-layout-rail hidden min-[1100px]:block",
+      : "review-layout-rail hidden min-[700px]:block",
   );
   const documentShellRef =
     useReviewLayoutShiftAnimation<HTMLDivElement>(hasCommentRailSpace);
@@ -2184,7 +4094,14 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
         );
         return { status: "saved" };
       } catch (error) {
-        console.error("Failed to save page:", error);
+        console.error(
+          JSON.stringify({
+            severity: "error",
+            event: "document.save.failed",
+            documentId: page.id,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
         onSaveStateChange("error");
         return { status: "error", error };
       }
@@ -2198,6 +4115,36 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
       saveBlocked,
     ],
   );
+
+  const performSaveRef = useRef(performSave);
+  performSaveRef.current = performSave;
+
+  const flushSave = useCallback((): Promise<ManualSaveResult> => {
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+
+    if (inFlightSaveRef.current) return inFlightSaveRef.current;
+
+    const savePending = async (): Promise<ManualSaveResult> => {
+      while (pendingMarkdownRef.current !== lastAcceptedMarkdownRef.current) {
+        const result = await performSaveRef.current(pendingMarkdownRef.current);
+        if (result.status !== "saved") return result;
+      }
+      onSaveStateChange("saved");
+      return { status: "saved" };
+    };
+
+    const operation = savePending();
+    inFlightSaveRef.current = operation;
+    void operation.finally(() => {
+      if (inFlightSaveRef.current === operation) {
+        inFlightSaveRef.current = null;
+      }
+    });
+    return operation;
+  }, [onSaveStateChange]);
 
   const scheduleSave = useCallback(
     (nextMarkdown: string) => {
@@ -2218,41 +4165,11 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
       onSaveStateChange("saving");
       saveTimer.current = setTimeout(() => {
         saveTimer.current = null;
-        inFlightSaveRef.current = performSave(nextMarkdown).finally(() => {
-          inFlightSaveRef.current = null;
-        });
-        void inFlightSaveRef.current;
+        void flushSave();
       }, 500);
     },
-    [onSaveStateChange, performSave, saveBlocked],
+    [flushSave, onSaveStateChange, saveBlocked],
   );
-
-  const flushSave = useCallback(async (): Promise<ManualSaveResult> => {
-    if (saveTimer.current) {
-      clearTimeout(saveTimer.current);
-      saveTimer.current = null;
-    }
-
-    const currentMarkdown = pendingMarkdownRef.current;
-
-    if (
-      currentMarkdown === lastAcceptedMarkdownRef.current &&
-      !inFlightSaveRef.current
-    ) {
-      onSaveStateChange("saved");
-      return { status: "saved" };
-    }
-
-    if (inFlightSaveRef.current) {
-      await inFlightSaveRef.current;
-      if (pendingMarkdownRef.current === lastAcceptedMarkdownRef.current) {
-        onSaveStateChange("saved");
-        return { status: "saved" };
-      }
-    }
-
-    return await performSave(pendingMarkdownRef.current);
-  }, [onSaveStateChange, performSave]);
 
   useEffect(() => {
     onSaveControllerChange?.({ flushSave });
@@ -2334,8 +4251,8 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
   }, []);
 
   const hasCommentRailSpace = useMemo(
-    () => criticMarkdownHasReviewRail(markdown),
-    [markdown],
+    () => editorViewMode === "code" && criticMarkdownHasReviewRail(markdown),
+    [editorViewMode, markdown],
   );
 
   useEffect(() => {
@@ -2372,6 +4289,7 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
       focusRequestKey={focusRequestKey}
       sourceMarkdown={effectiveRichTextSourceMarkdown}
       onMarkdownChange={handleMarkdownChange}
+      beforeNavigate={async () => (await flushSave()).status === "saved"}
       interactionMode={interactionMode}
       onCommentRailPresenceChange={onCommentRailPresenceChange}
       backend={backend}

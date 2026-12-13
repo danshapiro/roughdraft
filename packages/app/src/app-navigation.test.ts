@@ -92,4 +92,128 @@ describe("app navigation", () => {
       }),
     ).toBeNull();
   });
+
+  it.each([
+    ["other%20file.md", "/home/dan/docs/other file.md"],
+    ["other file.md", "/home/dan/docs/other file.md"],
+    ["other%23file.md", "/home/dan/docs/other#file.md"],
+    ["other%3Ffile.md", "/home/dan/docs/other?file.md"],
+    ["other%25file.md", "/home/dan/docs/other%file.md"],
+    ["100%Accuracy.md", "/home/dan/docs/100%Accuracy.md"],
+    ["caf%C3%A9.md", "/home/dan/docs/café.md"],
+    ["other%20%Accuracy.md", "/home/dan/docs/other %Accuracy.md"],
+    ["caf%C3%A9%Accuracy.md", "/home/dan/docs/café%Accuracy.md"],
+  ])("resolves the encoded Markdown link %s", (href, expectedPath) => {
+    const location = buildLocationForLinkedMarkdownDocument({
+      projectPath: "/home/dan/docs",
+      currentDocumentPath: "source.md",
+      href,
+    });
+    if (!location) throw new Error("Expected a Markdown document location");
+
+    expect(
+      new URL(location, window.location.origin).searchParams.get("path"),
+    ).toBe(expectedPath);
+  });
+
+  it.each([
+    "my#notes",
+    "my?notes",
+    "my%20notes",
+  ])("preserves literal filename characters in directory %s", (directory) => {
+    const location = buildLocationForLinkedMarkdownDocument({
+      projectPath: `/home/dan/${directory}`,
+      currentDocumentPath: "source.md",
+      href: "target.md#section",
+      unified: true,
+    });
+    if (!location) throw new Error("Expected a Markdown document location");
+
+    const url = new URL(location, window.location.origin);
+    expect(url.searchParams.get("path")).toBe(
+      `/home/dan/${directory}/target.md`,
+    );
+    expect(url.searchParams.get("editor")).toBe("unified");
+    expect(url.hash).toBe("#section");
+  });
+
+  it("reads Windows drive-root, UNC, and POSIX markdown paths from the path query parameter", () => {
+    window.history.replaceState(null, "", "/?path=C%3A%5Cdoc.md");
+    expect(getRequestedPathState()).toEqual({
+      rawPath: "C:\\doc.md",
+      projectPath: "C:\\",
+      documentPath: "doc.md",
+    });
+
+    window.history.replaceState(
+      null,
+      "",
+      "/?path=%5C%5Cserver%5Cshare%5Cdir%5Cdoc.md",
+    );
+    expect(getRequestedPathState()).toEqual({
+      rawPath: "\\\\server\\share\\dir\\doc.md",
+      projectPath: "\\\\server\\share\\dir",
+      documentPath: "doc.md",
+    });
+
+    window.history.replaceState(null, "", "/?path=%2Ftmp%2Fa%2Fdoc.md");
+    expect(getRequestedPathState()).toEqual({
+      rawPath: "/tmp/a/doc.md",
+      projectPath: "/tmp/a",
+      documentPath: "doc.md",
+    });
+  });
+
+  it.each([
+    {
+      label: "Windows directory path",
+      projectPath: "C:\\Users\\dan\\docs",
+      currentDocumentPath: "doc.md",
+      href: "notes.md",
+      expectedLocation: "/?path=C%3A%5CUsers%5Cdan%5Cdocs%5Cnotes.md",
+    },
+    {
+      label: "Windows relative parent traversal",
+      projectPath: "C:\\Users\\dan\\docs",
+      currentDocumentPath: "doc.md",
+      href: "../notes.md#heading",
+      expectedLocation: "/?path=C%3A%5CUsers%5Cdan%5Cnotes.md#heading",
+    },
+    {
+      label: "Windows drive root",
+      projectPath: "C:\\",
+      currentDocumentPath: "doc.md",
+      href: "notes.md",
+      expectedLocation: "/?path=C%3A%5Cnotes.md",
+    },
+    {
+      label: "Windows UNC share directory",
+      projectPath: "\\\\server\\share\\dir",
+      currentDocumentPath: "doc.md",
+      href: "notes.md",
+      expectedLocation: "/?path=%5C%5Cserver%5Cshare%5Cdir%5Cnotes.md",
+    },
+    {
+      label: "POSIX path",
+      projectPath: "/tmp/a",
+      currentDocumentPath: "doc.md",
+      href: "notes.md",
+      expectedLocation: "/?path=%2Ftmp%2Fa%2Fnotes.md",
+    },
+  ])("builds Roughdraft routes for linked markdown documents on $label", ({
+    projectPath,
+    currentDocumentPath,
+    href,
+    expectedLocation,
+  }) => {
+    window.history.replaceState(null, "", "/");
+
+    expect(
+      buildLocationForLinkedMarkdownDocument({
+        projectPath,
+        currentDocumentPath,
+        href,
+      }),
+    ).toBe(expectedLocation);
+  });
 });

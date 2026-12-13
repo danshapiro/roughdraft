@@ -1,11 +1,14 @@
 import {
+  getParentDirectory,
+  getPathLeaf,
+  isAbsoluteFilesystemPath,
+} from "./app-navigation";
+import { browserPath } from "./browser-base-path";
+import {
   type BackendInfo,
-  type CompleteReviewOptions,
-  type CompleteReviewResult,
   type MarkdownFileChangeEvent,
   MarkdownFileConflictError,
   type Page,
-  type ReviewWatchStatus,
   type StorageBackend,
   type StoredAsset,
 } from "./storage";
@@ -27,7 +30,7 @@ export class ApiBackend implements StorageBackend {
   }
 
   private buildUrl(route: string, params?: Record<string, string>): string {
-    const url = new URL(route, window.location.origin);
+    const url = new URL(browserPath(route), window.location.origin);
     const projectPath = this.info.projectPath?.trim();
 
     if (projectPath) {
@@ -53,6 +56,27 @@ export class ApiBackend implements StorageBackend {
       );
     }
     return res.json();
+  }
+
+  async getMarkdownFileAtPath(absolutePath: string): Promise<Page> {
+    const projectPath = isAbsoluteFilesystemPath(absolutePath)
+      ? getParentDirectory(absolutePath)
+      : undefined;
+    if (projectPath) {
+      const reader = new ApiBackend({
+        ...this.info,
+        projectPath,
+      });
+      return reader.getMarkdownFile(getPathLeaf(absolutePath) ?? absolutePath);
+    }
+    const normalized = absolutePath.replace(/\\/g, "/");
+    const split = normalized.lastIndexOf("/");
+    if (split < 0) return this.getMarkdownFile(normalized);
+    const reader = new ApiBackend({
+      ...this.info,
+      projectPath: normalized.slice(0, split) || "/",
+    });
+    return reader.getMarkdownFile(normalized.slice(split + 1));
   }
 
   async saveMarkdownFile(
@@ -111,56 +135,6 @@ export class ApiBackend implements StorageBackend {
     };
   }
 
-  async completeReview(
-    relativePath: string,
-    options: CompleteReviewOptions = {},
-  ): Promise<CompleteReviewResult> {
-    const overallComment = options.overallComment?.trim();
-    const res = await fetch(
-      this.buildUrl("/api/review-events", { path: relativePath }),
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          projectPath: this.info.projectPath,
-          path: relativePath,
-          ...(overallComment ? { overallComment } : {}),
-        }),
-      },
-    );
-
-    if (!res.ok) {
-      throw new Error(
-        `Failed to complete review ${relativePath}: ${res.status}`,
-      );
-    }
-
-    const payload = (await res.json()) as { delivered?: unknown };
-    return { delivered: payload.delivered === true };
-  }
-
-  async getReviewWatchStatus(relativePath: string): Promise<ReviewWatchStatus> {
-    const res = await fetch(
-      this.buildUrl("/api/review-events/status", { path: relativePath }),
-    );
-
-    if (!res.ok) {
-      throw new Error(
-        `Failed to get review watch status ${relativePath}: ${res.status}`,
-      );
-    }
-
-    const payload = (await res.json()) as {
-      watching?: unknown;
-      watcherCount?: unknown;
-    };
-    return {
-      watching: payload.watching === true,
-      watcherCount:
-        typeof payload.watcherCount === "number" ? payload.watcherCount : 0,
-    };
-  }
-
   async saveAsset(file: File): Promise<StoredAsset> {
     const buffer = await file.arrayBuffer();
     let binary = "";
@@ -183,12 +157,14 @@ export class ApiBackend implements StorageBackend {
     });
 
     if (!res.ok) throw new Error(`Failed to save asset: ${res.status}`);
-    return res.json();
+    const asset = (await res.json()) as StoredAsset;
+    return { ...asset, previewUrl: browserPath(asset.previewUrl) };
   }
 
   resolveFileUrl(path: string): string | null {
-    const normalized = path.replace(/^\.?\//, "");
-    return this.buildUrl("/api/files", { path: normalized });
+    // The server needs the leading slash to distinguish a site's public root
+    // from a path relative to the Markdown document.
+    return this.buildUrl("/api/files", { path: path.replace(/^\.\//, "") });
   }
 
   async openProject(path: string): Promise<void> {

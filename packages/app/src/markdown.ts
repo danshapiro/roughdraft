@@ -1,13 +1,16 @@
 import { tables, taskListItems } from "@joplin/turndown-plugin-gfm";
-import { marked } from "marked";
+import { Marked, marked } from "marked";
 import TurndownService from "turndown";
 import { parse as parseYaml } from "yaml";
+import { browserAnchorPath } from "./browser-base-path";
+import { endnoteExtension } from "./endnotes";
 
 export const rawMarkdownBlockAttribute = "data-markdown-raw-block";
 
 export interface MarkdownOptions {
   resolveFileUrl?: (path: string) => string | null;
   resolveLinkUrl?: (path: string) => string | null;
+  normalizeRelativeDestinations?: boolean;
 }
 
 export interface YamlFrontmatterSplit {
@@ -53,6 +56,87 @@ function createRawMarkdownBlock(markdown: string): string {
   return `<div ${rawMarkdownBlockAttribute}="${escapeHtml(
     encodeRawMarkdownBlock(markdown),
   )}"></div>\n`;
+}
+
+/** Keep literal blocks intact while applying document-level rewrites. */
+function transformOutsideCode(
+  markdown: string,
+  transform: (prose: string) => string,
+  options: { inline?: boolean; indented?: boolean } = {},
+): string {
+  // Marked normalizes CRLF and omits reference definitions from its token list.
+  // Use its code boundaries, but always transform slices of the original source.
+  // LF positions are already identical to the lexer's. Allocate the mapping
+  // only when normalization can actually change the source's line endings.
+  const originalOffsets = markdown.includes("\r") ? [0] : null;
+  if (originalOffsets)
+    for (let offset = 0; offset < markdown.length; offset += 1) {
+      if (markdown[offset] === "\r" && markdown[offset + 1] === "\n")
+        offset += 1;
+      originalOffsets.push(offset + 1);
+    }
+  const normalized = originalOffsets
+    ? markdown.replace(/\r\n?/g, "\n")
+    : markdown;
+  const ranges: Array<{ start: number; end: number }> = [];
+  let tokenOffset = 0;
+  for (const token of marked.lexer(normalized)) {
+    const start = normalized.indexOf(token.raw, tokenOffset);
+    if (start < 0) continue;
+    tokenOffset = start + token.raw.length;
+    let literalOffset = start;
+    marked.walkTokens([token], (nested) => {
+      if (nested.type !== "code" && nested.type !== "codespan") return [];
+      if (nested.type === "codespan" && options.inline === false) return [];
+      if (
+        nested.type === "code" &&
+        nested.codeBlockStyle === "indented" &&
+        options.indented === false
+      )
+        return [];
+      let literalStart = normalized.indexOf(nested.raw, literalOffset);
+      let literalEnd = literalStart + nested.raw.length;
+      if (literalStart < 0 || literalEnd > tokenOffset) {
+        // Nested token sources omit list indentation and blockquote prefixes.
+        // Allow those prefixes between lines without excluding sibling HTML.
+        const pattern = nested.raw
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          .replace(/\n(?!$)/g, "\n[ \\t]*(?:>[ \\t]*)*");
+        const match = normalized
+          .slice(literalOffset, tokenOffset)
+          .match(new RegExp(pattern));
+        if (!match || match.index === undefined) return [];
+        literalStart = literalOffset + match.index;
+        literalEnd = literalStart + match[0].length;
+      }
+      ranges.push({ start: literalStart, end: literalEnd });
+      literalOffset = literalEnd;
+      return [];
+    });
+  }
+  const transformSlice = (start: number, end: number) => {
+    if (start === end) return "";
+    // Regex anchors must see the original line context rather than treating
+    // the edge of an inline-code span as a new line or end of line.
+    const prefix = start > 0 && markdown[start - 1] !== "\n" ? "x" : "";
+    const suffix = end < markdown.length && markdown[end] !== "\n" ? "x" : "";
+    const result = transform(prefix + markdown.slice(start, end) + suffix);
+    return result.slice(prefix.length, suffix ? -1 : undefined);
+  };
+  let output = "";
+  let sourceOffset = 0;
+  for (const range of ranges) {
+    const originalStart = originalOffsets
+      ? originalOffsets[range.start]
+      : range.start;
+    const originalEnd = originalOffsets
+      ? originalOffsets[range.end]
+      : range.end;
+    output += transformSlice(sourceOffset, originalStart);
+    output += markdown.slice(originalStart, originalEnd);
+    sourceOffset = originalEnd;
+  }
+  return output + transformSlice(sourceOffset, markdown.length);
 }
 
 function protectRawHtmlBlocks(markdown: string): string {
@@ -113,14 +197,29 @@ function protectPipeSensitiveTables(markdown: string): string {
 }
 
 export function protectRichTextRoundTripMarkdown(markdown: string): string {
-  return protectPipeSensitiveTables(
-    protectIndentedCodeAfterLists(protectRawHtmlBlocks(markdown)),
-  );
+  // Whole-list and whole-table protection needs the complete container, even
+  // when one of its cells/items contains inline code. Literal fences remain
+  // excluded from every preprocessing stage.
+  const lists = transformOutsideCode(markdown, protectIndentedCodeAfterLists, {
+    inline: false,
+    indented: false,
+  });
+  const html = transformOutsideCode(lists, protectRawHtmlBlocks);
+  return transformOutsideCode(html, protectPipeSensitiveTables, {
+    inline: false,
+  });
 }
 
 function normalizeMarkdownPath(path: string): string {
-  if (path.startsWith("./") || path.startsWith("../")) return path;
-  return `./${path.replace(/^\/+/, "")}`;
+  if (path.startsWith("/") || path.startsWith("./") || path.startsWith("../"))
+    return path;
+  return `./${path}`;
+}
+
+/** Give equivalent relative destinations the same editor mark attributes. */
+export function stableMarkdownDestination(path: string): string {
+  if (!path || isExternalUrl(path) || /^[/?#]/.test(path)) return path;
+  return normalizeMarkdownPath(path);
 }
 
 function tableHasUnsupportedMarkdownContent(table: HTMLTableElement): boolean {
@@ -170,6 +269,28 @@ function resolveRenderedUrl(
 ) {
   if (isExternalUrl(path) || isInPageAnchor(path)) return path;
   return resolveFileUrl?.(path) ?? path;
+}
+
+export function renderedMarkdownLinkUrl(
+  path: string,
+  options?: MarkdownOptions,
+) {
+  return browserAnchorPath(
+    resolveRenderedUrl(
+      path,
+      (target) =>
+        options?.resolveLinkUrl?.(target) ??
+        options?.resolveFileUrl?.(target) ??
+        null,
+    ),
+  );
+}
+
+export function renderedMarkdownImageUrl(
+  path: string,
+  options?: MarkdownOptions,
+) {
+  return resolveRenderedUrl(path, options?.resolveFileUrl);
 }
 
 function isYamlFrontmatterDelimiter(line: string): boolean {
@@ -283,7 +404,7 @@ export function splitYamlDocumentMetadata(
   if (!isRoughdraftReviewEndmatter(candidate)) {
     return { frontmatter, body, endmatter: null };
   }
-  if (!precedingBody.includes("{#")) {
+  if (!precedingBody.includes("{#") && !frontmatter?.includes("{#")) {
     const yamlText = candidate.replace(/^---[ \t]*(?:\r\n|\n)/, "");
     const parsed = parseYaml(yamlText) as Record<string, unknown> | null;
     if (!hasDocumentLevelComment(parsed?.comments)) {
@@ -310,8 +431,6 @@ export function appendYamlEndmatter(
 export function createMarkedRenderer(options?: MarkdownOptions) {
   const renderer = new marked.Renderer();
   const baseRenderer = new marked.Renderer();
-  const resolveFileUrl = options?.resolveFileUrl;
-  const resolveLinkUrl = options?.resolveLinkUrl;
 
   renderer.code = ({ text, lang, escaped }) => {
     const language = (lang || "").match(/\S+/)?.[0];
@@ -324,11 +443,11 @@ export function createMarkedRenderer(options?: MarkdownOptions) {
   };
 
   renderer.link = function ({ href, title, tokens, raw }) {
-    const rawHref = href || "";
-    const renderedHref = resolveRenderedUrl(
-      rawHref,
-      (path) => resolveLinkUrl?.(path) ?? resolveFileUrl?.(path) ?? null,
-    );
+    const source = href || "";
+    const rawHref = options?.normalizeRelativeDestinations
+      ? stableMarkdownDestination(source)
+      : source;
+    const renderedHref = renderedMarkdownLinkUrl(rawHref, options);
     const text = this.parser.parseInline(tokens);
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
     const markdownSrcAttr = ` data-markdown-src="${escapeHtml(rawHref)}"`;
@@ -345,8 +464,11 @@ export function createMarkedRenderer(options?: MarkdownOptions) {
   };
 
   renderer.image = ({ href, title, text }) => {
-    const rawHref = href || "";
-    const renderedHref = resolveRenderedUrl(rawHref, resolveFileUrl);
+    const source = href || "";
+    const rawHref = options?.normalizeRelativeDestinations
+      ? stableMarkdownDestination(source)
+      : source;
+    const renderedHref = renderedMarkdownImageUrl(rawHref, options);
     const alt = text || "";
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
     const markdownSrcAttr = ` data-markdown-src="${escapeHtml(rawHref)}"`;
@@ -380,6 +502,7 @@ export function createTurndownService(): TurndownService {
   const service = new TurndownService({
     headingStyle: "atx",
     codeBlockStyle: "fenced",
+    emDelimiter: "*",
     bulletListMarker: "-",
     blankReplacement(_content, node) {
       if (node.hasAttribute(rawMarkdownBlockAttribute)) {
@@ -403,7 +526,7 @@ export function createTurndownService(): TurndownService {
       const trimmed = content
         .replace(/^\n+/, "")
         .replace(/\n+$/, "\n")
-        .replace(/\n/gm, "\n  ");
+        .replace(/\n(?!$)/g, "\n  ");
 
       let prefix = `${options.bulletListMarker} `;
       const parent = node.parentNode;
@@ -449,9 +572,6 @@ export function createTurndownService(): TurndownService {
       return `\n\n${caption}${lines.join("\n")}\n\n`;
     },
   });
-
-  // We own the markdown parser and want stable round-trips without doubled escapes.
-  service.escape = (value: string) => value;
 
   service.addRule("markdownAwareLinks", {
     filter: "a",
@@ -524,10 +644,43 @@ export function createTurndownService(): TurndownService {
     },
   });
 
+  service.addRule("endnoteReference", {
+    filter: (node) => node.hasAttribute("data-endnote-ref"),
+    replacement: (_content, node) =>
+      `[^${node.getAttribute("data-endnote-ref")}]`,
+  });
+  service.addRule("endnoteDefinition", {
+    filter: (node) => node.hasAttribute("data-endnote-definition"),
+    replacement: (_content, node) => {
+      const element = node as HTMLElement;
+      const body = service
+        .turndown(element.querySelector(".endnote-body")?.innerHTML ?? "")
+        .trim();
+      const original = decodeURIComponent(
+        element.getAttribute("data-endnote-original") ?? "",
+      );
+      const raw = decodeURIComponent(
+        element.getAttribute("data-endnote-source") ?? "",
+      );
+      if (
+        raw &&
+        normalizeBlockSpacing(body) ===
+          normalizeBlockSpacing(service.turndown(original).trim())
+      )
+        return `\n\n${raw.trimEnd()}\n\n`;
+      return `\n\n[^${element.getAttribute("data-endnote-definition")}]: ${body.replaceAll("\n", "\n    ")}\n\n`;
+    },
+  });
   return service;
 }
 
 const turndown = createTurndownService();
+
+const spacingCache = new Map<string, string>();
+const MIN_SPACING_CHARACTERS = 1024;
+const MAX_SPACING_ENTRIES = 32;
+const MAX_SPACING_CHARACTERS = 2 * 1024 * 1024;
+let spacingCharacters = 0;
 
 /**
  * Collapse runs of 3+ newlines to 2 and remove the blank line that
@@ -537,11 +690,37 @@ const turndown = createTurndownService();
  * gratuitous whitespace changes.
  */
 export function normalizeBlockSpacing(md: string): string {
-  let normalized = md.replace(/\n{3,}/g, "\n\n");
-  // Remove blank line immediately before a heading.
-  normalized = normalized.replace(/\n\n(#{1,6} )/g, "\n$1");
-  // Remove blank line immediately after a heading line.
-  normalized = normalized.replace(/(^#{1,6} [^\n]+)\n\n/gm, "$1\n");
+  const cached = spacingCache.get(md);
+  if (cached !== undefined) {
+    spacingCache.delete(md);
+    spacingCache.set(md, cached);
+    return cached;
+  }
+  const normalized = transformOutsideCode(md, (prose) =>
+    prose
+      .replace(/\n{3,}/g, "\n\n")
+      .replace(/\n\n(#{1,6} )/g, "\n$1")
+      .replace(/(^#{1,6} [^\n]+)\n\n/gm, "$1\n"),
+  );
+  // Retain only exact immutable inputs; never cache or change parser tokens.
+  const characters = md.length + normalized.length;
+  // Small fragment serialization must not evict the complete editor buffers.
+  if (
+    md.length >= MIN_SPACING_CHARACTERS &&
+    characters <= MAX_SPACING_CHARACTERS
+  ) {
+    spacingCache.set(md, normalized);
+    spacingCharacters += characters;
+    while (
+      spacingCache.size > MAX_SPACING_ENTRIES ||
+      spacingCharacters > MAX_SPACING_CHARACTERS
+    ) {
+      const oldest = spacingCache.entries().next().value;
+      if (!oldest) break;
+      spacingCharacters -= oldest[0].length + oldest[1].length;
+      spacingCache.delete(oldest[0]);
+    }
+  }
   return normalized;
 }
 
@@ -550,7 +729,7 @@ export function toMarkdown(html: string): string {
 }
 
 export function toHtml(markdown: string, options?: MarkdownOptions): string {
-  return marked.parse(markdown, {
+  return new Marked(endnoteExtension()).parse(markdown, {
     async: false,
     gfm: true,
     renderer: createMarkedRenderer(options),

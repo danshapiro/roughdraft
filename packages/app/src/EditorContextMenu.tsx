@@ -1,12 +1,9 @@
 import type { Editor } from "@tiptap/react";
 import { useEditorState } from "@tiptap/react";
-import type { ReactNode } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bold,
-  Code2,
   Check,
-  Ellipsis,
+  Code2,
   ExternalLink,
   Italic,
   Link2,
@@ -17,38 +14,38 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import type { CSSProperties, ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   getAddCommentShortcutLabel,
   matchesAddCommentShortcut,
 } from "./comment-shortcuts";
+import { Button } from "./components/ui/button";
+import { Input } from "./components/ui/input";
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "./components/ui/tooltip";
-import { Button } from "./components/ui/button";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "./components/ui/popover";
-import { toHtml } from "./markdown";
 import type { StorageBackend } from "./storage";
 
 interface EditorContextMenuProps {
   editor: Editor | null;
   backend: StorageBackend;
   resolveLinkUrl?: (path: string) => string | null;
+  pendingChangeIds?: ReadonlySet<string>;
+  getSelectedChangeIds?: (editor: Editor) => string[];
+  onAcceptChanges?: (changeIds: string[]) => void;
+  onRejectChanges?: (changeIds: string[]) => void;
   onAddComment?: () => void;
-  onSuggestDeletion?: () => void;
-  onSuggestReplacement?: () => void;
-  onSuggestInsertion?: () => void;
   children: ReactNode;
 }
 
 interface SelectionActionPosition {
   left: number;
   top: number;
+  changeIds: string[];
 }
 
 interface LinkPopoverState {
@@ -209,13 +206,13 @@ export function EditorContextMenu({
   editor,
   backend,
   resolveLinkUrl,
+  pendingChangeIds,
+  getSelectedChangeIds,
+  onAcceptChanges,
+  onRejectChanges,
   onAddComment,
-  onSuggestDeletion,
-  onSuggestReplacement,
-  onSuggestInsertion,
   children,
 }: EditorContextMenuProps) {
-  const [actionsOpen, setActionsOpen] = useState(false);
   const [selectionActionPosition, setSelectionActionPosition] =
     useState<SelectionActionPosition | null>(null);
   const [linkPopoverState, setLinkPopoverState] =
@@ -252,10 +249,6 @@ export function EditorContextMenu({
       isOrderedListActive: currentEditor?.isActive("orderedList") ?? false,
       isBlockquoteActive: currentEditor?.isActive("blockquote") ?? false,
       isLinkActive: currentEditor?.isActive("link") ?? false,
-      activeCriticChangeId:
-        (currentEditor?.getAttributes("criticChange").changeId as
-          | string
-          | null) ?? null,
       canToggleBold:
         currentEditor?.can().chain().focus().toggleBold().run() ?? false,
       canToggleItalic:
@@ -277,7 +270,6 @@ export function EditorContextMenu({
     isOrderedListActive: false,
     isBlockquoteActive: false,
     isLinkActive: false,
-    activeCriticChangeId: null,
     canToggleBold: false,
     canToggleItalic: false,
     canToggleCode: false,
@@ -290,11 +282,11 @@ export function EditorContextMenu({
     setLinkPopoverState(null);
   }, []);
 
+  const getSelectedChangeIdsRef = useRef(getSelectedChangeIds);
+  getSelectedChangeIdsRef.current = getSelectedChangeIds;
+
   const updateSelectionActionPosition = useCallback(() => {
-    if (
-      !editor?.isFocused ||
-      (editor.state.selection.empty && !onSuggestInsertion)
-    ) {
+    if (!editor?.isFocused || editor.state.selection.empty) {
       setSelectionActionPosition(null);
       return;
     }
@@ -318,16 +310,27 @@ export function EditorContextMenu({
       return;
     }
 
-    const containerRect = container.getBoundingClientRect();
-    const nextLeft =
-      boundingRect.left + boundingRect.width / 2 - containerRect.left;
-    const nextTop = boundingRect.top - containerRect.top - 14;
+    const nextLeft = boundingRect.left + boundingRect.width / 2;
+    const nextTop = boundingRect.top - 14;
+    const changeIds = getSelectedChangeIdsRef.current?.(editor) ?? [];
 
-    setSelectionActionPosition({
-      left: nextLeft,
-      top: nextTop,
-    });
-  }, [editor, onSuggestInsertion]);
+    setSelectionActionPosition((current) =>
+      current &&
+      current.left === nextLeft &&
+      current.top === nextTop &&
+      current.changeIds.length === changeIds.length &&
+      current.changeIds.every((id, index) => id === changeIds[index])
+        ? current
+        : { left: nextLeft, top: nextTop, changeIds },
+    );
+  }, [editor]);
+
+  useEffect(() => {
+    void pendingChangeIds;
+    if (editor?.isFocused && !editor.state.selection.empty) {
+      updateSelectionActionPosition();
+    }
+  }, [editor, pendingChangeIds, updateSelectionActionPosition]);
 
   const updateLinkPopover = useCallback(() => {
     setLinkPopoverState((current) => {
@@ -409,6 +412,7 @@ export function EditorContextMenu({
         (linkAttrs.href as string | null) || anchor.href,
       );
 
+      setLinkDraft(rawHref);
       setLinkPopoverState({
         href,
         rawHref,
@@ -440,6 +444,7 @@ export function EditorContextMenu({
     const rawHref =
       (editor.getAttributes("link").dataMarkdownSrc as string | null) || "";
 
+    setLinkDraft(rawHref);
     setLinkPopoverState({
       href: resolveEditableLinkTarget(
         rawHref,
@@ -573,11 +578,6 @@ export function EditorContextMenu({
   }, [editor, onAddComment, updateLinkPopover, updateSelectionActionPosition]);
 
   useEffect(() => {
-    if (!linkPopoverState) return;
-    setLinkDraft(linkPopoverState.rawHref);
-  }, [linkPopoverState]);
-
-  useEffect(() => {
     if (!linkPopoverState?.focusInput || !linkInputRef.current) {
       return;
     }
@@ -588,42 +588,12 @@ export function EditorContextMenu({
     });
   }, [linkPopoverState]);
 
-  const activeChangeId = selectionMenuState.activeCriticChangeId;
-  function resolveSuggestion(decision: "accept" | "reject") {
-    if (!editor || !activeChangeId) return;
-    const chain = editor.chain().focus();
-    if (decision === "accept") {
-      chain.acceptCriticChange(activeChangeId).run();
-    } else {
-      chain.rejectCriticChange(activeChangeId).run();
-    }
-    setSelectionActionPosition(null);
-  }
-
-  const handlePasteMarkdown = useCallback(async () => {
-    if (!editor) return;
-
-    const text = await navigator.clipboard.readText();
-    if (text) {
-      editor
-        .chain()
-        .focus()
-        .insertContent(
-          toHtml(text, {
-            resolveFileUrl: (path) => backend.resolveFileUrl(path),
-            resolveLinkUrl,
-          }),
-        )
-        .run();
-    }
-  }, [backend, editor, resolveLinkUrl]);
-
   return (
     <div
       ref={containerRef}
       className="relative"
       onMouseDownCapture={(event) => {
-        // macOS also sends a primary-button press for Control-click.
+        // Control-click on macOS also opens the native menu.
         if (event.button !== 0 || event.ctrlKey) return;
         if (!editor || !containerRef.current) return;
 
@@ -642,298 +612,251 @@ export function EditorContextMenu({
         openExistingLinkPopover(anchor);
       }}
     >
-      {editor && onSuggestInsertion ? (
-        <div className="sticky top-24 z-20 h-0">
-          <Popover open={actionsOpen} onOpenChange={setActionsOpen}>
-            <PopoverTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="absolute -right-10 -top-10 size-11 rounded-full text-stone-500 sm:-right-12 sm:-top-12"
-                />
-              }
-              data-testid="editor-actions-trigger"
-              aria-label="More editor actions"
-              title="More editor actions"
-              onMouseDown={(event) => event.preventDefault()}
-            >
-              <Ellipsis />
-            </PopoverTrigger>
-            <PopoverContent
-              data-testid="editor-context-menu"
-              className="max-h-[var(--available-height)] w-fit overflow-y-auto p-1.5"
-              finalFocus={false}
-            >
-              {[
-                {
-                  label: "Add comment",
-                  action: onAddComment,
-                  needsSelection: true,
-                  shortcut: shortcutLabel,
-                },
-                { label: "Suggest insertion", action: onSuggestInsertion },
-                {
-                  label: "Suggest deletion",
-                  action: onSuggestDeletion,
-                  needsSelection: true,
-                },
-                {
-                  label: "Suggest replacement",
-                  action: onSuggestReplacement,
-                  needsSelection: true,
-                },
-                ...(activeChangeId
-                  ? [
-                      {
-                        label: "Accept suggestion",
-                        action: () => resolveSuggestion("accept"),
-                      },
-                      {
-                        label: "Reject suggestion",
-                        action: () => resolveSuggestion("reject"),
-                      },
-                    ]
-                  : []),
-                { label: "Paste Markdown", action: handlePasteMarkdown },
-              ].map(({ label, action, needsSelection, shortcut }) => (
-                <Button
-                  key={label}
-                  variant="ghost"
-                  data-testid={`editor-context-menu-action-${toTestIdSegment(label)}`}
-                  className="flex h-11 w-full justify-start gap-3 px-3 text-sm"
-                  disabled={
-                    !action || (needsSelection && editor.state.selection.empty)
-                  }
-                  onClick={() => {
-                    setActionsOpen(false);
-                    void action?.();
-                  }}
-                >
-                  {label}
-                  {shortcut ? (
-                    <span className="ml-auto text-xs text-stone-500">
-                      {shortcut}
-                    </span>
-                  ) : null}
-                </Button>
-              ))}
-            </PopoverContent>
-          </Popover>
-        </div>
-      ) : null}
       {children}
-      {renderedSelectionMenu ? (
-        <div
-          className="absolute z-30 -translate-x-1/2 -translate-y-full"
-          style={{
-            left: renderedSelectionMenu.left,
-            top: renderedSelectionMenu.top,
-          }}
-        >
-          <div
-            data-testid="selection-menu"
-            data-state={selectionMenuVisible ? "open" : "closed"}
-            className="w-max max-w-[calc(100vw-2rem)] origin-bottom rounded-2xl border border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-slate-800/95 p-2 shadow-[0_18px_48px_rgba(15,23,42,0.16)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.4)] backdrop-blur-xl duration-150 ease-out data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-85 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-85"
-            onMouseDown={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-            }}
-          >
-            <div className="flex flex-wrap items-center gap-1">
-              <SelectionMenuButton
-                label="Bold"
-                icon={<Bold className="size-4" />}
-                active={selectionMenuState.isBoldActive}
-                disabled={!selectionMenuState.canToggleBold}
-                onClick={() => editor?.chain().focus().toggleBold().run()}
-              />
-              <SelectionMenuButton
-                label="Italic"
-                icon={<Italic className="size-4" />}
-                active={selectionMenuState.isItalicActive}
-                disabled={!selectionMenuState.canToggleItalic}
-                onClick={() => editor?.chain().focus().toggleItalic().run()}
-              />
-              <SelectionMenuButton
-                label="Inline code"
-                icon={<Code2 className="size-4" />}
-                active={selectionMenuState.isCodeActive}
-                disabled={!selectionMenuState.canToggleCode}
-                onClick={() => editor?.chain().focus().toggleCode().run()}
-              />
-              <SelectionMenuButton
-                label="Blockquote"
-                icon={<Quote className="size-4" />}
-                active={selectionMenuState.isBlockquoteActive}
-                disabled={!selectionMenuState.canToggleBlockquote}
-                onClick={() => editor?.chain().focus().toggleBlockquote().run()}
-              />
-              <SelectionMenuButton
-                label="Bulleted list"
-                icon={<List className="size-4" />}
-                active={selectionMenuState.isBulletListActive}
-                disabled={!selectionMenuState.canToggleBulletList}
-                onClick={() => editor?.chain().focus().toggleBulletList().run()}
-              />
-              <SelectionMenuButton
-                label="Numbered list"
-                icon={<ListOrdered className="size-4" />}
-                active={selectionMenuState.isOrderedListActive}
-                disabled={!selectionMenuState.canToggleOrderedList}
-                onClick={() =>
-                  editor?.chain().focus().toggleOrderedList().run()
-                }
-              />
-              <SelectionMenuButton
-                label="Link"
-                icon={<Link2 className="size-4" />}
-                active={selectionMenuState.isLinkActive}
-                onClick={openLinkPopover}
-              />
-            </div>
-            {activeChangeId ? (
-              <div className="grid grid-cols-2 gap-1">
+      {renderedSelectionMenu
+        ? createPortal(
+            <div
+              className="editor-selection-positioner z-[210]"
+              style={
+                {
+                  "--editor-popup-left": `${renderedSelectionMenu.left}px`,
+                  "--editor-popup-top": `${renderedSelectionMenu.top}px`,
+                } as CSSProperties
+              }
+            >
+              <div
+                data-testid="selection-menu"
+                data-state={selectionMenuVisible ? "open" : "closed"}
+                className="editor-selection-menu w-max max-w-[calc(100vw-2rem)] origin-bottom rounded-2xl border border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-slate-800/95 p-2 shadow-[0_18px_48px_rgba(15,23,42,0.16)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.4)] backdrop-blur-xl duration-150 ease-out data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-85 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-85"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
+              >
+                <div className="flex flex-wrap items-center gap-1">
+                  <SelectionMenuButton
+                    label="Bold"
+                    icon={<Bold className="size-4" />}
+                    active={selectionMenuState.isBoldActive}
+                    disabled={!selectionMenuState.canToggleBold}
+                    onClick={() => editor?.chain().focus().toggleBold().run()}
+                  />
+                  <SelectionMenuButton
+                    label="Italic"
+                    icon={<Italic className="size-4" />}
+                    active={selectionMenuState.isItalicActive}
+                    disabled={!selectionMenuState.canToggleItalic}
+                    onClick={() => editor?.chain().focus().toggleItalic().run()}
+                  />
+                  <SelectionMenuButton
+                    label="Inline code"
+                    icon={<Code2 className="size-4" />}
+                    active={selectionMenuState.isCodeActive}
+                    disabled={!selectionMenuState.canToggleCode}
+                    onClick={() => editor?.chain().focus().toggleCode().run()}
+                  />
+                  <SelectionMenuButton
+                    label="Blockquote"
+                    icon={<Quote className="size-4" />}
+                    active={selectionMenuState.isBlockquoteActive}
+                    disabled={!selectionMenuState.canToggleBlockquote}
+                    onClick={() =>
+                      editor?.chain().focus().toggleBlockquote().run()
+                    }
+                  />
+                  <SelectionMenuButton
+                    label="Bulleted list"
+                    icon={<List className="size-4" />}
+                    active={selectionMenuState.isBulletListActive}
+                    disabled={!selectionMenuState.canToggleBulletList}
+                    onClick={() =>
+                      editor?.chain().focus().toggleBulletList().run()
+                    }
+                  />
+                  <SelectionMenuButton
+                    label="Numbered list"
+                    icon={<ListOrdered className="size-4" />}
+                    active={selectionMenuState.isOrderedListActive}
+                    disabled={!selectionMenuState.canToggleOrderedList}
+                    onClick={() =>
+                      editor?.chain().focus().toggleOrderedList().run()
+                    }
+                  />
+                  <SelectionMenuButton
+                    label="Link"
+                    icon={<Link2 className="size-4" />}
+                    active={selectionMenuState.isLinkActive}
+                    onClick={openLinkPopover}
+                  />
+                </div>
+                {renderedSelectionMenu.changeIds.length > 0 &&
+                onAcceptChanges &&
+                onRejectChanges ? (
+                  <div className="mt-1 grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      data-testid="selection-menu-action-accept-suggestion"
+                      className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-emerald-700 dark:text-emerald-300 transition hover:bg-emerald-50 dark:hover:bg-emerald-950/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                      }}
+                      onClick={() => {
+                        onAcceptChanges(renderedSelectionMenu.changeIds);
+                        setSelectionActionPosition(null);
+                      }}
+                    >
+                      <Check className="size-4" />
+                      <span>
+                        {renderedSelectionMenu.changeIds.length === 1
+                          ? "Accept"
+                          : `Accept ${renderedSelectionMenu.changeIds.length}`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="selection-menu-action-reject-suggestion"
+                      className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-rose-700 dark:text-rose-300 transition hover:bg-rose-50 dark:hover:bg-rose-950/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                      }}
+                      onClick={() => {
+                        onRejectChanges(renderedSelectionMenu.changeIds);
+                        setSelectionActionPosition(null);
+                      }}
+                    >
+                      <X className="size-4" />
+                      <span>
+                        {renderedSelectionMenu.changeIds.length === 1
+                          ? "Reject"
+                          : `Reject ${renderedSelectionMenu.changeIds.length}`}
+                      </span>
+                    </button>
+                  </div>
+                ) : null}
                 <button
                   type="button"
-                  data-testid="selection-menu-action-accept-suggestion"
-                  className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-emerald-700 transition hover:bg-emerald-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
+                  data-testid="selection-menu-action-comment"
+                  title={shortcutLabel}
+                  className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-[#E8E3DB] px-3 py-2 text-left text-sm font-bold text-black shadow-[inset_0_1px_0_rgba(255,251,245,0.72)] transition hover:bg-[#ded8ce] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-300 dark:bg-slate-700 dark:text-slate-100 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] dark:hover:bg-slate-600 dark:focus-visible:ring-slate-600 disabled:cursor-not-allowed disabled:opacity-40"
+                  disabled={!onAddComment || editor?.state.selection.empty}
                   onMouseDown={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
                   }}
-                  onClick={() => resolveSuggestion("accept")}
-                >
-                  <Check className="size-4" />
-                  <span>Accept</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="selection-menu-action-reject-suggestion"
-                  className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-rose-700 transition hover:bg-rose-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
-                  onMouseDown={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
+                  onClick={() => {
+                    onAddComment?.();
+                    setSelectionActionPosition(null);
                   }}
-                  onClick={() => resolveSuggestion("reject")}
                 >
-                  <X className="size-4" />
-                  <span>Reject</span>
+                  <span className="inline-flex items-center gap-2">
+                    <MessageSquarePlus className="size-4.5" />
+                    <span>Comment</span>
+                  </span>
                 </button>
               </div>
-            ) : null}
-            <button
-              type="button"
-              data-testid="selection-menu-action-comment"
-              className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-[#E8E3DB] px-3 py-2 text-left text-sm font-bold text-black shadow-[inset_0_1px_0_rgba(255,251,245,0.72)] transition hover:bg-[#ded8ce] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-300 dark:bg-slate-700 dark:text-slate-100 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] dark:hover:bg-slate-600 dark:focus-visible:ring-slate-600 disabled:cursor-not-allowed disabled:opacity-40"
-              disabled={!onAddComment || editor?.state.selection.empty}
+            </div>,
+            document.body,
+          )
+        : null}
+      {linkPopoverState
+        ? createPortal(
+            <div
+              ref={linkPopoverRef}
+              data-testid="link-popover"
+              className="editor-link-popup fixed z-[220] flex items-center rounded-[18px] border border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-slate-800/95 px-3 py-2 shadow-[0_18px_48px_rgba(15,23,42,0.16)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.4)] backdrop-blur-xl"
+              style={
+                {
+                  "--editor-popup-left": `${linkPopoverState.left}px`,
+                  "--editor-popup-top": `${linkPopoverState.top}px`,
+                } as CSSProperties
+              }
               onMouseDown={(event) => {
-                event.preventDefault();
                 event.stopPropagation();
               }}
-              onClick={() => {
-                onAddComment?.();
-                setSelectionActionPosition(null);
-              }}
             >
-              <span className="inline-flex items-center gap-2">
-                <MessageSquarePlus className="size-4.5" />
-                <span>Comment</span>
-              </span>
-            </button>
-          </div>
-        </div>
-      ) : null}
-      {linkPopoverState ? (
-        <div
-          ref={linkPopoverRef}
-          data-testid="link-popover"
-          className="fixed z-[220] flex -translate-x-1/2 -translate-y-full items-center rounded-[18px] border border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-slate-800/95 px-3 py-2 shadow-[0_18px_48px_rgba(15,23,42,0.16)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.4)] backdrop-blur-xl"
-          style={{
-            left: linkPopoverState.left,
-            top: linkPopoverState.top,
-          }}
-          onMouseDown={(event) => {
-            event.stopPropagation();
-          }}
-        >
-          <input
-            ref={linkInputRef}
-            value={linkDraft}
-            onChange={(event) => setLinkDraft(event.target.value)}
-            onBlur={(event) => {
-              const nextFocused = event.relatedTarget as Node | null;
+              <Input
+                ref={linkInputRef}
+                value={linkDraft}
+                onChange={(event) => setLinkDraft(event.target.value)}
+                onBlur={(event) => {
+                  const nextFocused = event.relatedTarget as Node | null;
 
-              if (
-                nextFocused &&
-                linkPopoverRef.current?.contains(nextFocused)
-              ) {
-                return;
-              }
+                  if (
+                    nextFocused &&
+                    linkPopoverRef.current?.contains(nextFocused)
+                  ) {
+                    return;
+                  }
 
-              applyLink(linkDraft);
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                applyLink(linkDraft);
-                editor?.commands.focus();
-              }
+                  applyLink(linkDraft);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    applyLink(linkDraft);
+                    editor?.commands.focus();
+                  }
 
-              if (event.key === "Escape") {
-                event.preventDefault();
-                closeLinkPopover();
-                editor?.commands.focus();
-              }
-            }}
-            className="h-10 w-[22rem] border-0 bg-transparent px-2 text-[17px] text-slate-900 dark:text-slate-100 outline-none placeholder:text-slate-400 dark:placeholder:text-slate-500"
-            placeholder="https://example.com"
-            aria-label="Link URL"
-            data-testid="link-url-input"
-          />
-          <div
-            className="mx-2 h-8 w-px bg-slate-200 dark:bg-slate-700"
-            aria-hidden="true"
-          />
-          <button
-            type="button"
-            className="inline-flex size-9 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 transition hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-300 dark:focus-visible:ring-slate-600"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => {
-              applyLink(linkDraft);
-              const target =
-                resolveEditableLinkTarget(
-                  linkDraft.trim(),
-                  backend,
-                  resolveLinkUrl,
-                ) || linkPopoverState.href;
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    closeLinkPopover();
+                    editor?.commands.focus();
+                  }
+                }}
+                className="editor-link-input h-10 w-[22rem] border-0 bg-transparent px-2 text-[17px] text-slate-900 dark:text-slate-100 outline-none placeholder:text-slate-400 dark:placeholder:text-slate-500"
+                placeholder="https://example.com"
+                aria-label="Link URL"
+                data-testid="link-url-input"
+              />
+              <div
+                className="mx-2 h-8 w-px bg-slate-200 dark:bg-slate-700"
+                aria-hidden="true"
+              />
+              <Button
+                variant="ghost"
+                type="button"
+                className="inline-flex size-9 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 transition hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-300 dark:focus-visible:ring-slate-600"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  applyLink(linkDraft);
+                  const target =
+                    resolveEditableLinkTarget(
+                      linkDraft.trim(),
+                      backend,
+                      resolveLinkUrl,
+                    ) || linkPopoverState.href;
 
-              if (target) {
-                window.open(target, "_blank", "noopener,noreferrer");
-              }
-            }}
-            aria-label="Open link in new tab"
-            data-testid="link-action-open"
-            title="Open link in new tab"
-          >
-            <ExternalLink className="size-5" />
-          </button>
-          <button
-            type="button"
-            className="inline-flex size-9 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 transition hover:bg-rose-50 dark:hover:bg-rose-900/40 hover:text-rose-600 dark:hover:text-rose-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 dark:focus-visible:ring-rose-800"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => {
-              editor?.chain().focus().unsetLink().run();
-              closeLinkPopover();
-            }}
-            aria-label="Delete link"
-            data-testid="link-action-delete"
-            title="Delete link"
-          >
-            <Trash2 className="size-5" />
-          </button>
-        </div>
-      ) : null}
+                  if (target) {
+                    window.open(target, "_blank", "noopener,noreferrer");
+                  }
+                }}
+                aria-label="Open link in new tab"
+                data-testid="link-action-open"
+                title="Open link in new tab"
+              >
+                <ExternalLink className="size-5" />
+              </Button>
+              <Button
+                variant="ghost"
+                type="button"
+                className="inline-flex size-9 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 transition hover:bg-rose-50 dark:hover:bg-rose-900/40 hover:text-rose-600 dark:hover:text-rose-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-300 dark:focus-visible:ring-rose-800"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  editor?.chain().focus().unsetLink().run();
+                  closeLinkPopover();
+                }}
+                aria-label="Delete link"
+                data-testid="link-action-delete"
+                title="Delete link"
+              >
+                <Trash2 className="size-5" />
+              </Button>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

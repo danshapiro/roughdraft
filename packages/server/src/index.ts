@@ -4,19 +4,36 @@ import { createServer as createHttpServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { extractRoughdraftReviewIndex } from "@roughdraft/rfm";
+import express, {
+  type Express,
+  type NextFunction,
+  type Request,
+  type Response,
+} from "express";
+import { jsonCompression } from "./json-compression.js";
+import { atomicWrite, FileChangedError } from "./atomic-write.js";
+import { comparisonRouter } from "./comparisons.js";
+import { logServerEvent } from "./diagnostics.js";
 import {
-  appendRoughdraftDocumentComment,
-  extractRoughdraftReviewIndex,
-} from "@roughdraft/rfm";
-import express, { type Express, type Request, type Response } from "express";
+  DocumentWatcherRegistry,
+  type WatchedDocumentSnapshot,
+} from "./document-watchers.js";
 import {
   hasNonLoopbackHost,
   ROUGHDRAFT_DEFAULT_PORT,
   ROUGHDRAFT_PUBLIC_HOST,
   resolveBindHosts,
 } from "./network.js";
-import { ReviewEventQueue } from "./review-events.js";
 import { resolveUpdateStatus } from "./update-status.js";
+import { staticAssets } from "./static-assets.js";
+import { SiteAssetResolver } from "./site-assets.js";
+import {
+  RoutedFileAccess,
+  type RoutedSourceConnection,
+  validateSourceConnections,
+} from "./file-access.js";
+import { SourceFileRequestError } from "./source-file-client.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const staticDir = path.resolve(__dirname, "../../app/dist");
@@ -60,6 +77,9 @@ interface ProjectTreeListing {
 interface CreateAppOptions {
   port?: number;
   projectDir?: string;
+  assetRoot?: string;
+  browserBasePath?: string | ((request: Request) => string);
+  allowFileBindMountWrites?: boolean;
   serverRoot?: string;
   homeDir?: string;
   staticDirPath?: string;
@@ -67,77 +87,21 @@ interface CreateAppOptions {
   fetchImpl?: typeof fetch;
   packageName?: string;
   remoteDocumentToken?: string;
+  allowLocalFiles?: boolean;
+  comparisonsDir?: string;
+  publicUrl?: string | null;
+  processStateDir?: string;
+  displayName?: string;
+  watchers?: DocumentWatcherRegistry;
+  fileAccess?: RoutedFileAccess;
+  sourceFiles?: RoutedSourceConnection[];
 }
 
 interface CreateAppResult {
   app: Express;
   port: number;
-}
-
-interface OpenRequestClient {
-  id: number;
-  path: string | null;
-  response: Response;
-}
-
-interface OpenRequestPayload {
-  path?: string;
-  url?: string;
-}
-
-interface RemoteSession {
-  id: string;
-  originPath: string;
-  content: string;
-  version: string;
-  saveClient: Response | null;
-  viewers: Set<Response>;
-  disconnectedAt: number | null;
-}
-
-interface RemoteDocumentRegisterPayload {
-  sessionId?: string;
-  originPath?: string;
-  content?: string;
-}
-
-interface RemoteDocumentSavePayload {
-  content?: string;
-  expectedVersion?: string;
-}
-
-const REMOTE_SESSION_TTL_MS = 5 * 60 * 1000;
-const REMOTE_SESSION_SWEEP_INTERVAL_MS = 60 * 1000;
-const REMOTE_SESSION_KEEPALIVE_MS = 15 * 1000;
-const MAX_OVERALL_COMMENT_LENGTH = 4_000;
-
-let nextOpenRequestClientId = 1;
-
-function remoteSessionVersion(content: string): string {
-  const hash = crypto.createHash("sha256").update(content).digest("hex");
-  return `${hash}:${crypto.randomUUID()}`;
-}
-
-function remoteSessionView(session: RemoteSession): {
-  id: string;
-  originPath: string;
-  content: string;
-  version: string;
-} {
-  return {
-    id: session.id,
-    originPath: session.originPath,
-    content: session.content,
-    version: session.version,
-  };
-}
-
-function writeRemoteSessionEvent(
-  response: Response,
-  event: string,
-  data: unknown,
-): void {
-  response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  /** Release app-owned watchers/timers when an in-process host shuts down. */
+  dispose(): void;
 }
 
 function listMdFiles(projectDir: string): string[] {
@@ -168,12 +132,6 @@ function fileVersionFromFile(filePath: string): string {
   const content = fs.readFileSync(filePath);
   const stats = fs.statSync(filePath);
   return fileVersionFromContent(stats, content);
-}
-
-function normalizeOverallComment(input: unknown): string | undefined {
-  if (typeof input !== "string") return undefined;
-  const trimmed = input.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function markdownPageFromFile(
@@ -226,6 +184,37 @@ function ensureProjectPath(
   }
 
   return absolute;
+}
+
+function assetPathWithinRoot(
+  projectDir: string,
+  relativePath: string,
+  assetRoot?: string,
+): string | null {
+  if (!assetRoot) return ensureProjectPath(projectDir, relativePath);
+
+  const root = path.resolve(assetRoot);
+  const absolute = path.resolve(projectDir, relativePath.replace(/^\.?\//, ""));
+  const contains = (base: string, target: string) => {
+    const relative = path.relative(base, target);
+    return (
+      relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative)
+    );
+  };
+  if (!contains(root, absolute)) return null;
+
+  try {
+    const realRoot = fs.realpathSync(root);
+    const realAsset = fs.realpathSync(absolute);
+    if (!contains(realRoot, realAsset) || !fs.statSync(realAsset).isFile()) {
+      return null;
+    }
+    return realAsset;
+  } catch {
+    return null;
+  }
 }
 
 function pageFilePathFromId(projectDir: string, id: string): string | null {
@@ -392,21 +381,75 @@ function listProjectTree(projectDir: string): ProjectTreeListing {
   return { paths };
 }
 
+function configuredPublicUrl(value: string | null | undefined): string | null {
+  if (!value?.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    if (
+      !["http:", "https:"].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    )
+      throw new Error("Invalid public address");
+    if (!url.pathname.endsWith("/")) url.pathname += "/";
+    return url.toString();
+  } catch {
+    throw new Error(
+      "The public URL must be an absolute HTTP(S) address without credentials, query parameters, or a fragment.",
+    );
+  }
+}
+
 export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   const port = options.port ?? ROUGHDRAFT_DEFAULT_PORT;
   const homeDir = options.homeDir ?? os.homedir();
   const serverRoot = path.resolve(options.serverRoot ?? defaultServerRoot);
   const staticDirPath = options.staticDirPath ?? staticDir;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const allowLocalFiles = options.allowLocalFiles !== false;
+  const fileAccess =
+    options.fileAccess ??
+    (options.sourceFiles !== undefined
+      ? new RoutedFileAccess(options.sourceFiles)
+      : undefined);
+  const watchers =
+    options.watchers ?? new DocumentWatcherRegistry({ fileAccess });
+  const observableFileWrite = (filename: string, res: Response): boolean => {
+    const snapshot = watchers.get(filename);
+    if (snapshot.availability !== "unobservable") return true;
+    logServerEvent(
+      "server",
+      "file-write-paused",
+      { path: filename, reason: "unobservable" },
+      "warn",
+    );
+    res
+      .status(409)
+      .json({ error: snapshot.error, observation: "unobservable" });
+    return false;
+  };
+  const instanceId = crypto.randomUUID();
+  const publicUrl = configuredPublicUrl(
+    options.publicUrl !== undefined
+      ? options.publicUrl
+      : process.env.ROUGHDRAFT_PUBLIC_URL?.trim() ||
+          process.env.DEVSERVERS_PUBLIC_URL,
+  );
+  logServerEvent("server", "instance.ready", {
+    instanceId,
+    serverRoot,
+    publicUrl,
+    fileComparisons: allowLocalFiles,
+  });
   const remoteDocumentToken =
     typeof options.remoteDocumentToken === "string" &&
     options.remoteDocumentToken.length > 0
       ? options.remoteDocumentToken
       : null;
   const app = express();
-  const openRequestClients = new Set<OpenRequestClient>();
-  const reviewEvents = new ReviewEventQueue();
-  const remoteSessions = new Map<string, RemoteSession>();
+  app.use("/api", jsonCompression());
 
   function isAuthorizedRemoteDocumentRequest(req: Request): boolean {
     if (!remoteDocumentToken) return true;
@@ -434,24 +477,311 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   function rejectUnauthorizedRemoteDocumentRequest(res: Response): void {
     res.status(401).json({
       error:
-        "Remote document endpoints require a valid token. Set ROUGHDRAFT_TOKEN on the client; browser event streams may include ?token=... in the URL.",
+        "Legacy remote document requests still require a valid token. The inline review workflow has been removed; use roughdraft edit and roughdraft comparison --read for saved editor reviews.",
     });
   }
 
-  const remoteSessionSweeper = setInterval(() => {
-    const now = Date.now();
-    for (const [id, session] of remoteSessions) {
-      if (
-        session.disconnectedAt !== null &&
-        now - session.disconnectedAt > REMOTE_SESSION_TTL_MS
-      ) {
-        remoteSessions.delete(id);
-      }
+  const retiredInlineWorkflow = (req: Request, res: Response) => {
+    logServerEvent("server", "inline-workflow.retired", {
+      method: req.method,
+      path: req.path,
+    });
+    res.status(410).json({
+      error:
+        'The inline review workflow has been removed. Use `roughdraft edit FILE --autosave FILE` to edit a file, or `--autosave none` to keep a saved review without writing its source. Read saved feedback with `roughdraft comparison "FULL_REVIEW_URL" --read --json`. Existing files and saved editor reviews remain available.',
+    });
+  };
+  // Retired routes finish before any file access, queue registration, or body
+  // handling. Keep their remote token boundary while preserving local API guards.
+  app.all(/^\/api\/remote-document(?:\/|$)/, (req, res) => {
+    if (!isAuthorizedRemoteDocumentRequest(req)) {
+      rejectUnauthorizedRemoteDocumentRequest(res);
+      return;
     }
-  }, REMOTE_SESSION_SWEEP_INTERVAL_MS);
-  remoteSessionSweeper.unref?.();
+    retiredInlineWorkflow(req, res);
+  });
+  app.all(
+    /^\/api\/(?:review-events|open-requests?)(?:\/|$)/,
+    retiredInlineWorkflow,
+  );
+
+  app.use("/api", (req, res, next) => {
+    if (
+      allowLocalFiles ||
+      req.path === "/status" ||
+      req.path === "/update-status"
+    ) {
+      next();
+      return;
+    }
+
+    logServerEvent(
+      "server",
+      "local-api.denied",
+      { method: req.method, path: req.path },
+      "warn",
+    );
+    res.status(403).json({
+      error:
+        "Local file APIs are disabled on network-bound servers. Use a loopback-only server with access to the source files.",
+    });
+  });
 
   app.use(express.json({ limit: "50mb" }));
+  app.use(
+    "/api/comparisons",
+    comparisonRouter(
+      options.comparisonsDir ??
+        process.env.ROUGHDRAFT_COMPARISONS_DIR ??
+        path.join(homeDir, ".roughdraft", "comparisons"),
+      {
+        allowFileBindMountWrites: options.allowFileBindMountWrites,
+        documentRoot: options.assetRoot,
+        homeDir,
+        projectDir: options.projectDir ?? process.cwd(),
+        processStateDir:
+          options.processStateDir ??
+          (options.homeDir !== undefined
+            ? path.join(homeDir, ".roughdraft")
+            : (process.env.ROUGHDRAFT_STATE_DIR ??
+              (process.env.ROUGHDRAFT_STATE_FILE
+                ? path.dirname(process.env.ROUGHDRAFT_STATE_FILE)
+                : path.join(homeDir, ".roughdraft")))),
+        displayName:
+          options.displayName ??
+          (publicUrl ? new URL(publicUrl).hostname : undefined),
+        browserBasePath: options.browserBasePath,
+        watchers,
+        fileAccess,
+      },
+    ),
+  );
+
+  app.get("/api/source-files/inspect", async (req, res) => {
+    const filename = typeof req.query.path === "string" ? req.query.path : "";
+    if (!filename || !path.isAbsolute(filename)) {
+      res.status(400).json({ error: "An absolute file path is required" });
+      return;
+    }
+    if (!fileAccess?.manages(filename)) {
+      res.json({ managed: false });
+      return;
+    }
+    await fileAccess.refresh([filename]);
+    res.json({
+      managed: true,
+      source: fileAccess.sourceFor(filename),
+      snapshot: fileAccess.inspect(filename),
+    });
+  });
+  app.use("/api", (req, res, next) => {
+    if (
+      !fileAccess ||
+      !/^\/(?:pages(?:\/|$)|markdown-file(?:\/|$)|review-index$|directories$|fs\/list$|file-tree$|project\/(?:open|create)$|files$|assets$)/.test(
+        req.path,
+      )
+    ) {
+      next();
+      return;
+    }
+    const fields = [req.query, req.body ?? {}];
+    for (const fieldsFrom of fields)
+      for (const key of ["path", "absolutePath", "projectPath"])
+        if (
+          fieldsFrom[key] !== undefined &&
+          typeof fieldsFrom[key] !== "string"
+        ) {
+          res.status(400).json({ error: `${key} must be a string` });
+          return;
+        }
+    const values = (key: string) =>
+      fields
+        .map((fieldsFrom) => fieldsFrom[key] as string | undefined)
+        .filter(
+          (value): value is string =>
+            typeof value === "string" && value.length > 0,
+        );
+    const projects = values("projectPath").map((value) =>
+      path.resolve(value.trim()),
+    );
+    const requestedPaths = values("path");
+    const absolutePaths = values("absolutePath").map((value) =>
+      path.resolve(value),
+    );
+    const project = projects[0] ?? "";
+    const requested = requestedPaths[0] ?? "";
+    const candidate =
+      requested && fileAccess.manages(requested)
+        ? path.resolve(requested)
+        : project
+          ? ensureProjectPath(project, requested)
+          : null;
+    const containsPath = (directory: string, filename: string) => {
+      const relative = path.relative(directory, filename);
+      return (
+        relative === "" ||
+        (relative !== ".." &&
+          !relative.startsWith(`..${path.sep}`) &&
+          !path.isAbsolute(relative))
+      );
+    };
+    // Native enumeration or site-asset lookup must not walk through a routed
+    // descendant and silently use its obsolete mounted representation.
+    const mappings = fileAccess
+      .connections()
+      .flatMap((connection) => connection.mappings);
+    const intersectsMapping = (filename: string, descendants: boolean) =>
+      fileAccess.manages(filename) ||
+      (descendants &&
+        mappings.some((mapping) => containsPath(filename, mapping.localPath)));
+    const intersectsSource = (filename: string, descendants: boolean) => {
+      if (intersectsMapping(filename, descendants)) return true;
+      // A native alias may lead back into a routed mount. Resolve the nearest
+      // existing ancestor too, so creation through an alias cannot bypass routing.
+      const missing: string[] = [];
+      let current = filename;
+      while (true) {
+        try {
+          return intersectsMapping(
+            path.resolve(fs.realpathSync(current), ...missing),
+            descendants,
+          );
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+          const parent = path.dirname(current);
+          if (parent === current) return false;
+          missing.unshift(path.basename(current));
+          current = parent;
+        }
+      }
+    };
+    const targets = [...projects, ...absolutePaths];
+    const directoryRoots = [
+      "/pages",
+      "/file-tree",
+      "/directories",
+      "/fs/list",
+      "/project/open",
+      "/project/create",
+    ].includes(req.path)
+      ? [...projects]
+      : [];
+    const standaloneDirectory = [
+      "/directories",
+      "/fs/list",
+      "/project/open",
+      "/project/create",
+    ].includes(req.path);
+    for (const filename of requestedPaths) {
+      if (standaloneDirectory) {
+        const resolved = path.resolve(
+          req.path.startsWith("/project/") ? filename.trim() : filename,
+        );
+        directoryRoots.push(resolved);
+      } else if (path.isAbsolute(filename))
+        targets.push(path.resolve(filename));
+      for (const base of projects) {
+        const relative = ensureProjectPath(base, filename);
+        if (relative) targets.push(relative);
+      }
+    }
+    if (/^\/pages\//.test(req.path)) {
+      let id: string;
+      try {
+        id = decodeURIComponent(req.path.slice("/pages/".length));
+      } catch {
+        res.status(400).json({ error: "Invalid page ID" });
+        return;
+      }
+      for (const base of projects) {
+        const target = pageFilePathFromId(base, id);
+        if (target) targets.push(target);
+      }
+    }
+    if (req.path === "/assets")
+      for (const base of projects)
+        directoryRoots.push(path.join(base, ".roughdraft-assets"));
+    if (
+      ["/directories", "/fs/list"].includes(req.path) &&
+      !requestedPaths.length
+    )
+      directoryRoots.push(homeDir);
+    if (
+      !targets.some((filename) => intersectsSource(filename, false)) &&
+      !directoryRoots.some((filename) => intersectsSource(filename, true))
+    ) {
+      next();
+      return;
+    }
+    const refuse = () => {
+      logServerEvent(
+        "server/file-access",
+        "native-operation-refused",
+        {
+          method: req.method,
+          route: req.path,
+        },
+        "warn",
+      );
+      res.status(409).json({
+        error:
+          "This file-source operation is unavailable here. Use the unified document editor; no mounted copy was read or changed.",
+      });
+    };
+    const unambiguous =
+      new Set(projects).size <= 1 &&
+      new Set(requestedPaths).size <= 1 &&
+      absolutePaths.every((filename) => filename === candidate);
+    if (
+      (req.path === "/markdown-file" || req.path === "/files") &&
+      req.method === "GET" &&
+      candidate &&
+      fileAccess.manages(candidate) &&
+      unambiguous
+    ) {
+      void (async () => {
+        if (req.path === "/files") {
+          const value = await fileAccess.readBytes(candidate);
+          res.type(path.extname(candidate)).send(value.content);
+          return;
+        }
+        if (!candidate.toLowerCase().endsWith(".md")) {
+          res.status(404).json({ error: "Markdown file not found" });
+          return;
+        }
+        await fileAccess.refresh([candidate]);
+        const snapshot = fileAccess.inspect(candidate);
+        if (
+          !snapshot.exists ||
+          snapshot.text === null ||
+          snapshot.availability !== "available"
+        ) {
+          res.status(snapshot.availability === "missing" ? 404 : 503).json({
+            error: snapshot.error ?? "The original file is unavailable.",
+          });
+          return;
+        }
+        res.json({
+          id: requested,
+          path: requested,
+          title: titleFromContent(snapshot.text, path.basename(candidate)),
+          content: snapshot.text,
+          version: snapshot.version,
+        });
+      })().catch((error) =>
+        res
+          .status(error instanceof SourceFileRequestError ? error.status : 503)
+          .json({
+            error:
+              error instanceof Error
+                ? error.message
+                : "The original file source is unavailable.",
+          }),
+      );
+      return;
+    }
+    refuse();
+  });
 
   function requestedProjectPath(req: Request): string | null {
     const queryPath =
@@ -523,6 +853,33 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     if (!projectDir) return;
 
     const ids = listMdFiles(projectDir);
+    // Unlike directory trees, this legacy aggregate follows Markdown symlinks.
+    // Check every target before reading any page contents.
+    if (
+      fileAccess &&
+      ids.some((id) => {
+        const filename = path.join(projectDir, `${id}.md`);
+        return (
+          fileAccess.manages(filename) ||
+          fileAccess.manages(fs.realpathSync(filename))
+        );
+      })
+    ) {
+      logServerEvent(
+        "server/file-access",
+        "native-operation-refused",
+        {
+          method: req.method,
+          route: req.path,
+        },
+        "warn",
+      );
+      res.status(409).json({
+        error:
+          "This page listing includes a file source. No mounted copy was read.",
+      });
+      return;
+    }
     const pages = ids.map((id) => {
       const content = fs.readFileSync(
         path.join(projectDir, `${id}.md`),
@@ -592,34 +949,33 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     res.flushHeaders?.();
     res.write("retry: 1000\n\n");
 
-    const sendChange = (stats: fs.Stats) => {
-      const exists = stats.nlink > 0;
+    const sendChange = (snapshot: WatchedDocumentSnapshot) => {
+      // Keep the legacy endpoint's version contract while reusing the shared read/hash.
+      const version =
+        snapshot.exists &&
+        snapshot.hash &&
+        snapshot.mtimeMs !== undefined &&
+        snapshot.size !== undefined
+          ? `${snapshot.mtimeMs}:${snapshot.size}:${snapshot.hash}`
+          : null;
       res.write(
-        `event: change\ndata: ${JSON.stringify({
-          path: relativePath,
-          exists,
-          version: exists ? fileVersionFromFile(absolutePath) : null,
-        })}\n\n`,
+        `event: change\ndata: ${JSON.stringify({ path: relativePath, exists: snapshot.exists, version, availability: snapshot.availability })}\n\n`,
       );
     };
-
-    const listener = (current: fs.Stats, previous: fs.Stats) => {
-      if (
-        current.mtimeMs === previous.mtimeMs &&
-        current.size === previous.size &&
-        current.nlink === previous.nlink
-      ) {
-        return;
-      }
-
-      sendChange(current);
+    const unsubscribe = watchers.subscribe([absolutePath], (event) =>
+      sendChange(event.snapshot),
+    );
+    const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), 15_000);
+    heartbeat.unref?.();
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribe();
+      clearInterval(heartbeat);
     };
-
-    fs.watchFile(absolutePath, { interval: 500 }, listener);
-
-    req.on("close", () => {
-      fs.unwatchFile(absolutePath, listener);
-    });
+    req.once("close", close);
+    res.once("close", close);
   });
 
   app.get("/api/review-index", (req, res) => {
@@ -636,88 +992,6 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     });
   });
 
-  app.post("/api/review-events", (req, res) => {
-    const target = markdownPathFromRequest(req, res);
-    if (!target) return;
-
-    const overallComment = normalizeOverallComment(req.body?.overallComment);
-    if (
-      overallComment !== undefined &&
-      overallComment.length > MAX_OVERALL_COMMENT_LENGTH
-    ) {
-      res.status(400).json({
-        error: `overallComment must be ${MAX_OVERALL_COMMENT_LENGTH} characters or fewer`,
-      });
-      return;
-    }
-
-    const markdown = fs.readFileSync(target.absolutePath, "utf-8");
-    const persistedMarkdown = overallComment
-      ? appendRoughdraftDocumentComment(markdown, {
-          message: overallComment,
-          author: "user",
-        })
-      : markdown;
-    if (persistedMarkdown !== markdown) {
-      fs.writeFileSync(target.absolutePath, persistedMarkdown);
-    }
-
-    const index = extractRoughdraftReviewIndex(persistedMarkdown);
-    const result = reviewEvents.emit({
-      documentPath: target.absolutePath,
-      projectPath: target.projectDir,
-      relativePath: target.relativePath,
-      version: fileVersionFromFile(target.absolutePath),
-      summary: index.summary,
-      overallComment,
-    });
-
-    res.status(201).json(result);
-  });
-
-  app.post("/api/review-events/watch", async (req, res) => {
-    const target = markdownPathFromRequest(req, res);
-    if (!target) return;
-
-    const fromNow = req.body?.fromNow !== false;
-    const timeoutSeconds =
-      typeof req.body?.timeoutSeconds === "number"
-        ? req.body.timeoutSeconds
-        : undefined;
-    const batchWindowSeconds =
-      typeof req.body?.batchWindowSeconds === "number"
-        ? req.body.batchWindowSeconds
-        : 0.25;
-    const afterSequence =
-      typeof req.body?.afterSequence === "number" ? req.body.afterSequence : 0;
-
-    const result = await reviewEvents.wait({
-      documentPath: target.absolutePath,
-      afterSequence: fromNow ? reviewEvents.latestSequence() : afterSequence,
-      timeoutMs:
-        timeoutSeconds !== undefined ? timeoutSeconds * 1000 : undefined,
-      batchWindowMs: batchWindowSeconds * 1000,
-    });
-
-    res.json(result);
-  });
-
-  app.get("/api/review-events/status", (req, res) => {
-    const target = markdownPathFromRequest(req, res);
-    if (!target) return;
-
-    const watcherCount = reviewEvents.waiterCountForDocument(
-      target.absolutePath,
-    );
-    res.json({
-      documentPath: target.absolutePath,
-      projectPath: target.projectDir,
-      relativePath: target.relativePath,
-      watching: watcherCount > 0,
-      watcherCount,
-    });
-  });
-
   app.put("/api/pages/:id", (req, res) => {
     const projectDir = projectDirFromRequest(req, res);
     if (!projectDir) return;
@@ -729,7 +1003,10 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       return;
     }
     const { content } = req.body as { content: string };
-    fs.writeFileSync(filePath, content);
+    if (!observableFileWrite(filePath, res)) return;
+    atomicWrite(filePath, content, {
+      allowBusyFallback: options.allowFileBindMountWrites,
+    });
     res.json({ id, title: titleFromContent(content, id), content });
   });
 
@@ -765,7 +1042,23 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       return;
     }
 
-    fs.writeFileSync(absolutePath, content);
+    try {
+      if (!observableFileWrite(absolutePath, res)) return;
+      atomicWrite(absolutePath, content, {
+        allowBusyFallback: options.allowFileBindMountWrites,
+        beforePublish: () => {
+          if (fileVersionFromFile(absolutePath) !== currentVersion)
+            throw new FileChangedError();
+        },
+      });
+    } catch (error) {
+      if (!(error instanceof FileChangedError)) throw error;
+      res.status(409).json({
+        error: "Markdown file changed on disk",
+        current: markdownPageFromFile(relativePath, absolutePath),
+      });
+      return;
+    }
     res.json(markdownPageFromFile(relativePath, absolutePath));
   });
 
@@ -780,7 +1073,9 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     const id = nextUntitledId(projectDir);
     const content = bodyContent || `# ${title || "Untitled"}\n`;
     const filePath = path.join(projectDir, `${id}.md`);
-    fs.writeFileSync(filePath, content);
+    atomicWrite(filePath, content, {
+      allowBusyFallback: options.allowFileBindMountWrites,
+    });
 
     res.status(201).json(markdownPageFromFile(`${id}.md`, filePath));
   });
@@ -803,6 +1098,8 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   app.get("/api/status", (_req, res) => {
     res.json({
       backend: "local-files",
+      instanceId,
+      publicUrl,
       pid: process.pid,
       port,
       projectDir: options.projectDir
@@ -811,278 +1108,11 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       serverRoot,
       stateless: true,
       capabilities: {
-        projectPathRequired: true,
-        fileSystemBrowsing: true,
-        remoteDocuments: true,
-        remoteDocumentTokenRequired: remoteDocumentToken !== null,
+        projectPathRequired: allowLocalFiles,
+        fileSystemBrowsing: allowLocalFiles,
+        fileComparisons: allowLocalFiles,
+        remoteDocuments: false,
       },
-    });
-  });
-
-  app.get("/api/open-requests", (req, res) => {
-    const requestedPath =
-      typeof req.query.path === "string" && req.query.path.trim().length > 0
-        ? req.query.path.trim()
-        : null;
-    const client: OpenRequestClient = {
-      id: nextOpenRequestClientId,
-      path: requestedPath,
-      response: res,
-    };
-    nextOpenRequestClientId += 1;
-
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders?.();
-    res.write(
-      `event: connected\ndata: ${JSON.stringify({ id: client.id })}\n\n`,
-    );
-
-    openRequestClients.add(client);
-    const keepAlive = setInterval(() => {
-      res.write(": keep-alive\n\n");
-    }, 15_000);
-
-    req.on("close", () => {
-      clearInterval(keepAlive);
-      openRequestClients.delete(client);
-    });
-  });
-
-  app.post("/api/open-request", (req, res) => {
-    const payload = req.body as OpenRequestPayload;
-    const targetPath =
-      typeof payload.path === "string" && payload.path.trim().length > 0
-        ? payload.path.trim()
-        : null;
-    const targetUrl =
-      typeof payload.url === "string" && payload.url.trim().length > 0
-        ? payload.url.trim()
-        : null;
-
-    if (!targetPath || !targetUrl) {
-      res.status(400).json({ error: "path and url are required" });
-      return;
-    }
-
-    const matchingClient = Array.from(openRequestClients)
-      .reverse()
-      .find((client) => client.path === targetPath);
-
-    if (!matchingClient) {
-      res.json({ delivered: false });
-      return;
-    }
-
-    matchingClient.response.write(
-      `event: open-request\ndata: ${JSON.stringify({
-        path: targetPath,
-        url: targetUrl,
-      })}\n\n`,
-    );
-    res.json({ delivered: true });
-  });
-
-  app.post("/api/remote-document", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
-    const payload = req.body as RemoteDocumentRegisterPayload;
-    const sessionId =
-      typeof payload.sessionId === "string" &&
-      payload.sessionId.trim().length > 0
-        ? payload.sessionId.trim()
-        : null;
-    const originPath =
-      typeof payload.originPath === "string" &&
-      payload.originPath.trim().length > 0
-        ? payload.originPath.trim()
-        : null;
-    const content =
-      typeof payload.content === "string" ? payload.content : null;
-
-    if (!sessionId || !originPath || content === null) {
-      res
-        .status(400)
-        .json({ error: "sessionId, originPath, and content are required" });
-      return;
-    }
-
-    if (remoteSessions.has(sessionId)) {
-      res.status(409).json({ error: "session already exists" });
-      return;
-    }
-
-    const session: RemoteSession = {
-      id: sessionId,
-      originPath,
-      content,
-      version: remoteSessionVersion(content),
-      saveClient: null,
-      viewers: new Set<Response>(),
-      disconnectedAt: null,
-    };
-    remoteSessions.set(sessionId, session);
-
-    const host = req.get("host");
-    const viewerUrl =
-      host !== undefined
-        ? `${req.protocol}://${host}/?session=${encodeURIComponent(sessionId)}`
-        : null;
-
-    res.status(201).json({
-      id: session.id,
-      version: session.version,
-      viewerUrl,
-    });
-  });
-
-  app.get("/api/remote-document/:id", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
-    const session = remoteSessions.get(req.params.id);
-    if (!session) {
-      res.status(404).json({ error: "Remote document session not found" });
-      return;
-    }
-    res.json(remoteSessionView(session));
-  });
-
-  app.put("/api/remote-document/:id", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
-    const session = remoteSessions.get(req.params.id);
-    if (!session) {
-      res.status(404).json({ error: "Remote document session not found" });
-      return;
-    }
-
-    const payload = req.body as RemoteDocumentSavePayload;
-    const content =
-      typeof payload.content === "string" ? payload.content : null;
-
-    if (content === null) {
-      res.status(400).json({ error: "content is required" });
-      return;
-    }
-
-    if (
-      typeof payload.expectedVersion === "string" &&
-      payload.expectedVersion !== session.version
-    ) {
-      res.status(409).json({
-        error: "Remote document changed",
-        current: remoteSessionView(session),
-      });
-      return;
-    }
-
-    session.content = content;
-    session.version = remoteSessionVersion(content);
-
-    let deliveredToClient = true;
-    if (session.saveClient) {
-      try {
-        writeRemoteSessionEvent(session.saveClient, "save", {
-          content: session.content,
-          version: session.version,
-        });
-      } catch {
-        deliveredToClient = false;
-        session.saveClient = null;
-        session.disconnectedAt = Date.now();
-      }
-    } else {
-      deliveredToClient = false;
-    }
-
-    if (!deliveredToClient) {
-      res.status(503).json({
-        error: "No active CLI session; save not delivered to disk.",
-        version: session.version,
-      });
-      return;
-    }
-
-    res.json({ id: session.id, version: session.version });
-  });
-
-  app.get("/api/remote-document/:id/events", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
-    const session = remoteSessions.get(req.params.id);
-    if (!session) {
-      res.status(404).json({ error: "Remote document session not found" });
-      return;
-    }
-
-    const role = req.query.role === "viewer" ? "viewer" : "cli";
-
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders?.();
-
-    if (role === "cli") {
-      if (session.saveClient) {
-        session.saveClient.end();
-      }
-
-      session.saveClient = res;
-      session.disconnectedAt = null;
-
-      writeRemoteSessionEvent(res, "connected", {
-        id: session.id,
-        role,
-        version: session.version,
-      });
-      for (const viewer of session.viewers) {
-        writeRemoteSessionEvent(viewer, "connected", {
-          id: session.id,
-          role: "viewer",
-          version: session.version,
-        });
-      }
-    } else {
-      session.viewers.add(res);
-      writeRemoteSessionEvent(
-        res,
-        session.saveClient ? "connected" : "disconnected",
-        {
-          id: session.id,
-          role,
-          version: session.version,
-        },
-      );
-    }
-
-    const keepAlive = setInterval(() => {
-      res.write(": keep-alive\n\n");
-    }, REMOTE_SESSION_KEEPALIVE_MS);
-
-    req.on("close", () => {
-      clearInterval(keepAlive);
-      if (role === "cli" && session.saveClient === res) {
-        session.saveClient = null;
-        session.disconnectedAt = Date.now();
-        for (const viewer of session.viewers) {
-          writeRemoteSessionEvent(viewer, "disconnected", {
-            id: session.id,
-            role: "viewer",
-            version: session.version,
-          });
-        }
-      } else if (role === "viewer") {
-        session.viewers.delete(res);
-      }
     });
   });
 
@@ -1182,20 +1212,57 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     });
   });
 
+  const siteAssets = new SiteAssetResolver((filename) => {
+    if (fileAccess?.manages(filename))
+      throw new SourceFileRequestError(
+        "Site URL resolution is unavailable for this file source. No mounted copy was read.",
+        {
+          code: "SOURCE_SITE_LOOKUP_UNAVAILABLE",
+          status: 409,
+          transport: false,
+        },
+      );
+  });
   app.get("/api/files", (req, res) => {
     const projectDir = projectDirFromRequest(req, res);
     if (!projectDir) return;
 
     const relativePath =
       typeof req.query.path === "string" ? req.query.path : "";
-    const absolutePath = ensureProjectPath(projectDir, relativePath);
+    let siteAsset: string | null | undefined;
+    try {
+      siteAsset = siteAssets.resolve(
+        projectDir,
+        relativePath,
+        options.assetRoot,
+      );
+    } catch (error) {
+      if (!(error instanceof SourceFileRequestError)) throw error;
+      logServerEvent(
+        "server/file-access",
+        "native-site-lookup-refused",
+        {
+          method: req.method,
+          route: req.path,
+        },
+        "warn",
+      );
+      res.status(error.status).json({ error: error.message });
+      return;
+    }
+    const absolutePath =
+      siteAsset === undefined
+        ? assetPathWithinRoot(projectDir, relativePath, options.assetRoot)
+        : siteAsset;
 
     if (!absolutePath || !fs.existsSync(absolutePath)) {
       res.status(404).json({ error: "File not found" });
       return;
     }
 
-    res.sendFile(absolutePath);
+    // Project-path validation above also permits Roughdraft's own hidden asset
+    // directory and projects inside .worktrees.
+    res.sendFile(absolutePath, { dotfiles: "allow" });
   });
 
   app.post("/api/assets", (req, res) => {
@@ -1217,7 +1284,9 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
 
     const buffer = Buffer.from(payload.dataBase64, "base64");
     fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-    fs.writeFileSync(absolutePath, buffer);
+    atomicWrite(absolutePath, buffer, {
+      allowBusyFallback: options.allowFileBindMountWrites,
+    });
 
     res.status(201).json({
       markdownPath: `./${relativePath}`,
@@ -1228,16 +1297,68 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
 
   // --- Static files & SPA fallback ---
 
-  app.use(express.static(staticDirPath));
+  const sendIndex = (req: Request, res: Response, next: NextFunction) => {
+    const configured =
+      typeof options.browserBasePath === "function"
+        ? options.browserBasePath(req)
+        : (options.browserBasePath ??
+          (publicUrl ? new URL(publicUrl).pathname : "/"));
+    if (
+      !configured.startsWith("/") ||
+      configured.startsWith("//") ||
+      /[\\"'<>?#\s]/.test(configured)
+    ) {
+      next(new Error("Browser base path must be an absolute URL path"));
+      return;
+    }
+    const base = configured.endsWith("/") ? configured : `${configured}/`;
+    fs.readFile(
+      path.join(staticDirPath, "index.html"),
+      "utf8",
+      (error, html) => {
+        if (error) {
+          next(error);
+          return;
+        }
+        res
+          .type("html")
+          .set("Cache-Control", "no-cache")
+          .send(html.replace(/<head>/i, `<head><base href="${base}">`));
+      },
+    );
+  };
+  app.get(["/", "/index.html"], sendIndex);
+  app.use(staticAssets(staticDirPath));
+  app.use("/assets", (_request, response) => response.sendStatus(404));
+  app.get("/{*splat}", sendIndex);
 
-  app.get("/{*splat}", (_req, res) => {
-    res.sendFile(path.join(staticDirPath, "index.html"));
-  });
-
-  return { app, port };
+  return {
+    app,
+    port,
+    dispose: () => {
+      if (!options.watchers) watchers.close();
+      if (!options.fileAccess) fileAccess?.stop();
+    },
+  };
 }
 
 export const ROUGHDRAFT_TOKEN_ENV = "ROUGHDRAFT_TOKEN";
+
+export function loadSourceFilesConfig(
+  filename: string,
+): RoutedSourceConnection[] {
+  let value: unknown;
+  try {
+    value = JSON.parse(fs.readFileSync(filename, "utf8"));
+  } catch {
+    throw new Error("The file source configuration could not be read as JSON");
+  }
+  if (!value || typeof value !== "object" || !("sources" in value))
+    throw new Error(
+      "The file source configuration must contain a sources array",
+    );
+  return validateSourceConnections(value.sources);
+}
 
 export async function createServer(
   port = ROUGHDRAFT_DEFAULT_PORT,
@@ -1250,9 +1371,9 @@ export async function createServer(
     throw new Error(
       [
         `Roughdraft refuses to bind ${bindHosts.join(", ")} without a token.`,
-        "Non-loopback bindings expose the remote-document endpoints, which can",
-        "rewrite files on every connected CLI machine. Set ROUGHDRAFT_TOKEN to",
-        "a strong secret and pass the same value to your CLI before retrying,",
+        "The configured network binding still requires ROUGHDRAFT_TOKEN.",
+        "Local file APIs remain disabled on network-bound servers. Set the token",
+        "before retrying,",
         "or remove ROUGHDRAFT_BIND_HOST to keep loopback-only.",
       ].join(" "),
     );
@@ -1261,6 +1382,14 @@ export async function createServer(
   const { app } = createApp({
     port,
     projectDir,
+    sourceFiles: process.env.ROUGHDRAFT_FILE_SOURCES
+      ? loadSourceFilesConfig(process.env.ROUGHDRAFT_FILE_SOURCES)
+      : undefined,
+    // Do not infer trust from socket addresses: reverse proxies also arrive
+    // through loopback. Network bindings must keep local file APIs unavailable.
+    allowLocalFiles: !hasNonLoopbackHost(bindHosts),
+    allowFileBindMountWrites:
+      process.env.ROUGHDRAFT_ALLOW_FILE_BIND_MOUNT_WRITES === "1",
     remoteDocumentToken:
       remoteDocumentToken.length > 0 ? remoteDocumentToken : undefined,
   });

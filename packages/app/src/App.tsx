@@ -33,6 +33,8 @@ import {
   ROUGHDRAFT_FLAVORED_MARKDOWN_PATH,
   syncRequestedPathInUrl,
 } from "./app-navigation";
+import { browserPath, browserRoutePath } from "./browser-base-path";
+import { ComparisonReview } from "./ComparisonReview";
 import { Button } from "./components/ui/button";
 import {
   Dialog,
@@ -52,11 +54,11 @@ import {
   resolveAnchoredRailLayouts,
 } from "./document-comments";
 import { cn } from "./lib/utils";
+import { NewDocumentButton, RetiredSessionNotice } from "./NewDocumentDialog";
 import type { DocumentSaveState } from "./PageCard";
 import { PreviewBackend } from "./preview-backend";
 import { RoughdraftFormatDemo } from "./RoughdraftFormatDemo";
 import {
-  type CompleteReviewOptions,
   MarkdownFileConflictError,
   type Page,
   type StorageBackend,
@@ -128,7 +130,7 @@ const HOMEPAGE_WORKFLOW_SCENES = [
     step: "3",
     title: "Roughdraft opens the plan",
     description:
-      "When the file is ready, the agent opens the Markdown plan in Roughdraft and waits while you review.",
+      "When the file is ready, the agent opens the Markdown plan in Roughdraft and shares its review link in chat.",
   },
   {
     step: "4",
@@ -138,15 +140,15 @@ const HOMEPAGE_WORKFLOW_SCENES = [
   },
   {
     step: "5",
-    title: "Click I'm done",
+    title: "Return to the agent chat",
     description:
-      "Roughdraft hands control back to the agent once you are finished with the blocking review step.",
+      "Tell the agent when you are ready. Your draft, comments and suggestions are already saved in the review.",
   },
   {
     step: "6",
     title: "The agent resumes",
     description:
-      "The next agent turn reads the same Markdown file, sees your comments and suggestions, and continues with the corrected plan.",
+      "The next agent turn reads the review link, sees your draft, comments and suggestions, and continues with the corrected plan.",
   },
 ] as const;
 const ROUGHDRAFT_MARKDOWN_SYNTAX = [
@@ -472,6 +474,7 @@ export function Homepage({
                 </DialogContent>
               </Dialog>
 
+              <NewDocumentButton />
               <div className="flex flex-wrap items-center justify-start gap-x-4 gap-y-1.5 text-xs text-stone-500">
                 <Button
                   className="h-6 gap-1.5 px-1 text-xs text-stone-500 hover:bg-transparent hover:text-stone-700"
@@ -497,7 +500,7 @@ export function Homepage({
         <div className="mt-10 w-screen max-w-none -translate-x-6 overflow-hidden border-y border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-[0_20px_60px_rgba(15,23,42,0.12)] dark:shadow-[0_20px_60px_rgba(0,0,0,0.4)] min-[1000px]:mx-auto min-[1000px]:w-full min-[1000px]:max-w-[1500px] min-[1000px]:translate-x-0 min-[1000px]:rounded-lg min-[1000px]:border">
           <img
             data-testid="homepage-sneak-peek-image"
-            src="/sneak-peek.png"
+            src={browserPath("/sneak-peek.png")}
             alt="Roughdraft markdown review workspace"
             className="block aspect-[1728/1117] w-full object-cover"
           />
@@ -581,7 +584,10 @@ function HomepageWorkflowScene({
       data-testid="homepage-workflow-scene"
       ref={sceneRef}
     >
-      <div className="font-die-grotesk-a min-w-0 max-w-[28rem] font-bold max-[899px]:max-w-[min(100%,27rem)]">
+      <div
+        className="font-die-grotesk-a min-w-0 max-w-[28rem] font-bold max-[899px]:max-w-[min(100%,27rem)]"
+        data-testid="homepage-workflow-scene-copy"
+      >
         <div className="inline-flex h-12 min-w-12 items-center justify-center rounded-full border border-slate-950 bg-slate-950 px-2 text-[2.25rem] leading-none font-bold text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-950">
           {step}
         </div>
@@ -713,8 +719,11 @@ function AgentChatMock({
           data-terminal-line-visible={showRoughdraftCommand ? "true" : "false"}
           data-testid="homepage-workflow-terminal-command"
         >
-          roughdraft open "/workspace/.context/homepage-conversion-plan.md"
-          <div className="mt-2 text-slate-400">Waiting for I'm done...</div>
+          roughdraft edit "/workspace/.context/homepage-conversion-plan.md"
+          --autosave none
+          <div className="mt-2 text-slate-400">
+            Review opened. Continue in chat when ready.
+          </div>
         </div>
 
         <div
@@ -752,7 +761,7 @@ function RoughdraftPopupMock({ workflowStage }: { workflowStage: number }) {
   const showUserFeedback = workflowStage >= 4;
   const showAgentReply = workflowStage >= 6;
   const showIncorporatedPlan = workflowStage >= 6;
-  const showDoneButton = workflowStage >= 5 && workflowStage < 6;
+  const showChatReminder = workflowStage >= 5 && workflowStage < 6;
   const documentShellRef = useRef<HTMLDivElement | null>(null);
   const documentPageRef = useRef<HTMLDivElement | null>(null);
   const reviewRailRef = useRef<HTMLDivElement | null>(null);
@@ -965,16 +974,14 @@ function RoughdraftPopupMock({ workflowStage }: { workflowStage: number }) {
           data-homepage-workflow-document-scale=""
           data-testid="homepage-workflow-document-scale"
         >
-          {showDoneButton ? (
-            <Button
-              className="absolute top-3 right-3 z-[3] h-12 rounded-[7px] bg-black px-4.5 text-base font-bold text-white shadow-[0_10px_28px_rgba(0,0,0,0.18)] hover:bg-black/85"
+          {showChatReminder ? (
+            <span
+              className="absolute top-3 right-3 z-[3] flex h-12 items-center gap-2 rounded-[7px] bg-black px-4.5 text-base font-bold text-white shadow-[0_10px_28px_rgba(0,0,0,0.18)]"
               data-testid="homepage-workflow-handoff-button"
-              type="button"
-              size="sm"
             >
               <Check className="size-6" aria-hidden="true" />
-              I'm done
-            </Button>
+              Continue in chat
+            </span>
           ) : null}
           <div
             className={cn(
@@ -1159,7 +1166,7 @@ export function RoughdraftFlavoredMarkdownPage() {
           nativeButton={false}
           variant="ghost"
           render={
-            <a href="/">
+            <a href={browserPath("/")}>
               <ArrowLeft className="size-4" aria-hidden="true" />
               Back to Roughdraft
             </a>
@@ -1204,7 +1211,7 @@ export function RoughdraftFlavoredMarkdownPage() {
             ({ description, href, title }) => (
               <a
                 className="group rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-[0_10px_30px_rgba(15,23,42,0.05)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.3)] transition hover:border-slate-300 dark:hover:border-slate-600 hover:shadow-[0_14px_34px_rgba(15,23,42,0.08)] dark:hover:shadow-[0_14px_34px_rgba(0,0,0,0.4)]"
-                href={href}
+                href={href.startsWith("/") ? browserPath(href) : href}
                 key={title}
                 target="_blank"
                 rel="noreferrer"
@@ -1440,15 +1447,6 @@ export function PreviewPage() {
     setPreviewForceResetKey(`preview-reset:${Date.now()}`);
   }, [backend]);
 
-  const handleCompletePreviewReview = useCallback(
-    async (options?: CompleteReviewOptions) => {
-      return backend.completeReview
-        ? backend.completeReview(PREVIEW_DOCUMENT_PATH, options)
-        : { delivered: false };
-    },
-    [backend],
-  );
-
   return (
     <main className="relative flex h-screen min-w-0 flex-col overflow-hidden bg-[#FCFCFC] dark:bg-background text-slate-950 dark:text-slate-50">
       <DocumentWorkspace
@@ -1467,7 +1465,6 @@ export function PreviewPage() {
         onReloadDocumentFromDisk={handleResetPreview}
         onKeepEditingWithoutAutosave={() => {}}
         onOverwriteDocumentOnDisk={() => {}}
-        onCompleteReview={handleCompletePreviewReview}
         backend={backend}
       />
     </main>
@@ -1475,11 +1472,23 @@ export function PreviewPage() {
 }
 
 export function App() {
+  const query = new URLSearchParams(window.location.search);
+  const comparisonId = query.get("comparison");
+  if (comparisonId) return <ComparisonReview id={comparisonId} />;
+  const linkedPath = getRequestedPathState().rawPath;
+  if (linkedPath) {
+    return <ComparisonReview id="document" linkedPath={linkedPath} />;
+  }
+  if (query.has("session")) return <RetiredSessionNotice />;
+  return <DocumentApp />;
+}
+
+function DocumentApp() {
   const initialRequestedPathState = getRequestedPathState();
   const [requestedPathState] = useState(initialRequestedPathState);
   const isRoughdraftFlavoredMarkdownRoute =
-    window.location.pathname === ROUGHDRAFT_FLAVORED_MARKDOWN_PATH;
-  const isPreviewRoute = window.location.pathname === PREVIEW_PATH;
+    browserRoutePath() === ROUGHDRAFT_FLAVORED_MARKDOWN_PATH;
+  const isPreviewRoute = browserRoutePath() === PREVIEW_PATH;
   const [backend, setBackend] = useState<StorageBackend | null>(null);
   const [documentPage, setDocumentPage] = useState<Page | null>(null);
   const [activeDocumentPath, setActiveDocumentPath] = useState<string | null>(
@@ -1511,6 +1520,7 @@ export function App() {
   documentSaveStateRef.current = documentSaveState;
 
   const applyDocumentPage = useCallback((nextDocument: Page) => {
+    documentPageRef.current = nextDocument;
     setDocumentPage(nextDocument);
     documentDraftContentRef.current = nextDocument.content;
   }, []);
@@ -1545,38 +1555,6 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const sourceUrl = new URL("/api/open-requests", window.location.origin);
-    if (requestedPathState.rawPath) {
-      sourceUrl.searchParams.set("path", requestedPathState.rawPath);
-    }
-
-    const source = new EventSource(`${sourceUrl.pathname}${sourceUrl.search}`);
-    const handleOpenRequest = (event: Event) => {
-      try {
-        const payload = JSON.parse((event as MessageEvent<string>).data) as {
-          url?: unknown;
-        };
-        if (typeof payload.url !== "string" || !payload.url.trim()) return;
-
-        const nextUrl = new URL(payload.url, window.location.origin);
-        window.focus();
-        if (nextUrl.href !== window.location.href) {
-          window.location.assign(nextUrl.href);
-        }
-      } catch (error) {
-        console.error("Failed to handle Roughdraft open request:", error);
-      }
-    };
-
-    source.addEventListener("open-request", handleOpenRequest);
-
-    return () => {
-      source.removeEventListener("open-request", handleOpenRequest);
-      source.close();
-    };
-  }, [requestedPathState.rawPath]);
-
-  useEffect(() => {
     let cancelled = false;
 
     const initialize = async () => {
@@ -1589,14 +1567,6 @@ export function App() {
         if (cancelled) return;
 
         setBackend(detectedBackend);
-
-        if (detectedBackend.info.kind === "remote") {
-          const documentPath = detectedBackend.info.detail || "remote.md";
-          await loadDocument(detectedBackend, documentPath);
-          if (cancelled) return;
-          setLoading(false);
-          return;
-        }
 
         if (!requestedPathState.rawPath) {
           setActiveDocumentPath(null);
@@ -1793,44 +1763,6 @@ export function App() {
     );
   }, [applyDocumentPage, handleDocumentSaveStateChange]);
 
-  const handleCompleteReview = useCallback(
-    async (options?: CompleteReviewOptions) => {
-      const currentBackend = backendRef.current;
-      const currentPath = activeDocumentPathRef.current;
-      const currentDocument = documentPageRef.current;
-      if (!currentBackend || !currentPath || !currentDocument) {
-        return { delivered: false };
-      }
-
-      const content =
-        documentDraftContentRef.current ?? currentDocument.content;
-      const expectedVersion = currentDocument.version;
-      const firstLine = content.split("\n")[0] || "";
-      const fallbackTitle =
-        currentDocument.id.split("/").at(-1) || currentDocument.id;
-      const title = firstLine.replace(/^#*\s*/, "") || fallbackTitle;
-
-      const savedDocument = (await currentBackend.saveMarkdownFile(
-        currentPath,
-        content,
-        expectedVersion,
-      )) ?? {
-        ...currentDocument,
-        content,
-        title,
-      };
-
-      applyDocumentPage(savedDocument);
-      documentDirtyRef.current = false;
-      setDocumentDiskChangeState("clean");
-
-      return currentBackend.completeReview
-        ? currentBackend.completeReview(currentPath, options)
-        : { delivered: false };
-    },
-    [applyDocumentPage],
-  );
-
   useEffect(() => {
     if (!backend?.watchMarkdownFile || !activeDocumentPath) return;
 
@@ -1956,7 +1888,6 @@ export function App() {
         onReloadDocumentFromDisk={handleReloadDocumentFromDisk}
         onKeepEditingWithoutAutosave={handleKeepEditingWithoutAutosave}
         onOverwriteDocumentOnDisk={handleOverwriteDocumentOnDisk}
-        onCompleteReview={handleCompleteReview}
         backend={backend}
       />
     </main>

@@ -1,3 +1,18 @@
+export {
+  reviewHistoryProposalIds,
+  nextReviewIdentity,
+} from "./review-identities.js";
+export { contentSignature } from "./review-values.js";
+export { hasUnsubmittedReviewFeedback } from "./review-feedback.js";
+export type { ReviewMergeOptions } from "./review-merge.js";
+export {
+  mergeReviewDrafts,
+  renumberReviewDraft,
+  reviewDraftSignature,
+  sameReviewDraft,
+} from "./review-merge.js";
+export type * from "./review-sync.js";
+
 export type RfmDiagnosticSeverity = "error" | "warning";
 
 export interface RfmDiagnostic {
@@ -94,6 +109,8 @@ interface IdReference {
   id: string;
   kind: "comment" | "suggestion";
   offset: number;
+  endmatterBacked?: boolean;
+  content?: string;
 }
 
 interface ReplyReference {
@@ -105,6 +122,8 @@ interface ReplyReference {
 interface FenceState {
   marker: "`" | "~";
   length: number;
+  containerIndent?: number;
+  quoteDepth?: number;
 }
 
 interface ParsedComment {
@@ -151,6 +170,88 @@ const dateTimePattern =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const attributeNamePattern = /^[A-Za-z][A-Za-z0-9_-]*$/;
 
+function frontmatterLength(markdown: string): number {
+  return (
+    markdown.match(
+      /^---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/,
+    )?.[0].length ?? 0
+  );
+}
+
+/** Literal YAML references remain reserved when allocating or aliasing review IDs. */
+export function roughdraftFrontmatterReviewIds(markdown: string): string[] {
+  const end = frontmatterLength(markdown);
+  if (!end) return [];
+  return [
+    ...new Set(
+      [
+        ...markdown
+          .slice(0, end)
+          .matchAll(
+            /\{#([A-Za-z][A-Za-z0-9_-]*)\}|\bid="([A-Za-z][A-Za-z0-9_-]*)"/g,
+          ),
+      ].map((match) => match[1] ?? match[2]),
+    ),
+  ];
+}
+
+// YAML values may quote literal CriticMarkup. Only entries explicitly written
+// by the editor as frontmatter anchors opt into review parsing in that region.
+function frontmatterAnchorProposals(
+  markdown: string,
+  from: number,
+  to: number,
+  endmatter: RoughdraftEndmatter,
+): ParsedSuggestion[] {
+  const proposals: ParsedSuggestion[] = [];
+  for (let at = from; at < to; ) {
+    if (markdown[at] === "\\") {
+      at += 2;
+      continue;
+    }
+    const proposal =
+      markdown[at] === "{" ? parseSuggestion(markdown, at, () => {}) : null;
+    if (
+      proposal &&
+      proposal.endOffset <= to &&
+      endmatter.suggestions.get(proposal.metadata?.attrs.get("id") ?? "")
+        ?.frontmatterAnchor === true
+    ) {
+      proposals.push(proposal);
+      at = proposal.endOffset;
+    } else at++;
+  }
+  return proposals;
+}
+
+function frontmatterReviewAt(
+  markdown: string,
+  offset: number,
+  endmatter: RoughdraftEndmatter,
+): boolean {
+  if (markdown[offset] !== "{") return false;
+  const noop = () => {};
+  if (markdown.startsWith("{==", offset)) {
+    const end = findRoughdraftDelimiter(markdown, "==}", offset + 3);
+    if (end < 0) return false;
+    return frontmatterReviewAt(markdown, end + 3, endmatter);
+  }
+  const comment = markdown.startsWith("{>>", offset)
+    ? parseComment(markdown, offset, noop)
+    : null;
+  if (comment)
+    return (
+      endmatter.comments.get(comment.metadata?.attrs.get("id") ?? "")
+        ?.frontmatterAnchor === true
+    );
+  const suggestion = parseSuggestion(markdown, offset, noop);
+  return Boolean(
+    suggestion &&
+      endmatter.suggestions.get(suggestion.metadata?.attrs.get("id") ?? "")
+        ?.frontmatterAnchor === true,
+  );
+}
+
 export function validateRoughdraftMarkdown(
   markdown: string,
 ): RfmValidationResult {
@@ -193,6 +294,7 @@ export function validateRoughdraftMarkdown(
     metadata: Metadata | null,
     kind: "comment" | "suggestion",
     markerOffset: number,
+    content?: string,
   ) => {
     if (!metadata) {
       for (const attribute of requiredMetadataAttributes) {
@@ -224,19 +326,32 @@ export function validateRoughdraftMarkdown(
       }
 
       const existing = ids.get(id);
-      if (existing) {
+      const body =
+        content === "" && typeof entry.body === "string" ? entry.body : content;
+      const repeatedComment =
+        kind === "comment" &&
+        existing?.kind === "comment" &&
+        existing.endmatterBacked &&
+        existing.content === body;
+      if (existing && !repeatedComment) {
         addDiagnostic(
           "error",
           "duplicate-id",
           `Duplicate review id \`${id}\`.`,
           metadata.offset,
         );
-      } else {
-        ids.set(id, { id, kind, offset: metadata.offset });
+      } else if (!existing) {
+        ids.set(id, {
+          id,
+          kind,
+          offset: metadata.offset,
+          endmatterBacked: true,
+          content: body,
+        });
       }
 
       validateEndmatterEntry(id, entry, metadata.offset, addDiagnostic, false);
-      return;
+      return repeatedComment;
     }
 
     if (metadata.kind === "legacy") {
@@ -293,10 +408,18 @@ export function validateRoughdraftMarkdown(
 
   let offset = 0;
   const scanEndOffset = endmatter.offset ?? markdown.length;
+  const frontmatterEnd = frontmatterLength(markdown);
   let fence: FenceState | null = null;
 
   while (offset < scanEndOffset) {
-    if (isLineStart(markdown, offset)) {
+    if (
+      offset < frontmatterEnd &&
+      !frontmatterReviewAt(markdown, offset, endmatter)
+    ) {
+      offset++;
+      continue;
+    }
+    if (offset >= frontmatterEnd && isLineStart(markdown, offset)) {
       const fenceMatch = matchFence(markdown, offset, fence);
       if (fenceMatch) {
         fence = fence ? null : fenceMatch.fence;
@@ -310,7 +433,13 @@ export function validateRoughdraftMarkdown(
       continue;
     }
 
-    const codeSpanEnd = matchInlineCodeSpan(markdown, offset);
+    if (markdown[offset] === "\\") {
+      offset += 2;
+      continue;
+    }
+
+    const codeSpanEnd =
+      offset < frontmatterEnd ? null : matchInlineCodeSpan(markdown, offset);
     if (codeSpanEnd !== null) {
       offset = codeSpanEnd;
       continue;
@@ -329,14 +458,31 @@ export function validateRoughdraftMarkdown(
         continue;
       }
 
+      if (offset < frontmatterEnd)
+        for (const proposal of frontmatterAnchorProposals(
+          markdown,
+          offset + 3,
+          end,
+          endmatter,
+        )) {
+          summary.suggestions++;
+          validateMetadata(proposal.metadata, "suggestion", proposal.offset);
+        }
       let nextOffset = end + 3;
       let anchoredComments = 0;
       while (markdown.startsWith("{>>", nextOffset)) {
         const parsed = parseComment(markdown, nextOffset, addDiagnostic);
         if (!parsed) break;
-        summary.comments += 1;
         anchoredComments += 1;
-        validateMetadata(parsed.metadata, "comment", nextOffset);
+        if (
+          !validateMetadata(
+            parsed.metadata,
+            "comment",
+            nextOffset,
+            parsed.content,
+          )
+        )
+          summary.comments += 1;
         nextOffset = parsed.endOffset;
       }
 
@@ -347,8 +493,10 @@ export function validateRoughdraftMarkdown(
     if (markdown.startsWith("{>>", offset)) {
       const parsed = parseComment(markdown, offset, addDiagnostic);
       if (parsed) {
-        summary.comments += 1;
-        validateMetadata(parsed.metadata, "comment", offset);
+        if (
+          !validateMetadata(parsed.metadata, "comment", offset, parsed.content)
+        )
+          summary.comments += 1;
         offset = parsed.endOffset;
         continue;
       }
@@ -370,6 +518,9 @@ export function validateRoughdraftMarkdown(
 
     const existing = ids.get(id);
     if (existing) {
+      // A compact inline reference and its body metadata describe one item.
+      // Repeated inline IDs are still diagnosed while scanning the document.
+      if (existing.kind === "comment" && existing.endmatterBacked) continue;
       addDiagnostic(
         "error",
         "duplicate-id",
@@ -448,39 +599,89 @@ export function validateRoughdraftMarkdown(
   };
 }
 
-export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
+/** @internal Exact inline fragments, before same-ID comment references coalesce. */
+export interface RfmReviewRange {
+  from: number;
+  to: number;
+}
+
+/** @internal Read merge inputs without computing unused validation diagnostics. */
+export function scanRoughdraftReview(markdown: string): {
+  items: RfmReviewItem[];
+  ranges: RfmReviewRange[];
+  frontmatterEnd: number;
+} {
   const lineStarts = createLineStarts(markdown);
-  const validation = validateRoughdraftMarkdown(markdown);
   const endmatter = parseRoughdraftEndmatter(markdown);
   const items: RfmReviewItem[] = [];
+  const ranges: RfmReviewRange[] = [];
+  const referencedComments = new Map<string, RfmReviewItem>();
   const noopDiagnostic = () => {};
 
-  const addComment = (parsed: ParsedComment, anchorText?: string) => {
+  const addComment = (
+    parsed: ParsedComment,
+    anchorText?: string,
+    anchorFrom = parsed.offset,
+  ) => {
+    ranges.push({ from: anchorFrom, to: parsed.endOffset });
     const attrs = hydrateMetadataAttrs(parsed.metadata, endmatter, "comment");
+    if (
+      anchorText !== undefined &&
+      parsed.offset < frontmatterEnd &&
+      attrs.get("codeAnchorEncoding") === "backslash"
+    )
+      anchorText = projectRoughdraftMarkdown(
+        anchorText,
+        undefined,
+        endmatter,
+        true,
+      ).text;
     const id = attrs.get("id") ?? `comment-${parsed.offset.toString()}`;
     const parentId = attrs.get("re") ?? null;
+    const text =
+      parsed.content === "" && parsed.metadata?.kind === "reference"
+        ? (attrs.get("body") ?? "")
+        : parsed.content;
+    const existing =
+      parsed.metadata?.kind === "reference"
+        ? referencedComments.get(id)
+        : undefined;
+    if (existing?.text === text) {
+      if (anchorText !== undefined)
+        existing.anchorText = (existing.anchorText ?? "") + anchorText;
+      existing.endOffset = parsed.endOffset;
+      return;
+    }
 
-    items.push({
+    const item: RfmReviewItem = {
       id,
       kind: parentId ? "reply" : "comment",
       parentId,
       author: attrs.get("by") ?? null,
       createdAt: attrs.get("at") ?? null,
       status: attrs.get("status") ?? null,
-      text: parsed.content,
+      text,
       anchorText,
       offset: parsed.offset,
       endOffset: parsed.endOffset,
       ...locationForOffset(lineStarts, parsed.offset),
-    });
+    };
+    items.push(item);
+    if (parsed.metadata?.kind === "reference" && !existing)
+      referencedComments.set(id, item);
   };
 
-  const addSuggestion = (parsed: ParsedSuggestion) => {
+  const addSuggestion = (parsed: ParsedSuggestion, range = true) => {
+    if (range) ranges.push({ from: parsed.offset, to: parsed.endOffset });
     const attrs = hydrateMetadataAttrs(
       parsed.metadata,
       endmatter,
       "suggestion",
     );
+    const literal = (text: string | undefined) =>
+      text !== undefined && attrs.get("literalChangeEncoding") === "backslash"
+        ? text.replace(/\\([\\{}>])/g, "$1")
+        : text;
     const id = attrs.get("id") ?? `suggestion-${parsed.offset.toString()}`;
 
     items.push({
@@ -491,9 +692,9 @@ export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
       author: attrs.get("by") ?? null,
       createdAt: attrs.get("at") ?? null,
       status: attrs.get("status") ?? null,
-      text: parsed.text,
-      originalText: parsed.originalText,
-      replacementText: parsed.replacementText,
+      text: literal(parsed.text) ?? "",
+      originalText: literal(parsed.originalText),
+      replacementText: literal(parsed.replacementText),
       offset: parsed.offset,
       endOffset: parsed.endOffset,
       ...locationForOffset(lineStarts, parsed.offset),
@@ -502,10 +703,20 @@ export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
 
   let offset = 0;
   const scanEndOffset = endmatter.offset ?? markdown.length;
+  const frontmatterEnd = frontmatterLength(markdown);
+  // Line starts, escapes, inline code and review openers keep their parser path.
+  const ordinary = /[^\\\n`{]+/y;
   let fence: FenceState | null = null;
 
   while (offset < scanEndOffset) {
-    if (isLineStart(markdown, offset)) {
+    if (
+      offset < frontmatterEnd &&
+      !frontmatterReviewAt(markdown, offset, endmatter)
+    ) {
+      offset++;
+      continue;
+    }
+    if (offset >= frontmatterEnd && isLineStart(markdown, offset)) {
       const fenceMatch = matchFence(markdown, offset, fence);
       if (fenceMatch) {
         fence = fence ? null : fenceMatch.fence;
@@ -519,9 +730,23 @@ export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
       continue;
     }
 
-    const codeSpanEnd = matchInlineCodeSpan(markdown, offset);
+    if (markdown[offset] === "\\") {
+      offset += 2;
+      continue;
+    }
+
+    const codeSpanEnd =
+      offset < frontmatterEnd ? null : matchInlineCodeSpan(markdown, offset);
     if (codeSpanEnd !== null) {
       offset = codeSpanEnd;
+      continue;
+    }
+
+    if (markdown[offset] !== "{") {
+      ordinary.lastIndex = offset;
+      offset = ordinary.exec(markdown)
+        ? Math.min(ordinary.lastIndex, scanEndOffset)
+        : offset + 1;
       continue;
     }
 
@@ -533,12 +758,20 @@ export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
       }
 
       const anchorText = markdown.slice(offset + 3, end);
+      if (offset < frontmatterEnd)
+        for (const proposal of frontmatterAnchorProposals(
+          markdown,
+          offset + 3,
+          end,
+          endmatter,
+        ))
+          addSuggestion(proposal, false);
       let nextOffset = end + 3;
       let anchoredComments = 0;
       while (markdown.startsWith("{>>", nextOffset)) {
         const parsed = parseComment(markdown, nextOffset, noopDiagnostic);
         if (!parsed) break;
-        addComment(parsed, anchorText);
+        addComment(parsed, anchorText, offset);
         anchoredComments += 1;
         nextOffset = parsed.endOffset;
       }
@@ -567,7 +800,7 @@ export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
   }
 
   for (const [id, entry] of endmatter.comments) {
-    if (!entry.body) continue;
+    if (!entry.body || items.some((item) => item.id === id)) continue;
 
     items.push({
       id,
@@ -583,6 +816,12 @@ export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
     });
   }
 
+  return { items, ranges, frontmatterEnd };
+}
+
+export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
+  const validation = validateRoughdraftMarkdown(markdown);
+  const { items } = scanRoughdraftReview(markdown);
   return {
     format: "roughdraft-flavored-markdown",
     version: RFM_VERSION,
@@ -595,6 +834,218 @@ export function extractRoughdraftReviewIndex(markdown: string): RfmReviewIndex {
       unresolved: items.filter((item) => item.status !== "resolved").length,
     },
   };
+}
+
+/** Omit pending suggestions and review metadata while preserving source spelling. */
+export function cleanRoughdraftMarkdown(markdown: string): string {
+  return projectRoughdraftMarkdown(markdown).text;
+}
+
+/** Read attachment context using the complete document's metadata and code scopes. */
+export function roughdraftAttachmentContexts(
+  markdown: string,
+  offsets: readonly number[],
+): Map<number, string> {
+  return projectRoughdraftMarkdown(markdown, offsets).contexts;
+}
+
+function projectRoughdraftMarkdown(
+  markdown: string,
+  contextOffsets?: readonly number[],
+  literalFrontmatter?: RoughdraftEndmatter,
+  decodeLiteral = false,
+): { text: string; contexts: Map<number, string>; attachment: string } {
+  const endmatter = literalFrontmatter ?? parseRoughdraftEndmatter(markdown);
+  const end =
+    literalFrontmatter || endmatter.offset === null
+      ? markdown.length
+      : markdown[endmatter.offset - 1] === "\r"
+        ? endmatter.offset - 1
+        : endmatter.offset;
+  let result = "";
+  let attachment = "";
+  let offset = 0;
+  const contexts = new Map<number, string>();
+  const points = contextOffsets
+    ? [...new Set(contextOffsets)].sort((a, b) => a - b)
+    : [];
+  let point = 0;
+  const capture = contextOffsets
+    ? () => {
+        while (point < points.length && points[point] <= offset) {
+          const at = points[point++];
+          if (at === offset) contexts.set(at, attachment.slice(-40));
+        }
+      }
+    : null;
+  // Attachment offsets require character-level capture. Other projections can
+  // copy ordinary runs, stopping at line, escape, code and review boundaries.
+  const ordinary = capture ? null : /[^\\\n`{]+/y;
+  let fence: FenceState | null = null;
+  const noopDiagnostic = () => {};
+  // Frontmatter belongs to the document, even when a value quotes markup.
+  const frontmatterEnd = literalFrontmatter
+    ? markdown.length
+    : frontmatterLength(markdown);
+  const hasFrontmatterReview = [
+    ...endmatter.comments.values(),
+    ...endmatter.suggestions.values(),
+  ].some((entry) => entry.frontmatterAnchor === true);
+  if (frontmatterEnd && !hasFrontmatterReview) {
+    result = markdown.slice(0, frontmatterEnd);
+    if (capture) attachment = result;
+    offset = result.length;
+  }
+  while (offset < end) {
+    capture?.();
+    if (
+      offset < frontmatterEnd &&
+      !frontmatterReviewAt(markdown, offset, endmatter)
+    ) {
+      const escaped =
+        decodeLiteral &&
+        markdown[offset] === "\\" &&
+        /[\\{}>]/.test(markdown[offset + 1] ?? "");
+      const text = markdown[offset + (escaped ? 1 : 0)];
+      result += text;
+      if (capture) attachment += text;
+      offset += escaped ? 2 : 1;
+      continue;
+    }
+    if (offset >= frontmatterEnd && isLineStart(markdown, offset)) {
+      const marker = matchFence(markdown, offset, fence);
+      if (marker) fence = fence ? null : marker.fence;
+      if (marker || fence) {
+        const next = Math.min(nextLineOffset(markdown, offset), end);
+        const raw = markdown.slice(offset, next);
+        result += raw;
+        if (capture) attachment += raw;
+        offset = next;
+        continue;
+      }
+    }
+    if (markdown[offset] === "\\") {
+      const raw = markdown.slice(offset, Math.min(offset + 2, end));
+      const text = decodeLiteral && /[\\{}>]/.test(raw[1] ?? "") ? raw[1] : raw;
+      result += text;
+      if (capture) attachment += text;
+      offset += 2;
+      continue;
+    }
+    const codeEnd =
+      offset < frontmatterEnd ? null : matchInlineCodeSpan(markdown, offset);
+    if (codeEnd !== null) {
+      const raw = markdown.slice(offset, codeEnd);
+      result += raw;
+      if (capture) attachment += raw;
+      offset = codeEnd;
+      continue;
+    }
+    if (markdown.startsWith("{==", offset)) {
+      const close = markdown.indexOf("==}", offset + 3);
+      if (close !== -1) {
+        const comment =
+          offset < frontmatterEnd
+            ? parseComment(markdown, close + 3, noopDiagnostic)
+            : null;
+        const encoded = Boolean(
+          comment &&
+            endmatter.comments.get(comment.metadata?.attrs.get("id") ?? "")
+              ?.codeAnchorEncoding === "backslash",
+        );
+        const content = projectRoughdraftMarkdown(
+          markdown.slice(offset + 3, close),
+          capture ? [] : undefined,
+          offset < frontmatterEnd ? endmatter : undefined,
+          encoded,
+        );
+        result += content.text;
+        if (capture) attachment += content.attachment;
+        offset = close + 3;
+        continue;
+      }
+    }
+    const comment = markdown.startsWith("{>>", offset)
+      ? parseComment(markdown, offset, noopDiagnostic)
+      : null;
+    if (comment) {
+      offset = comment.endOffset;
+      continue;
+    }
+    const suggestion = parseSuggestion(markdown, offset, noopDiagnostic);
+    if (suggestion) {
+      const encoded =
+        endmatter.suggestions.get(suggestion.metadata?.attrs.get("id") ?? "")
+          ?.literalChangeEncoding === "backslash";
+      let payload =
+        suggestion.suggestionKind === "addition"
+          ? ""
+          : suggestion.suggestionKind === "substitution"
+            ? (suggestion.originalText ?? "")
+            : suggestion.text;
+      const candidate =
+        suggestion.suggestionKind === "addition" ? suggestion.text : payload;
+      const framed = encoded && candidate.startsWith("\n---");
+      const unframed = framed
+        ? candidate.slice(1).replace(/\n$/, "")
+        : candidate;
+      const headerEnd = framed ? frontmatterLength(unframed) : 0;
+      const pureHeader = headerEnd > 0 && !unframed.slice(headerEnd).trim();
+      if (pureHeader && suggestion.suggestionKind !== "addition")
+        payload = unframed;
+      const content = projectRoughdraftMarkdown(
+        payload,
+        capture ? [] : undefined,
+        offset < frontmatterEnd || pureHeader ? endmatter : undefined,
+        encoded,
+      );
+      result += content.text;
+      if (capture) attachment += content.attachment;
+      offset = suggestion.endOffset;
+      if (pureHeader && markdown.startsWith("\n\n", offset)) offset += 2;
+      continue;
+    }
+    if (ordinary) {
+      ordinary.lastIndex = offset;
+      if (ordinary.exec(markdown)) {
+        const next = Math.min(ordinary.lastIndex, end);
+        result += markdown.slice(offset, next);
+        offset = next;
+        continue;
+      }
+    }
+    result += markdown[offset];
+    if (capture) {
+      if (markdown[offset] === "\n") {
+        const crlf = attachment.endsWith("\r");
+        const end = attachment.length - (crlf ? 1 : 0);
+        let from = end;
+        while (from > 0 && /[ \t]/.test(attachment[from - 1])) from--;
+        // A single separator space before an ordinary line ending does not
+        // change attachment. Preserve two-space hard breaks and literal code.
+        if (end - from === 1)
+          attachment = attachment.slice(0, from) + (crlf ? "\r" : "");
+      }
+      attachment += markdown[offset];
+    }
+    offset++;
+  }
+  capture?.();
+  // Endmatter-only feedback attaches at the body boundary (including CRLF).
+  while (point < points.length && points[point] >= end)
+    contexts.set(points[point++], attachment.slice(-40));
+  if (endmatter.data && !literalFrontmatter) {
+    const {
+      comments: _comments,
+      suggestions: _suggestions,
+      ...other
+    } = endmatter.data;
+    if (Object.keys(other).length) {
+      const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
+      result += `${newline}---${newline}${stringifyYaml(other).replaceAll("\n", newline)}`;
+    }
+  }
+  return { text: result, contexts, attachment };
 }
 
 export function appendRoughdraftDocumentComment(
@@ -713,6 +1164,19 @@ export function markRoughdraftResolved(
     metadata.attrs.set("resolved", options.summary);
   }
 
+  if (options.summary && /[\r\n]/.test(options.summary)) {
+    // Inline compatibility attributes cannot contain line breaks. Use the
+    // canonical endmatter representation without losing existing attributes.
+    const attrs = Object.fromEntries(metadata.attrs);
+    delete attrs.id;
+    const comments = new Map(endmatter.comments);
+    const suggestions = new Map(endmatter.suggestions);
+    const entries = target.kind === "suggestion" ? suggestions : comments;
+    entries.set(options.targetId, attrs);
+    const updated = `${markdown.slice(0, metadata.offset)}{#${options.targetId}}${markdown.slice(metadata.endOffset)}`;
+    return writeRoughdraftEndmatter(updated, { comments, suggestions });
+  }
+
   return `${markdown.slice(0, metadata.offset)}${serializeMetadataAttributes(
     Object.fromEntries(metadata.attrs),
   )}${markdown.slice(metadata.endOffset)}`;
@@ -776,23 +1240,53 @@ function matchFence(
   fence: FenceState | null,
 ): { fence: FenceState } | null {
   const lineEnd = nextLineOffset(markdown, offset);
-  const line = markdown.slice(offset, lineEnd).replace(/\r?\n$/, "");
-  const match = line.match(/^[ \t]{0,3}(`{3,}|~{3,})/);
+  let line = markdown.slice(offset, lineEnd);
+  // Ordinary prose cannot open or close a fence. Avoid constructing container
+  // and fence expressions for every unchanged reading line in every scan.
+  if (!line.includes("`") && !line.includes("~")) return null;
+  line = line.replace(/\r?\n$/, "");
+  let containerIndent = 0;
+  let quoteDepth = 0;
+  while (true) {
+    const quoteIndent = 3 + (fence?.containerIndent ?? 0);
+    const quote =
+      !fence || quoteDepth < (fence.quoteDepth ?? 0)
+        ? line.match(new RegExp(`^[ \\t]{0,${quoteIndent}}>[ \\t]?`))
+        : null;
+    const list =
+      quote || fence ? null : line.match(/^[ \t]{0,3}(?:[-+*]|\d+[.)])[ \t]+/);
+    const prefix = quote ?? list;
+    if (!prefix) break;
+    if (list) containerIndent += prefix[0].length;
+    if (quote) quoteDepth++;
+    line = line.slice(prefix[0].length);
+  }
+  if (fence && quoteDepth !== (fence.quoteDepth ?? 0)) return null;
+  const indent = 3 + (fence?.containerIndent ?? 0);
+  const match = line.match(new RegExp(`^[ \\t]{0,${indent}}(\`{3,}|~{3,})`));
   if (!match) return null;
 
   const markerText = match[1] ?? "";
   const marker = markerText[0] as "`" | "~";
 
   if (!fence) {
+    if (marker === "`" && line.slice(match[0].length).includes("`"))
+      return null;
     return {
       fence: {
         marker,
         length: markerText.length,
+        containerIndent,
+        quoteDepth,
       },
     };
   }
 
-  if (fence.marker !== marker || markerText.length < fence.length) {
+  if (
+    fence.marker !== marker ||
+    markerText.length < fence.length ||
+    line.slice(match[0].length).trim().length > 0
+  ) {
     return null;
   }
 
@@ -807,8 +1301,63 @@ function matchInlineCodeSpan(markdown: string, offset: number): number | null {
     length += 1;
   }
 
-  const closing = markdown.indexOf("`".repeat(length), offset + length);
-  return closing === -1 ? null : closing + length;
+  let cursor = offset + length;
+  while (cursor < markdown.length) {
+    const closing = markdown.indexOf("`", cursor);
+    if (closing === -1) return null;
+    let run = 1;
+    while (markdown[closing + run] === "`") run++;
+    if (run === length) return closing + run;
+    cursor = closing + run;
+  }
+  return null;
+}
+
+/** Find review syntax outside literal inline/fenced code in a Markdown payload. */
+export function findRoughdraftDelimiter(
+  markdown: string,
+  delimiter: string,
+  start = 0,
+): number {
+  let offset = start;
+  let fence: FenceState | null = null;
+  while (offset < markdown.length) {
+    if (offset === start || isLineStart(markdown, offset)) {
+      if (fence) {
+        // Compatibility payloads can put the review delimiter directly after
+        // their closing fence. It is outside the Markdown payload, not info text.
+        const terminal = markdown.indexOf(delimiter, offset);
+        if (
+          terminal >= offset &&
+          terminal < nextLineOffset(markdown, offset) &&
+          matchFence(markdown.slice(offset, terminal), 0, fence)
+        )
+          return terminal;
+      }
+      const marker = matchFence(markdown, offset, fence);
+      if (marker) {
+        fence = fence ? null : marker.fence;
+        offset = nextLineOffset(markdown, offset);
+        continue;
+      }
+    }
+    if (fence) {
+      offset = nextLineOffset(markdown, offset);
+      continue;
+    }
+    if (markdown[offset] === "\\") {
+      offset += 2;
+      continue;
+    }
+    const codeEnd = matchInlineCodeSpan(markdown, offset);
+    if (codeEnd !== null) {
+      offset = codeEnd;
+      continue;
+    }
+    if (markdown.startsWith(delimiter, offset)) return offset;
+    offset++;
+  }
+  return -1;
 }
 
 function parseComment(
@@ -910,9 +1459,11 @@ function parseSuggestion(
   }
 
   if (markdown.startsWith("{~~", offset)) {
-    const separator = markdown.indexOf("~>", offset + 3);
+    const separator = findRoughdraftDelimiter(markdown, "~>", offset + 3);
     const close =
-      separator === -1 ? -1 : markdown.indexOf("~~}", separator + 2);
+      separator === -1
+        ? -1
+        : findRoughdraftDelimiter(markdown, "~~}", separator + 2);
 
     if (separator === -1 || close === -1) {
       addDiagnostic(
@@ -949,7 +1500,11 @@ function parseWrappedMarker(
 ): { endOffset: number } | null {
   if (!markdown.startsWith(open, offset)) return null;
 
-  const closeOffset = markdown.indexOf(close, offset + open.length);
+  const closeOffset = findRoughdraftDelimiter(
+    markdown,
+    close,
+    offset + open.length,
+  );
   return closeOffset === -1 ? null : { endOffset: closeOffset + close.length };
 }
 
@@ -1169,7 +1724,16 @@ function hasDocumentLevelComment(parsed: Record<string, unknown>): boolean {
 function findFinalYamlEndmatter(
   markdown: string,
 ): { raw: string; yaml: string; offset: number } | null {
-  const matches = [...markdown.matchAll(/\n---[ \t]*\r?\n/g)];
+  // A frontmatter closing fence is document metadata, never the beginning of
+  // review endmatter. In particular, literal compact markers later in the body
+  // must not turn the complete document into malformed YAML endmatter.
+  const frontmatter = markdown.match(
+    /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/,
+  );
+  const bodyStart = frontmatter?.[0].length ?? 0;
+  const matches = [...markdown.matchAll(/\n---[ \t]*\r?\n/g)].filter(
+    (match) => match.index + 1 >= bodyStart,
+  );
   const last = matches.at(-1);
   if (!last || last.index === undefined) return null;
 
@@ -1360,4 +1924,5 @@ function findCanonicalMetadataStart(
 function isValidDateTime(value: string): boolean {
   return dateTimePattern.test(value) && !Number.isNaN(Date.parse(value));
 }
+
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
