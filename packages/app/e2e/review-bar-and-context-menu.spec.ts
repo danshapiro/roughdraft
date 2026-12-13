@@ -7,6 +7,7 @@ import {
 } from "@playwright/test";
 import {
   createMarkdownProject,
+  expectNativeMenu,
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
@@ -110,7 +111,7 @@ async function selectAcrossRichText(
   endText: string,
 ) {
   await richTextEditor(page).focus();
-  const box = await page.evaluate(
+  await page.evaluate(
     ({ start, end }) => {
       const editor = document.querySelector(".ProseMirror");
       if (!editor) throw new Error("Missing .ProseMirror");
@@ -143,16 +144,9 @@ async function selectAcrossRichText(
       selection?.removeAllRanges();
       selection?.addRange(range);
       document.dispatchEvent(new Event("selectionchange", { bubbles: true }));
-
-      const rect = range.getBoundingClientRect();
-      return {
-        x: rect.left + rect.width / 2,
-        y: rect.top + rect.height / 2,
-      };
     },
     { start: startText, end: endText },
   );
-  return box;
 }
 
 async function centerPointOfText(page: Page, targetText: string) {
@@ -405,7 +399,27 @@ test.describe("responsive review rail, floating bar, and context menu actions", 
     await expect(page.getByTestId("revision-pending")).toHaveText("2");
   });
 
-  test("right-click and selection menu accept or reject single changes, deletions, and multi-change selections @smoke", async ({
+  test("right-click on misspelled text after scrolling allows the browser menu @smoke", async ({
+    page,
+    request,
+  }) => {
+    await openDocumentReview(
+      page,
+      request,
+      `${"Some text.\n\n".repeat(80)}Check this misspeling.\n`,
+      project,
+    );
+    const editor = richTextEditor(page);
+    await editor.evaluate((el) =>
+      el.lastElementChild?.scrollIntoView({ block: "center" }),
+    );
+    await expect
+      .poll(async () => (await editor.boundingBox())?.y)
+      .toBeLessThan(0);
+    await expectNativeMenu(page, await centerPointOfText(page, "misspeling"));
+  });
+
+  test("native right-click coexists with review decisions on deletions, single changes and mixed selections @smoke", async ({
     page,
     request,
   }) => {
@@ -438,71 +452,41 @@ test.describe("responsive review rail, floating bar, and context menu actions", 
     await openComparison(page, request, before, after, project, "mixed");
     await expect(page.getByTestId("revision-pending")).toHaveText("5");
 
-    // 1. Right-click pure red deletion widget ("removed") and reject it to restore "removed".
+    // The review bar can restore a deletion even when its text isn't editable.
     const deletionWidget = page
       .locator(".critic-change-deletion[data-critic-change-id]")
       .first();
     await expect(deletionWidget).toBeVisible();
-    const delBox = await deletionWidget.boundingBox();
-    expect(delBox).toBeTruthy();
-    if (delBox) {
-      await page.mouse.click(
-        delBox.x + delBox.width / 2,
-        delBox.y + delBox.height / 2,
-        { button: "right" },
-      );
-    }
-    const ctxMenu = page.getByTestId("editor-context-menu");
-    await expect(ctxMenu).toBeVisible();
-    await expect(
-      ctxMenu.getByTestId("editor-context-menu-action-reject-suggestion"),
-    ).toContainText("Reject change");
-    await ctxMenu
-      .getByTestId("editor-context-menu-action-reject-suggestion")
-      .click();
+    const center = await deletionWidget.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+    await expectNativeMenu(page, center);
+    await deletionWidget.click();
+    await page.getByTestId("revision-reject-current").click();
     await expect(richTextEditor(page)).toContainText(
       "Keep first removed second end.",
     );
     await expect(page.getByTestId("revision-pending")).toHaveText("4");
 
-    // 2. Right-click single comparison diff ("newphrase") and accept it.
-    const alphaPoint = await centerPointOfText(page, "newphrase");
-    await page.mouse.click(alphaPoint.x, alphaPoint.y, { button: "right" });
-    await expect(
-      ctxMenu.getByTestId("editor-context-menu-action-accept-suggestion"),
-    ).toContainText("Accept change");
-    await ctxMenu
-      .getByTestId("editor-context-menu-action-accept-suggestion")
-      .click();
+    const accept = page.getByTestId("selection-menu-action-accept-suggestion");
+    const reject = page.getByTestId("selection-menu-action-reject-suggestion");
+    await expectNativeMenu(page, await centerPointOfText(page, "newphrase"));
+    await selectRichText(page, "newphrase");
+    await expect(accept).toHaveText("Accept");
+    await accept.click();
     await expect(page.getByTestId("revision-pending")).toHaveText("3");
 
-    // 3. Drag/DOM select across comparison diff ("firstnew") + unchanged prose + native suggestion ("new sub"),
-    // leaving "lastnew anchor." unselected.
-    const selectionCenter = await selectAcrossRichText(
+    // Right-click on unchanged prose inside a mixed selection must preserve both decisions.
+    await selectAcrossRichText(page, "firstnew", "new sub");
+    await expect(reject).toHaveText("Reject 2");
+    await expectNativeMenu(
       page,
-      "firstnew",
-      "new sub",
+      await centerPointOfText(page, "steady middle"),
     );
-    await expect(
-      page.getByTestId("selection-menu-action-reject-suggestion"),
-    ).toContainText("Reject 2");
-
-    // Right-click inside the selected range on unchanged middle prose -> acts on all 2 selected changes.
-    const middlePoint = await centerPointOfText(page, "steady middle");
-    await page.mouse.click(middlePoint.x ?? selectionCenter.x, middlePoint.y, {
-      button: "right",
-    });
-    await expect(ctxMenu).toBeVisible();
-    await expect(
-      ctxMenu.getByTestId("editor-context-menu-action-accept-suggestion"),
-    ).toContainText("Accept 2 changes");
-    await expect(
-      ctxMenu.getByTestId("editor-context-menu-action-reject-suggestion"),
-    ).toContainText("Reject 2 changes");
-
-    await ctxMenu
-      .getByTestId("editor-context-menu-action-reject-suggestion")
-      .click();
+    await expect(accept).toHaveText("Accept 2");
+    await expect(reject).toHaveText("Reject 2");
+    await reject.click();
     await expect(richTextEditor(page)).toContainText("firstold phrase");
     await expect(richTextEditor(page)).toContainText("old sub here.");
     await expect(richTextEditor(page)).toContainText("lastnew anchor.");
@@ -514,28 +498,19 @@ test.describe("responsive review rail, floating bar, and context menu actions", 
     await expect(richTextEditor(page)).toContainText("new sub here.");
     await expect(page.getByTestId("revision-pending")).toHaveText("3");
 
-    // 4. Right-click plain untouched text with collapsed selection -> no Accept/Reject items.
-    await selectRichText(page, "steady middle");
     const collapsedPoint = await centerPointOfText(page, "steady middle");
     await page.mouse.click(collapsedPoint.x, collapsedPoint.y);
-    await page.mouse.click(collapsedPoint.x, collapsedPoint.y, {
-      button: "right",
-    });
-    await expect(ctxMenu).toBeVisible();
-    await expect(
-      ctxMenu.getByTestId("editor-context-menu-action-accept-suggestion"),
-    ).toHaveCount(0);
-    await page.keyboard.press("Escape");
+    await expectNativeMenu(page, collapsedPoint);
+    await expect(accept).toHaveCount(0);
+    await expect(reject).toHaveCount(0);
 
-    // 5. Switch to Read mode and right-click a pending change -> no Accept/Reject items.
     await page.getByTestId("revision-mode").click();
     await page.getByTestId("revision-mode-read").click();
-    const tailPoint = await centerPointOfText(page, "lastnew");
-    await page.mouse.click(tailPoint.x, tailPoint.y, { button: "right" });
-    await expect(ctxMenu).toBeVisible();
-    await expect(
-      ctxMenu.getByTestId("editor-context-menu-action-accept-suggestion"),
-    ).toHaveCount(0);
+    await expectNativeMenu(page, await centerPointOfText(page, "lastnew"));
+    await selectRichText(page, "lastnew");
+    await expect(accept).toHaveCount(0);
+    await expect(reject).toHaveCount(0);
+    await expect(page.getByTestId("revision-pending")).toHaveText("3");
   });
 
   test("bulk accept across mixed reference and native changes keeps exposed text without creating a pending diff @smoke", async ({
@@ -574,18 +549,10 @@ test.describe("responsive review rail, floating bar, and context menu actions", 
       page.getByTestId("comment-rail-s1-action-accept"),
     ).toBeVisible();
 
-    const selectionCenter = await selectAcrossRichText(page, "Alpha", "extra");
-    const ctxMenu = page.getByTestId("editor-context-menu");
-    await page.mouse.click(selectionCenter.x, selectionCenter.y, {
-      button: "right",
-    });
-    await expect(ctxMenu).toBeVisible();
-    await expect(
-      ctxMenu.getByTestId("editor-context-menu-action-accept-suggestion"),
-    ).toContainText("Accept 2 changes");
-    await ctxMenu
-      .getByTestId("editor-context-menu-action-accept-suggestion")
-      .click();
+    const accept = page.getByTestId("selection-menu-action-accept-suggestion");
+    await selectAcrossRichText(page, "Alpha", "extra");
+    await expect(accept).toHaveText("Accept 2");
+    await accept.click();
 
     await expect(page.getByTestId("revision-pending")).toHaveText("2");
     await expect(richTextEditor(page)).toContainText("Middle extra steady");
@@ -599,14 +566,9 @@ test.describe("responsive review rail, floating bar, and context menu actions", 
       page.getByTestId("comment-rail-s1-action-accept"),
     ).toBeVisible();
 
-    const reselectCenter = await selectAcrossRichText(page, "Alpha", "extra");
-    await page.mouse.click(reselectCenter.x, reselectCenter.y, {
-      button: "right",
-    });
-    await expect(ctxMenu).toBeVisible();
-    await ctxMenu
-      .getByTestId("editor-context-menu-action-accept-suggestion")
-      .click();
+    await selectAcrossRichText(page, "Alpha", "extra");
+    await expect(accept).toHaveText("Accept 2");
+    await accept.click();
     await expect(page.getByTestId("revision-pending")).toHaveText("2");
 
     await page.getByTestId("revision-reviewed").click();

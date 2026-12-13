@@ -45,12 +45,50 @@ Roughdraft starts its local server if needed, checks that the complete review li
 New documents require a filename. **New document** asks for it before creating an empty file and opening the editor; edits then autosave to that file. An existing file is never replaced by this action. The CLI also requires a filename. An existing review whose file was deleted keeps its recovery options instead of silently creating an empty replacement.
 
 - **Read** prevents accidental document edits. **Edit** puts your typing in the document. **Suggest** records proposed wording, formatting, paragraph and list edits for review. The selected mode survives refresh. **Keep** adds a suggestion to the document; **Revert** discards it.
+- Right-click text for your browser’s spelling suggestions and clipboard actions. Select text to comment or review changes. Use **Suggest** to propose edits.
+- **Paste Markdown** inserts formatted text at the cursor or replaces your selection. In the formatted editor, use the toolbar (under **More** on smaller screens), **Ctrl+Alt+V** on Windows or Linux, or **Cmd+Option+V** on Mac. If the browser blocks clipboard access, paste into the field and choose **Insert**.
 - Pending green text is editable in **Edit** and **Suggest**. Typing there revises the proposal without accepting it. **Keep** uses your revised wording; **Revert** restores the original. Pending wording is saved in the review and stays out of the file until accepted.
 - YAML frontmatter appears in a distinct text block at the top of the formatted document. Click its fields to edit, suggest or comment using the same controls as the rest of the document. Undo, History, autosave and outcome previews include those fields. YAML punctuation stays literal, and temporary incomplete values are allowed while you type. Use Markdown source to change its opening or closing fence.
 - The **Changes** dropdown also offers **Original** and **Final**. These are read-only previews of the complete outcomes, including YAML fields, earlier decisions and pending suggestions. Switching views never changes your decisions or writes the preview to a file. Copy exports the visible preview while you are in a preview; Download always asks which version you want.
 - The file named by `edit`, `propose` or `review` is the default autosave destination. An agent can choose another destination or explicitly choose `none`. **Not saved to a file** means work is preserved in the review without changing a Markdown file. **Review details** shows the source paths and destination; saving failures remain visible. The document follows changes made on disk or in another saved review. Independent edits are combined automatically; overlapping edits show the recovery actions below.
 - **Download Markdown** asks whether to download with all revisions accepted or download the file as it currently exists on disk. This choice is independent of the selected preview. The first option produces clean Markdown; the second preserves the actual file bytes, including any markup already in that file. A review with no selected source or destination cannot download a disk file. In **Changes**, **Copy Markdown** uses the clean working text without pending suggestions or comments. The **Markdown** icon opens the full document source, including inline review markup. Source is editable in Edit; Read, Suggest and outcome previews keep it read-only. Toggle the icon again to return to the formatted document.
 - **Undo** and **Redo** cover document edits and Keep/Revert choices while the editor stays open, including after a save. **History** (inside **More** on smaller screens) lets you inspect and reopen decisions after refreshing. Reopening scrolls to the restored passage. Related overlapping changes are reviewed together. Reopening preserves unrelated later edits; a passage rewritten after its decision cannot be reopened over that newer text. Earlier suggestions may be unavailable in outcome previews after a passage is rewritten. Comment history is separate. Document edits save as you type. Unfinished comment drafts are preserved; Save or Ctrl/Cmd+Enter publishes the comment. Cancel keeps the previously saved comment.
+
+## Keyboard shortcuts
+
+These follow [Google Docs keyboard shortcuts](https://support.google.com/docs/answer/179738?hl=en). Use the first column of keys on Windows, Linux and ChromeOS. Formatting and document navigation work in the formatted editor. Markdown source keeps its own text editing keys. Your browser or operating system may reserve some shortcuts.
+
+| Action | Windows, Linux and ChromeOS | Mac |
+| --- | --- | --- |
+| Edit, Suggest, Read | Ctrl+Alt+Shift+Z, X, C | ⌘+Option+Shift+Z, X, C |
+| Undo, redo | Ctrl+Z, Ctrl+Shift+Z | ⌘+Z, ⌘+Shift+Z |
+| Save now | Ctrl+S | ⌘+S |
+| Cut, copy, paste | Ctrl+X, C, V | ⌘+X, C, V |
+| Paste plain text | Ctrl+Shift+V | ⌘+Shift+V |
+| Bold, italic | Ctrl+B, I | ⌘+B, I |
+| Strikethrough | Alt+Shift+5 | ⌘+Shift+X |
+| Clear text formatting, keeping links and feedback | Ctrl+\ (also Ctrl+Space outside ChromeOS) | ⌘+\ |
+| Normal text, headings 1 through 6 | Ctrl+Alt+0 through 6 | ⌘+Option+0 through 6 |
+| Numbered list, bullets, checklist | Ctrl+Shift+7, 8, 9 | ⌘+Shift+7, 8, 9 |
+| Indent or outdent a list item | Ctrl+], Ctrl+[ | ⌘+], ⌘+[ |
+| Insert or edit a link | Ctrl+K | ⌘+K |
+| Open a link | Alt+Enter | Option+Enter |
+| Comment on selected text | Ctrl+Alt+M | ⌘+Option+M |
+| Open decision History | Ctrl+Alt+Shift+H | ⌘+Option+Shift+H |
+| Context menu | Shift+F10, Ctrl+Shift+X or Ctrl+Shift+\ | Shift+F10 or ⌘+Shift+\ |
+
+On a focused comment, press **J** for next, **K** for previous, **R** to reply or **U** to return to the document. These letters type normally in a reply. Google’s **E** resolves a comment. Roughdraft has no Resolve action, so **E** never deletes a thread.
+
+For two-key sequences, **hold Ctrl+Alt** (Mac **Control+⌘**) while pressing both keys in order. For example, press N then C for the next comment.
+
+1. Press **N** for next or **P** for previous, then **C** for a comment, **U** for a suggestion, **R** for an edit, **H** for a heading, **1–6** for a heading level, **L** for a link, **F** for an endnote reference, **G** for an image, **O** for a list or **I** for an item in the current list. Suggestions and comparison edits share one navigation order. Outside macOS, Ctrl+Alt+K and Ctrl+Alt+J also move to the next and previous change.
+2. Press **E** then **C** to enter the current comment or **E** then **F** to follow an endnote reference. Press **O** then **U** to review changes.
+3. Add **Shift** to the held keys for list selection and tables. Press **E** then **I** to select the current item or **O** to select its list. Press **N** or **P** then **T** for the next or previous table.
+4. Still holding Shift and the navigation keys, press **T** then **S/D** for the start/end of the table, **J/L** for the start/end of a row, **I/K** for the start/end of a column, **B/V** for the next/previous column, **M/G** for the next/previous row or **E** to exit the table.
+
+**Roughdraft exceptions.** Markdown supports list nesting instead of arbitrary paragraph indentation. Google’s guide omits the ChromeOS checklist binding, so Roughdraft uses the Windows keys. History shows reviewed decisions. Comments stay beside the text and have no separate discussion window. Save respects the review’s autosave destination, including “none.”
+
+Google lists no equivalent for Roughdraft’s individual Keep and Revert actions. Use **Ctrl+Alt+A/R** (Mac **⌘+Option+A/R**) on the current change. In a comment draft, **Ctrl+Enter** (Mac **⌘+Enter**) publishes it. Inline code uses **Ctrl+E** and blockquote uses **Ctrl+Shift+B** (use ⌘ instead of Ctrl on Mac). Use the on-screen controls for Markdown source, Original and Final previews, bulk decisions, reopening a decision, Markdown copy and download, sending feedback and file conflicts.
 
 ## When the document changes elsewhere
 

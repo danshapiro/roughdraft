@@ -21,6 +21,7 @@ const secondaryActions = [
   "revision-copy",
   "revision-download",
   "revision-reviewed",
+  "revision-paste-markdown",
 ] as const;
 
 async function openReview(
@@ -134,6 +135,11 @@ test.describe("toolbar adapts to the space available on a foldable", () => {
   }) => {
     await page.setViewportSize({ width: 545, height: 900 });
     await openReview(page, request, project);
+    await page.getByTestId("revision-more").tap();
+    await expect(page.getByTestId("revision-paste-markdown")).toBeVisible();
+    await page.keyboard.press("Escape");
+    // Allow for the paste button and gap. Edit fits, but Suggest is wider.
+    await page.setViewportSize({ width: 597, height: 900 });
     await expandedToolbar(page);
     await expect(page.getByTestId("revision-review-bar")).toBeVisible();
     await page.getByTestId("revision-mode").tap();
@@ -148,7 +154,7 @@ test.describe("toolbar adapts to the space available on a foldable", () => {
     await expect(richTextEditor(page)).toContainText("the updated wording");
   });
 
-  test("an unfolded review keeps fitting actions visible when History alone needs More @smoke", async ({
+  test("an unfolded review keeps fitting actions visible when History and Paste Markdown need More @smoke", async ({
     page,
     request,
   }) => {

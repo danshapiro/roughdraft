@@ -1,3 +1,5 @@
+import { isApplePlatform } from "./comment-shortcuts";
+import { useDocsShortcuts, isSaveShortcut } from "./docs-shortcuts";
 import {
   closeHistory,
   isHistoryTransaction,
@@ -10,6 +12,7 @@ import { DecorationSet } from "@tiptap/pm/view";
 import type { Editor } from "@tiptap/react";
 import {
   Check,
+  ClipboardPaste,
   Copy,
   Download,
   FileCode2,
@@ -33,6 +36,7 @@ import {
   DialogContent,
   DialogDescription,
   DialogFooter,
+  DialogHeader,
   DialogTitle,
 } from "./components/ui/dialog";
 import {
@@ -67,12 +71,13 @@ import {
   readCriticBlockChange,
 } from "./editor-extensions";
 import { cn } from "./lib/utils";
-import { splitYamlDocumentMetadata } from "./markdown";
+import { splitYamlDocumentMetadata, toHtml } from "./markdown";
 import {
   type DocumentInteractionMode,
   RichTextEditorSurface,
 } from "./PageCard";
 import { RevisionConflictBanner } from "./RevisionConflictBanner";
+import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import { RevisionDownloadDialog } from "./RevisionDownloadDialog";
 import { RevisionOutdatedFeedback } from "./RevisionOutdatedFeedback";
 import { RevisionRecoveryDialog } from "./RevisionRecoveryDialog";
@@ -593,6 +598,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const [blocked, setBlocked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [manualPaste, setManualPaste] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const {
     containerRef: toolbarContainerRef,
@@ -1697,10 +1703,71 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     }
   }
 
+  const canPasteMarkdown =
+    formatted && !previewing && interaction !== "viewing";
+  const pasteDisabled = decisionsDisabled || !editor;
+  function insertMarkdown(text: string) {
+    if (
+      !text ||
+      pasteDisabled ||
+      !editor ||
+      editor.isDestroyed ||
+      !editor.isEditable
+    )
+      return;
+    // Route formatted input through the editor's normal paste handling so
+    // Suggest mode, comment anchors and pending changes are respected.
+    editor.view.focus();
+    editor.view.pasteHTML(toHtml(text, editableMarkdownOptions));
+  }
+
+  async function pasteMarkdown() {
+    if (pasteDisabled || !editor) return;
+    setMoreOpen(false);
+    const { doc, selection } = editor.state;
+    let text: string;
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      // HTTP and browsers without clipboard permission still support manual paste.
+      setManualPaste("");
+      return;
+    }
+    if (editor.isDestroyed) return;
+    if (editor.state.doc !== doc || !selection.eq(editor.state.selection)) {
+      setActionError(
+        "The document or selection changed. Choose where to paste and try again.",
+      );
+      return;
+    }
+    insertMarkdown(text);
+  }
+
+  useEffect(() => {
+    if (pasteDisabled || !editor || editor.isDestroyed) return;
+    const dom = editor.view.dom;
+    const onPaste = (event: KeyboardEvent) => {
+      if (
+        event.code !== "KeyV" ||
+        !event.altKey ||
+        event.shiftKey ||
+        event.getModifierState("AltGraph") ||
+        event.metaKey !== isApplePlatform() ||
+        event.ctrlKey === isApplePlatform() ||
+        event.isComposing ||
+        event.defaultPrevented
+      )
+        return;
+      event.preventDefault();
+      void pasteMarkdown();
+    };
+    dom.addEventListener("keydown", onPaste);
+    return () => dom.removeEventListener("keydown", onPaste);
+  });
+
   useEffect(() => {
     const onSave = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s")
-        return;
+      if (!isSaveShortcut(event)) return;
       event.preventDefault();
       if (!busy && !sendOpen && !disk && !writePaused) void save();
     };
@@ -1838,10 +1905,46 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             </TipButton>
           </div>
         )}
+        {canPasteMarkdown && show(buttonHandoff ? 5 : 4) && (
+          <TipButton
+            tip={
+              isApplePlatform()
+                ? "Paste Markdown (Cmd+Option+V)"
+                : "Paste Markdown (Ctrl+Alt+V)"
+            }
+            aria-label="Paste Markdown"
+            aria-keyshortcuts="Control+Alt+V Meta+Alt+V"
+            data-testid={measuring ? undefined : "revision-paste-markdown"}
+            data-toolbar-secondary={measuring ? "paste" : undefined}
+            variant="ghost"
+            size={overflow ? "default" : "icon"}
+            disabled={pasteDisabled}
+            onClick={() => void pasteMarkdown()}
+          >
+            <ClipboardPaste />
+            {overflow && "Paste Markdown"}
+          </TipButton>
+        )}
       </>
     );
   };
   const showReviewBar = formatted && !previewing && count > 0;
+  function changeMode(mode: DocumentInteractionMode) {
+    currentDraft();
+    setPreferences({ interaction: mode });
+    setBlocked(false);
+  }
+  useDocsShortcuts({
+    history: reviewed.length
+      ? () => {
+          setMoreOpen(false);
+          setHistoryOpen(true);
+        }
+      : undefined,
+    mode: previewing ? undefined : changeMode,
+    navigate: showReviewBar ? navigate : undefined,
+    review: showReviewBar ? jumpToCurrentChange : undefined,
+  });
   const conflictBanner = liveConflict && (
     <RevisionConflictBanner
       conflict={liveConflict}
@@ -1967,6 +2070,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                   </Button>
                 </PopoverContent>
               </Popover>
+              <KeyboardShortcuts />
               {liveConflict ? (
                 <Button
                   className="min-h-11 shrink-0"
@@ -2012,9 +2116,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                     mode !== "viewing"
                   )
                     return;
-                  currentDraft();
-                  setPreferences({ interaction: mode });
-                  setBlocked(false);
+                  changeMode(mode);
                 }}
               >
                 <SelectTrigger
@@ -2688,6 +2790,43 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
               ? "Feedback sent."
               : ""}
         </div>
+        <Dialog
+          open={manualPaste !== null}
+          onOpenChange={(open) => {
+            if (!open) setManualPaste(null);
+          }}
+        >
+          <DialogContent finalFocus={false}>
+            <DialogHeader>
+              <DialogTitle>Paste Markdown</DialogTitle>
+              <DialogDescription>
+                Paste your Markdown below to insert it as formatted text.
+              </DialogDescription>
+            </DialogHeader>
+            <Textarea
+              aria-label="Markdown"
+              className="max-h-[40dvh] text-base md:text-base"
+              data-testid="paste-markdown-text"
+              value={manualPaste ?? ""}
+              onChange={(event) => setManualPaste(event.target.value)}
+            />
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setManualPaste(null)}>
+                Cancel
+              </Button>
+              <Button
+                data-testid="paste-markdown-apply"
+                disabled={!manualPaste || pasteDisabled}
+                onClick={() => {
+                  setManualPaste(null);
+                  if (manualPaste) insertMarkdown(manualPaste);
+                }}
+              >
+                Insert
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
         <RevisionDownloadDialog
           open={downloadOpen}
           onOpenChange={setDownloadOpen}

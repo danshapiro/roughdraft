@@ -2,6 +2,8 @@ import type { Editor } from "@tiptap/react";
 import { ArrowUpRight, Copy, FileText, Link2 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { HoverCard, HoverCardContent } from "./components/ui/hover-card";
+import { createNavigationMatcher } from "./docs-shortcuts";
+import { navigateDocument } from "./document-navigation";
 import { noteKey } from "./endnotes";
 import type { StorageBackend } from "./storage";
 
@@ -32,6 +34,7 @@ export function LinkAffordances({
   beforeNavigate?: () => Promise<boolean>;
   children: ReactNode;
 }) {
+  const [navigation] = useState(createNavigationMatcher);
   const root = useRef<HTMLDivElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [anchor, setAnchor] = useState<HTMLAnchorElement | null>(null);
@@ -250,7 +253,29 @@ export function LinkAffordances({
         else void activate(link);
       }}
       onKeyDownCapture={(event) => {
-        const link = findAnchor(event.target);
+        if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+        let link = findAnchor(event.target);
+        if (editor && event.target === editor.view.dom) {
+          const chord = navigation(event.nativeEvent);
+          if (chord && navigateDocument(editor, chord.prefix, chord.key)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          if (
+            event.key === "Enter" &&
+            event.altKey &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.shiftKey
+          ) {
+            const { from } = editor.state.selection;
+            const node = editor.view.domAtPos(from, 1).node;
+            link =
+              findAnchor(node instanceof Element ? node : node.parentElement) ??
+              findAnchor(editor.view.nodeDOM(from));
+          }
+        }
         if (link && event.key === "Enter") {
           event.preventDefault();
           event.stopPropagation();

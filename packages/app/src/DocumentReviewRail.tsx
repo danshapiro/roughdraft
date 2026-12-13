@@ -16,6 +16,7 @@ import {
   type CommentContentRenderContext,
   CommentEditorList,
 } from "./CommentEditorList";
+import { useCommentNavigation } from "./comment-navigation";
 import type {
   CriticChangeAttrs,
   CriticChangeKind,
@@ -113,7 +114,8 @@ interface DocumentReviewRailProps {
   autosaveComments?: boolean;
   onReplyComment: (commentId: string) => void;
   onSelectComment: (commentId: string) => void;
-  onFocusComment: (commentId: string) => void;
+  onFocusComment: (commentId: string, moveSelection?: boolean) => void;
+  onExitComment: () => void;
   onHoverComment: (commentId: string | null) => void;
   onAcceptSuggestion: (changeId: string) => void;
   onRejectSuggestion: (changeId: string) => void;
@@ -283,6 +285,7 @@ export function DocumentReviewRail({
   onReplyComment,
   onSelectComment,
   onFocusComment,
+  onExitComment,
   onHoverComment,
   onAcceptSuggestion,
   onRejectSuggestion,
@@ -350,6 +353,13 @@ export function DocumentReviewRail({
           } => Boolean(item),
         ),
     [commentGroups, comments, suggestionCommentIds],
+  );
+
+  useCommentNavigation(
+    reviewControls?.disabled ? null : editor,
+    visibleCommentThreads,
+    onFocusComment,
+    onExitComment,
   );
 
   const commentEntries = useMemo(
@@ -588,6 +598,7 @@ export function DocumentReviewRail({
                 }}
               >
                 <CommentEditorList
+                  floatNewComment={railLayout === "flow"}
                   autosave={autosaveComments}
                   comments={layout.thread.visibleComments}
                   variant="rail"

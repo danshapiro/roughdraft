@@ -7,7 +7,6 @@ import { createEditorExtensions } from "./editor-extensions";
 import {
   collectSelectedReviewChangeIds,
   findChangeIdFromElement,
-  resolveContextMenuChangeIds,
 } from "./review-selection";
 import { referenceChanges, referenceDecorations } from "./revision-reference";
 
@@ -245,57 +244,5 @@ describe("review-selection", () => {
       view.destroy();
       host.remove();
     }
-  });
-
-  it("applies the expected precedence in resolveContextMenuChangeIds", () => {
-    const pendingIds = new Set(["c1", "c2", "c3"]);
-
-    // 1. Right-click a change outside the current selection -> targets just that clicked change.
-    expect(
-      resolveContextMenuChangeIds({
-        clickedChangeId: "c3",
-        selectedChangeIds: ["c1", "c2"],
-        caretChangeIds: [],
-        pendingIds,
-      }),
-    ).toEqual(["c3"]);
-
-    // 2. Right-click inside a multi-change selection (on one of them or plain text between them) -> all selected.
-    expect(
-      resolveContextMenuChangeIds({
-        clickedChangeId: "c1",
-        selectedChangeIds: ["c1", "c2"],
-        caretChangeIds: [],
-        pendingIds,
-      }),
-    ).toEqual(["c1", "c2"]);
-    expect(
-      resolveContextMenuChangeIds({
-        clickedChangeId: null,
-        selectedChangeIds: ["c1", "c2"],
-        caretChangeIds: [],
-        pendingIds,
-      }),
-    ).toEqual(["c1", "c2"]);
-
-    // 3. Right-click directly on a non-editable widget with collapsed/empty selection -> clicked change.
-    expect(
-      resolveContextMenuChangeIds({
-        clickedChangeId: "c2",
-        selectedChangeIds: [],
-        caretChangeIds: [],
-        pendingIds,
-      }),
-    ).toEqual(["c2"]);
-
-    // 4. Fallback to caret change IDs, filtering out non-pending IDs.
-    expect(
-      resolveContextMenuChangeIds({
-        clickedChangeId: "decided-already",
-        selectedChangeIds: ["decided-already"],
-        caretChangeIds: ["c2", "decided-already"],
-        pendingIds,
-      }),
-    ).toEqual(["c2"]);
   });
 });

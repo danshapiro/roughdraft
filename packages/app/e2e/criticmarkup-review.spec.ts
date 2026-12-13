@@ -119,6 +119,99 @@ test.describe("CriticMarkup review flows", () => {
     });
   });
 
+  for (const width of [360, 800, 1440])
+    test(`keeps a new comment in view deep in a document at ${width}px`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 750 });
+      const paragraphs = Array.from(
+        { length: 100 },
+        (_, i) =>
+          `Paragraph ${i}. This paragraph will wrap across lines when the column changes width.`,
+      );
+      paragraphs[50] = "This paragraph has target text to review.";
+      const filePath = writeProjectFile(
+        projectDir,
+        "long-comment.md",
+        paragraphs.join("\n\n"),
+      );
+
+      await openMarkdownFile(page, filePath);
+      const target = richTextEditor(page)
+        // The modal hides the reading surface from assistive technology.
+        .getByRole("paragraph", { includeHidden: true })
+        .filter({ hasText: "target text" });
+      await target.evaluate((p) => p.scrollIntoView({ block: "center" }));
+      await target.dblclick({ position: { x: 12, y: 12 } });
+      await expect(target).toBeInViewport();
+      const passageTop = () =>
+        target.evaluate((p) => p.getBoundingClientRect().top);
+      const readingPosition = await passageTop();
+
+      await page.getByTestId("selection-menu-action-comment").click();
+      const { editor, id } = await activeCommentDraft(page);
+      await expect(editor).toBeFocused();
+      await expect(editor).toBeInViewport();
+      if (width < 700) {
+        const dialog = page
+          .locator('[data-comment-thread-container="true"]')
+          .filter({ has: editor });
+        await expect(dialog).toHaveRole("dialog");
+        await expect(dialog).toHaveAccessibleName("Add comment");
+        expect(await passageTop()).toBeCloseTo(readingPosition, 0);
+      }
+      await expect(target).toBeInViewport();
+
+      await editor.fill("Clarify this phrase.");
+      await page.getByTestId(`comment-rail-${id}-action-save`).click();
+      const saved = page
+        .getByTestId("document-review-rail")
+        .getByText("Clarify this phrase.");
+      await expect(saved).toBeVisible();
+      await expect(target).toBeInViewport();
+      if (width < 700) {
+        expect(await passageTop()).toBeCloseTo(readingPosition, 0);
+        // Only a deliberate scroll should take us to the saved thread.
+        await saved.scrollIntoViewIfNeeded();
+      }
+      await expect(saved).toBeInViewport();
+    });
+
+  test.describe("Phone comment dialog", () => {
+    test.use({
+      hasTouch: true,
+      isMobile: true,
+      viewport: { width: 360, height: 760 },
+    });
+
+    test("keeps a long draft and its controls available through keyboard resize and unfolding", async ({
+      page,
+    }) => {
+      const path = writeProjectFile(
+        projectDir,
+        "phone.md",
+        "Please review this passage.",
+      );
+      await openMarkdownFile(page, path);
+      await selectRichText(page, "this passage");
+      await page.getByTestId("selection-menu-action-comment").tap();
+      const { editor, id } = await activeCommentDraft(page);
+      await expect(editor).toBeFocused();
+      const text = "Long comment. ".repeat(80);
+      await editor.fill(text);
+      await page.setViewportSize({ width: 360, height: 285 });
+      const save = page.getByTestId(`comment-rail-${id}-action-save`);
+      await expect(save).toBeInViewport({ ratio: 1 });
+      await expect(editor).toBeInViewport({ ratio: 1 });
+      await page.setViewportSize({ width: 810, height: 700 });
+      await expect(editor).toHaveValue(text);
+      await expect(editor).toBeFocused();
+      await page.getByTestId(`comment-rail-${id}-action-cancel`).tap();
+      await expect(editor).toHaveCount(0);
+      await expect(page.getByTestId("document-review-rail")).toBeHidden();
+    });
+  });
+
   test("animates the in-memory preview layout when its review rail appears and disappears @smoke", async ({
     page,
   }) => {

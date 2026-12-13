@@ -983,6 +983,59 @@ describe("PageCard editor integration", () => {
     expect(queryByTestId(document.body, "link-url-input")).toBeNull();
   });
 
+  it.each([
+    "unselected",
+    "selected",
+  ])("allows the browser context menu on %s editor text", async (selection) => {
+    const rendered = await renderPageCard();
+    const editor = rendered.getEditor();
+    if (selection === "selected") await selectText(editor, "Start");
+
+    const event = new MouseEvent("contextmenu", {
+      button: 2,
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      editor.view
+        .domAtPos(editor.state.selection.from)
+        .node.dispatchEvent(event);
+    });
+
+    expect(event.defaultPrevented).toBe(false);
+  });
+
+  it("leaves right-clicks on links to the browser context menu without opening the link editor", async () => {
+    const rendered = await renderPageCard({
+      page: {
+        id: "link-context-menu",
+        title: "Link",
+        content: "[linked](https://example.com)",
+      },
+    });
+    const link = getEditable(rendered.container).querySelector(
+      'a[href="https://example.com"]',
+    );
+    if (!link) throw new Error("Expected an editor link");
+    // jsdom has no layout for ProseMirror's pointer hit test.
+    vi.spyOn(rendered.getEditor().view, "posAtCoords").mockReturnValue({
+      pos: 2,
+      inside: 0,
+    });
+    const event = new MouseEvent("mousedown", {
+      button: 2,
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      link.dispatchEvent(event);
+    });
+    await flushAnimationFrame();
+
+    expect(queryByTestId(rendered.container, "link-url-input")).toBeNull();
+    expect(event.defaultPrevented).toBe(false);
+  });
+
   it("opens the link edit popover without focusing the URL input when clicking link text", async () => {
     const rendered = await renderPageCard({
       page: {

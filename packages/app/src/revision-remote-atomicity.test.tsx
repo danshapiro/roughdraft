@@ -912,7 +912,8 @@ test.each([
   );
   const privateId = Object.keys(store.getSnapshot().comments)[0];
   expect(privateId).toMatch(/^c-/);
-  const input = container.querySelector<HTMLTextAreaElement>(
+  // The phone dialog renders outside the document editor.
+  const input = document.querySelector<HTMLTextAreaElement>(
     `[data-testid="comment-rail-${privateId}-editor"]`,
   );
   expect(input).not.toBeNull();
@@ -1027,7 +1028,7 @@ test.each([
     });
     expect(quote).toBe("unique anchor");
   }
-  const reopened = container.querySelector<HTMLTextAreaElement>(
+  const reopened = document.querySelector<HTMLTextAreaElement>(
     `[data-testid="comment-rail-${privateId}-editor"]`,
   );
   if (scenario === "unchanged" || scenario === "moved")
@@ -1035,7 +1036,7 @@ test.each([
   else expect(reopened).toBeNull();
   if (scenario === "unchanged" || scenario === "moved")
     expect(
-      container.querySelector(
+      document.querySelector(
         `[data-testid="comment-rail-${privateId}-action-cancel"]`,
       ),
     ).not.toBeNull();

@@ -164,6 +164,32 @@ export async function selectRichText(page: Page, text: string) {
   }, text);
 }
 
+/** Chromium's own menu isn't in the DOM. Read the event after every handler has run. */
+export async function expectNativeMenu(
+  page: Page,
+  point: { x: number; y: number },
+) {
+  const readMenu = await richTextEditor(page).evaluateHandle((editor) => {
+    let menu: Event | undefined;
+    editor.addEventListener(
+      "contextmenu",
+      (event) => {
+        menu = event;
+      },
+      { capture: true, once: true },
+    );
+    return () => menu?.defaultPrevented;
+  });
+  await page.mouse.click(point.x, point.y, { button: "right" });
+  const canceled = await readMenu.evaluate((read) => read());
+  await readMenu.dispose();
+  logE2eEvent("editor.right-click", { canceled, ...point });
+  expect(
+    canceled,
+    "The editor should receive and allow the browser context menu",
+  ).toBe(false);
+}
+
 export function logE2eEvent(event: string, data: Record<string, unknown> = {}) {
   const file = process.env.THOUGHTFUL_SLOG_FILE;
   if (!file) return;

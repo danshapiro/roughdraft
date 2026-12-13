@@ -17,13 +17,6 @@ export interface CollectSelectedReviewChangeIdsOptions {
   orderedIds?: readonly string[];
 }
 
-export interface ResolveContextMenuChangeIdsOptions {
-  clickedChangeId: string | null;
-  selectedChangeIds: readonly string[];
-  caretChangeIds: readonly string[];
-  pendingIds?: ReadonlySet<string>;
-}
-
 /** Find the nearest Critic/reference change ID from a DOM node inside an editor container. */
 export function findChangeIdFromElement(
   node: Node | null,
@@ -156,26 +149,4 @@ export function collectSelectedReviewChangeIds({
       (order.get(left) ?? Number.MAX_SAFE_INTEGER) -
       (order.get(right) ?? Number.MAX_SAFE_INTEGER),
   );
-}
-
-/** Resolve which pending changes a right-click context menu should act on. */
-export function resolveContextMenuChangeIds({
-  clickedChangeId,
-  selectedChangeIds,
-  caretChangeIds,
-  pendingIds,
-}: ResolveContextMenuChangeIdsOptions): string[] {
-  const onlyPending = (ids: readonly string[]) =>
-    pendingIds ? ids.filter((id) => pendingIds.has(id)) : [...ids];
-  const clicked =
-    clickedChangeId && (!pendingIds || pendingIds.has(clickedChangeId))
-      ? clickedChangeId
-      : null;
-  const selected = onlyPending(selectedChangeIds);
-  const caret = onlyPending(caretChangeIds);
-
-  if (clicked && !selected.includes(clicked)) return [clicked];
-  if (selected.length > 0) return selected;
-  if (clicked) return [clicked];
-  return caret;
 }
