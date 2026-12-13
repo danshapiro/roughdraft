@@ -91,7 +91,8 @@ test.describe("mobile inline editing popups", () => {
       await expect(input).toHaveValue(`https://example.com/${edge}`);
       await input.fill(`https://example.com/updated-${edge}`);
       await input.press("Enter");
-      await input.press("Escape");
+      await expect(input).toBeHidden();
+      await page.keyboard.press("Escape");
       await expect
         .poll(() => fs.readFileSync(targetPath, "utf8"))
         .toContain(`[${edge}](https://example.com/updated-${edge})`);
@@ -160,7 +161,8 @@ test.describe("mobile inline editing popups", () => {
     expect(fs.readFileSync(targetPath, "utf8")).toBe(source);
 
     await input.press("Enter");
-    await input.press("Escape");
+    await expect(input).toBeHidden();
+    await page.keyboard.press("Escape");
     await expect
       .poll(() => fs.readFileSync(targetPath, "utf8"))
       .toContain(`[draft link](${editedUrl})`);

@@ -511,3 +511,24 @@ test.each([
   await render();
   expect(byId("revision-recreate-file")).toBeNull();
 });
+
+test.each([
+  ["Linux x86_64", "Ctrl + Alt + M", "Ctrl+Alt+A", "Ctrl+Alt+R", "Ctrl + S"],
+  ["MacIntel", "Cmd + Option + M", "⌘⌥A", "⌘⌥R", "Cmd + S"],
+])("the header opens shortcut help for %s", async (platform, ...bindings) => {
+  const platformGetter = vi
+    .spyOn(navigator, "platform", "get")
+    .mockReturnValue(platform);
+  try {
+    await render();
+    expect(byId("shortcut-help")).toBeNull();
+    const trigger = byId("revision-shortcuts");
+    expect(trigger).not.toBeNull();
+    await act(async () => trigger?.click());
+    const help = byId("shortcut-help");
+    for (const binding of bindings)
+      expect(help?.textContent).toContain(binding);
+  } finally {
+    platformGetter.mockRestore();
+  }
+});

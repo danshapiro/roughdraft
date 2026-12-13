@@ -8,10 +8,15 @@ import {
 
 interface CommentAnchorLayoutState {
   commentGroups: CommentGroupAnchor[];
+  measuredFocusId?: string | null;
   contentHeight: number;
 }
 
-export function useCommentAnchorLayout(editor: Editor | null, enabled = true) {
+export function useCommentAnchorLayout(
+  editor: Editor | null,
+  enabled: boolean,
+  pendingFocusId: string | null,
+) {
   const frameRef = useRef<number | null>(null);
   const [layoutState, setLayoutState] = useState<CommentAnchorLayoutState>({
     commentGroups: [],
@@ -61,9 +66,10 @@ export function useCommentAnchorLayout(editor: Editor | null, enabled = true) {
       setLayoutState({
         commentGroups: groupCommentAnchorMeasurements(measurements),
         contentHeight: editorRect.height,
+        measuredFocusId: pendingFocusId,
       });
     });
-  }, [editor, enabled]);
+  }, [editor, enabled, pendingFocusId]);
 
   useEffect(() => {
     measureLayout();

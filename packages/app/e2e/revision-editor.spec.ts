@@ -9,6 +9,7 @@ import {
 import type { ComparisonReviewData } from "../src/comparison-types";
 import {
   createMarkdownProject,
+  logE2eEvent,
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
@@ -240,6 +241,78 @@ test.describe("the single revision editor", () => {
       await expect(page.getByTestId("revision-pending")).toHaveText("2");
     });
   }
+
+  for (const platform of ["Win32", "MacIntel", "Linux x86_64"]) {
+    test(`Docs mode and navigation shortcuts preserve pending changes on ${platform}`, async ({
+      page,
+      request,
+    }) => {
+      await page.addInitScript((platform) => {
+        Object.defineProperty(navigator, "platform", { value: platform });
+        Object.defineProperty(navigator, "userAgentData", {
+          value: { platform },
+        });
+      }, platform);
+      await openReview(page, request, compareFiles());
+      const mode = page.getByTestId("revision-mode");
+      const current = page.getByTestId("revision-current-change");
+      await richTextEditor(page).first().click();
+      const mac = platform === "MacIntel";
+      const primary = mac ? "Meta" : "Control";
+      for (const [key, label] of [
+        ["C", "Read"],
+        ["X", "Suggest"],
+        ["Z", "Edit"],
+      ]) {
+        await page.keyboard.press(`${primary}+Alt+Shift+${key}`);
+        await expect(mode).toHaveText(label);
+      }
+      await page.getByTestId("revision-change-position").click();
+      await expect(current).toHaveText("1");
+      await page.keyboard.down("Control");
+      await page.keyboard.down(mac ? "Meta" : "Alt");
+      await page.keyboard.press("n");
+      await page.keyboard.press("u");
+      await expect(current).toHaveText("2");
+      await page.keyboard.press("p");
+      await page.keyboard.press("r");
+      await expect(current).toHaveText("1");
+      if (!mac) {
+        await page.keyboard.press("k");
+        await expect(current).toHaveText("2");
+        await page.keyboard.press("j");
+        await expect(current).toHaveText("1");
+      }
+      logE2eEvent("shortcuts.navigation", {
+        platform,
+        current: await current.textContent(),
+        pending: await page.getByTestId("revision-pending").textContent(),
+      });
+      await expect(page.getByTestId("revision-pending")).toHaveText("2");
+    });
+  }
+  test("Docs context menu and History shortcuts open the existing controls", async ({
+    page,
+    request,
+  }) => {
+    await openReview(page, request, compareFiles());
+    const primary = process.platform === "darwin" ? "Meta" : "Control";
+    await selectRichText(page, "Rules");
+    await page.keyboard.press(`${primary}+Shift+Backslash`);
+    const menu = page.getByTestId("editor-context-menu");
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole("button").first()).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await page.getByTestId("revision-change-position").click();
+    await page.keyboard.press(`${primary}+Alt+a`);
+    await expect(page.getByTestId("revision-pending")).toHaveText("1");
+    await page.keyboard.press(`${primary}+Alt+Shift+h`);
+    await expect(page.getByTestId("revision-reviewed-dialog")).toBeVisible();
+    logE2eEvent("shortcuts.history", {
+      pending: await page.getByTestId("revision-pending").textContent(),
+    });
+  });
 
   test("review shortcuts act on the current change and preserve the other choice", async ({
     page,

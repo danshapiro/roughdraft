@@ -26,6 +26,7 @@ import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import { browserAnchorPath } from "./browser-base-path";
 import { noteId } from "./endnotes";
+import { FormattingShortcuts } from "./formatting-shortcuts";
 import { imagePreviewView } from "./image-preview-view";
 import {
   type MarkdownOptions,
@@ -33,6 +34,7 @@ import {
   renderedMarkdownImageUrl,
   renderedMarkdownLinkUrl,
 } from "./markdown";
+import { ListTableShortcuts } from "./list-table-shortcuts";
 
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
@@ -1348,6 +1350,8 @@ export function createEditorExtensions(
       })
     : MarkdownImage;
   return [
+    FormattingShortcuts,
+    ListTableShortcuts,
     StarterKit.configure({
       // Review blocks contain their own editable paragraphs and lists.
       trailingNode: { notAfter: ["criticChangeBlock"] },

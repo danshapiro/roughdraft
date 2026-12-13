@@ -15,10 +15,18 @@ import {
   X,
 } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   getAddCommentShortcutLabel,
+  isApplePlatform,
+  getNavigatorPlatform,
   matchesAddCommentShortcut,
 } from "./comment-shortcuts";
 import { Button } from "./components/ui/button";
@@ -28,6 +36,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "./components/ui/tooltip";
+import { toHtml } from "./markdown";
 import type { StorageBackend } from "./storage";
 
 interface EditorContextMenuProps {
@@ -39,7 +48,16 @@ interface EditorContextMenuProps {
   onAcceptChanges?: (changeIds: string[]) => void;
   onRejectChanges?: (changeIds: string[]) => void;
   onAddComment?: () => void;
+  onSuggestDeletion?: () => void;
+  onSuggestReplacement?: () => void;
+  onSuggestInsertion?: () => void;
   children: ReactNode;
+}
+
+interface MenuPosition {
+  x: number;
+  y: number;
+  changeIds: string[];
 }
 
 interface SelectionActionPosition {
@@ -54,19 +72,8 @@ interface LinkPopoverState {
   left: number;
   top: number;
   existingLink: boolean;
+  insertAtCaret: boolean;
   focusInput: boolean;
-}
-
-function getNavigatorPlatform() {
-  const navigatorWithUserAgentData = navigator as Navigator & {
-    userAgentData?: {
-      platform?: string;
-    };
-  };
-
-  return (
-    navigatorWithUserAgentData.userAgentData?.platform ?? navigator.platform
-  );
 }
 
 function isResolvedLinkTarget(value: string) {
@@ -211,8 +218,12 @@ export function EditorContextMenu({
   onAcceptChanges,
   onRejectChanges,
   onAddComment,
+  onSuggestDeletion,
+  onSuggestReplacement,
+  onSuggestInsertion,
   children,
 }: EditorContextMenuProps) {
+  const [position, setPosition] = useState<MenuPosition | null>(null);
   const [selectionActionPosition, setSelectionActionPosition] =
     useState<SelectionActionPosition | null>(null);
   const [linkPopoverState, setLinkPopoverState] =
@@ -235,6 +246,7 @@ export function EditorContextMenu({
       return () => clearTimeout(timeout);
     }
   }, [selectionMenuVisible, selectionActionPosition, renderedSelectionMenu]);
+  const menuRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const linkPopoverRef = useRef<HTMLDivElement>(null);
   const linkInputRef = useRef<HTMLInputElement>(null);
@@ -278,6 +290,10 @@ export function EditorContextMenu({
     canToggleBlockquote: false,
   };
 
+  const close = useCallback(() => {
+    setPosition(null);
+  }, []);
+
   const closeLinkPopover = useCallback(() => {
     setLinkPopoverState(null);
   }, []);
@@ -286,7 +302,10 @@ export function EditorContextMenu({
   getSelectedChangeIdsRef.current = getSelectedChangeIds;
 
   const updateSelectionActionPosition = useCallback(() => {
-    if (!editor?.isFocused || editor.state.selection.empty) {
+    if (
+      !editor?.isFocused ||
+      (editor.state.selection.empty && !onSuggestInsertion)
+    ) {
       setSelectionActionPosition(null);
       return;
     }
@@ -323,7 +342,7 @@ export function EditorContextMenu({
         ? current
         : { left: nextLeft, top: nextTop, changeIds },
     );
-  }, [editor]);
+  }, [editor, onSuggestInsertion]);
 
   useEffect(() => {
     void pendingChangeIds;
@@ -331,6 +350,24 @@ export function EditorContextMenu({
       updateSelectionActionPosition();
     }
   }, [editor, pendingChangeIds, updateSelectionActionPosition]);
+
+  useLayoutEffect(() => {
+    if (!position || !menuRef.current) return;
+    menuRef.current
+      .querySelector<HTMLButtonElement>("button:not(:disabled)")
+      ?.focus({ preventScroll: true });
+    const rect = menuRef.current.getBoundingClientRect();
+    const left = Math.max(
+      8,
+      Math.min(position.x, window.innerWidth - rect.width - 8),
+    );
+    const top = Math.max(
+      8,
+      Math.min(position.y, window.innerHeight - rect.height - 8),
+    );
+    menuRef.current.style.left = `${left}px`;
+    menuRef.current.style.top = `${top}px`;
+  }, [position]);
 
   const updateLinkPopover = useCallback(() => {
     setLinkPopoverState((current) => {
@@ -379,7 +416,7 @@ export function EditorContextMenu({
   }, [backend, editor, resolveLinkUrl]);
 
   const openExistingLinkPopover = useCallback(
-    (anchor: HTMLAnchorElement) => {
+    (anchor: HTMLAnchorElement, focusInput = false) => {
       if (!editor) return;
 
       const firstChild = anchor.firstChild;
@@ -419,46 +456,71 @@ export function EditorContextMenu({
         left: rect.left + rect.width / 2,
         top: rect.top - 12,
         existingLink: true,
-        focusInput: false,
+        insertAtCaret: false,
+        focusInput,
       });
     },
     [backend, editor, resolveLinkUrl],
   );
 
-  const openLinkPopover = useCallback(() => {
-    if (!editor || !containerRef.current) return;
+  const openLinkPopover = useCallback(
+    (focusExisting = false) => {
+      if (!editor || !containerRef.current) return;
 
-    const anchor = findActiveLinkAnchor(editor, containerRef.current);
+      // An arrow key can collapse the browser selection before ProseMirror
+      // has processed selectionchange. Insert at that caret, never over the
+      // text that was selected a moment ago.
+      const selection = window.getSelection();
+      if (
+        focusExisting &&
+        selection?.isCollapsed &&
+        selection.anchorNode &&
+        editor.view.dom.contains(selection.anchorNode)
+      ) {
+        const pos = editor.view.posAtDOM(
+          selection.anchorNode,
+          selection.anchorOffset,
+        );
+        if (
+          pos >= 0 &&
+          (!editor.state.selection.empty || editor.state.selection.from !== pos)
+        )
+          editor.commands.setTextSelection(pos);
+      }
+      const anchor = findActiveLinkAnchor(editor, containerRef.current);
 
-    if (anchor) {
-      openExistingLinkPopover(anchor);
-      return;
-    }
+      if (anchor) {
+        openExistingLinkPopover(anchor, focusExisting);
+        return;
+      }
 
-    const range = getContainedSelectionRange(containerRef.current);
-    if (!range) return;
+      const { empty, from } = editor.state.selection;
+      const range = getContainedSelectionRange(containerRef.current);
+      if (!range && !empty && !focusExisting) return;
+      const rect =
+        range?.getBoundingClientRect() ?? editor.view.coordsAtPos(from);
 
-    const rect = range.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) return;
+      const rawHref =
+        (editor.getAttributes("link").dataMarkdownSrc as string | null) || "";
 
-    const rawHref =
-      (editor.getAttributes("link").dataMarkdownSrc as string | null) || "";
-
-    setLinkDraft(rawHref);
-    setLinkPopoverState({
-      href: resolveEditableLinkTarget(
+      setLinkDraft(rawHref);
+      setLinkPopoverState({
+        href: resolveEditableLinkTarget(
+          rawHref,
+          backend,
+          resolveLinkUrl,
+          rawHref || "https://",
+        ),
         rawHref,
-        backend,
-        resolveLinkUrl,
-        rawHref || "https://",
-      ),
-      rawHref,
-      left: rect.left + rect.width / 2,
-      top: rect.top - 12,
-      existingLink: false,
-      focusInput: true,
-    });
-  }, [backend, editor, openExistingLinkPopover, resolveLinkUrl]);
+        left: (rect.left + rect.right) / 2,
+        top: rect.top - 12,
+        existingLink: false,
+        insertAtCaret: empty,
+        focusInput: true,
+      });
+    },
+    [backend, editor, openExistingLinkPopover, resolveLinkUrl],
+  );
 
   const applyLink = useCallback(
     (nextValue: string) => {
@@ -472,29 +534,37 @@ export function EditorContextMenu({
         return;
       }
 
-      editor
-        .chain()
-        .focus()
-        .extendMarkRange("link")
-        .setMark("link", {
-          href: resolveEditableLinkTarget(
-            nextHref,
-            backend,
-            resolveLinkUrl,
-            nextHref,
-          ),
-          dataMarkdownSrc: nextHref,
-        })
-        .run();
+      const attrs = {
+        href: resolveEditableLinkTarget(nextHref, backend, resolveLinkUrl),
+        dataMarkdownSrc: nextHref,
+      };
+      const chain = editor.chain().focus();
+      if (linkPopoverState?.insertAtCaret) {
+        chain
+          .insertContent({
+            type: "text",
+            text: nextHref,
+            marks: [{ type: "link", attrs }],
+          })
+          .run();
+        setLinkPopoverState(null);
+      } else {
+        chain.extendMarkRange("link").setMark("link", attrs).run();
+        setLinkPopoverState(null);
+      }
     },
-    [backend, editor, resolveLinkUrl],
+    [backend, editor, linkPopoverState?.insertAtCaret, resolveLinkUrl],
   );
 
   useEffect(() => {
-    if (!linkPopoverState) return;
+    if (!position && !linkPopoverState) return;
 
     const handleMouseDown = (event: MouseEvent) => {
       const target = event.target as Node;
+
+      if (menuRef.current && !menuRef.current.contains(target)) {
+        close();
+      }
 
       if (
         linkPopoverRef.current &&
@@ -508,6 +578,10 @@ export function EditorContextMenu({
     };
 
     const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (position) editor?.commands.focus();
+        close();
+      }
       if (event.key === "Escape") closeLinkPopover();
     };
 
@@ -518,7 +592,15 @@ export function EditorContextMenu({
       document.removeEventListener("mousedown", handleMouseDown, true);
       document.removeEventListener("keydown", handleEscape);
     };
-  }, [applyLink, closeLinkPopover, linkDraft, linkPopoverState]);
+  }, [
+    editor,
+    applyLink,
+    close,
+    closeLinkPopover,
+    linkDraft,
+    linkPopoverState,
+    position,
+  ]);
 
   useEffect(() => {
     if (!editor) return;
@@ -539,9 +621,27 @@ export function EditorContextMenu({
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || !editor.isFocused)
+        return;
+      const apple = isApplePlatform(getNavigatorPlatform());
+      if (
+        editor.isEditable &&
+        event.code === "KeyK" &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.metaKey === apple &&
+        event.ctrlKey !== apple &&
+        editor.state.selection.$from.parent.type.allowsMarkType(
+          editor.schema.marks.link,
+        )
+      ) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        openLinkPopover(true);
+        return;
+      }
       if (
         !onAddComment ||
-        !editor.isFocused ||
         editor.state.selection.empty ||
         !matchesAddCommentShortcut(event, getNavigatorPlatform())
       ) {
@@ -575,7 +675,13 @@ export function EditorContextMenu({
       window.removeEventListener("resize", schedulePositionUpdate);
       window.removeEventListener("scroll", schedulePositionUpdate, true);
     };
-  }, [editor, onAddComment, updateLinkPopover, updateSelectionActionPosition]);
+  }, [
+    editor,
+    onAddComment,
+    openLinkPopover,
+    updateLinkPopover,
+    updateSelectionActionPosition,
+  ]);
 
   useEffect(() => {
     if (!linkPopoverState?.focusInput || !linkInputRef.current) {
@@ -585,15 +691,53 @@ export function EditorContextMenu({
     requestAnimationFrame(() => {
       linkInputRef.current?.focus();
       linkInputRef.current?.select();
+      setLinkPopoverState(
+        (current) => current && { ...current, focusInput: false },
+      );
     });
-  }, [linkPopoverState]);
+  }, [linkPopoverState?.focusInput]);
+
+  const handlePasteText = useCallback(async () => {
+    if (!editor) return;
+
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        editor.chain().focus().insertContent(text).run();
+      }
+    } finally {
+      close();
+    }
+  }, [close, editor]);
+
+  const handlePasteMarkdown = useCallback(async () => {
+    if (!editor) return;
+
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        editor
+          .chain()
+          .focus()
+          .insertContent(
+            toHtml(text, {
+              resolveFileUrl: (path) => backend.resolveFileUrl(path),
+              resolveLinkUrl,
+            }),
+          )
+          .run();
+      }
+    } finally {
+      close();
+    }
+  }, [backend, close, editor, resolveLinkUrl]);
 
   return (
     <div
       ref={containerRef}
       className="relative"
       onMouseDownCapture={(event) => {
-        // Control-click on macOS also opens the native menu.
+        // Leave secondary clicks and macOS Control-click to the browser.
         if (event.button !== 0 || event.ctrlKey) return;
         if (!editor || !containerRef.current) return;
 
@@ -610,6 +754,34 @@ export function EditorContextMenu({
 
         event.preventDefault();
         openExistingLinkPopover(anchor);
+      }}
+      onKeyDownCapture={(event) => {
+        if (
+          !editor ||
+          event.target !== editor.view.dom ||
+          event.defaultPrevented ||
+          event.nativeEvent.isComposing ||
+          event.altKey ||
+          !event.shiftKey
+        )
+          return;
+        const apple = isApplePlatform();
+        const primary = event.metaKey === apple && event.ctrlKey !== apple;
+        if (
+          !(
+            primary &&
+            (event.code === "Backslash" || (!apple && event.code === "KeyX"))
+          ) &&
+          !(event.code === "F10" && !event.ctrlKey && !event.metaKey)
+        )
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        const { left, bottom } = editor.view.coordsAtPos(
+          editor.state.selection.from,
+        );
+        const changeIds = getSelectedChangeIds?.(editor) ?? [];
+        setPosition({ x: left, y: bottom, changeIds });
       }}
     >
       {children}
@@ -686,7 +858,7 @@ export function EditorContextMenu({
                     label="Link"
                     icon={<Link2 className="size-4" />}
                     active={selectionMenuState.isLinkActive}
-                    onClick={openLinkPopover}
+                    onClick={() => openLinkPopover()}
                   />
                 </div>
                 {renderedSelectionMenu.changeIds.length > 0 &&
@@ -738,7 +910,6 @@ export function EditorContextMenu({
                 <button
                   type="button"
                   data-testid="selection-menu-action-comment"
-                  title={shortcutLabel}
                   className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-[#E8E3DB] px-3 py-2 text-left text-sm font-bold text-black shadow-[inset_0_1px_0_rgba(255,251,245,0.72)] transition hover:bg-[#ded8ce] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-300 dark:bg-slate-700 dark:text-slate-100 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] dark:hover:bg-slate-600 dark:focus-visible:ring-slate-600 disabled:cursor-not-allowed disabled:opacity-40"
                   disabled={!onAddComment || editor?.state.selection.empty}
                   onMouseDown={(event) => {
@@ -853,6 +1024,135 @@ export function EditorContextMenu({
               >
                 <Trash2 className="size-5" />
               </Button>
+            </div>,
+            document.body,
+          )
+        : null}
+      {position
+        ? createPortal(
+            <div
+              ref={menuRef}
+              data-testid="editor-context-menu"
+              className="fixed z-[200] min-w-44 rounded-2xl border border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-slate-800/95 p-1.5 shadow-[0_18px_48px_rgba(15,23,42,0.16)] dark:shadow-[0_18px_48px_rgba(0,0,0,0.4)] backdrop-blur-xl"
+              style={{ left: position.x, top: position.y }}
+            >
+              {position.changeIds.length > 0 &&
+              onAcceptChanges &&
+              onRejectChanges ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="editor-context-menu-action-accept-suggestion"
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium text-emerald-700 dark:text-emerald-300 transition hover:bg-emerald-50 dark:hover:bg-emerald-950/60"
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                    }}
+                    onClick={() => {
+                      onAcceptChanges(position.changeIds);
+                      close();
+                    }}
+                  >
+                    <Check className="size-4 shrink-0" />
+                    <span>
+                      {position.changeIds.length === 1
+                        ? "Accept change"
+                        : `Accept ${position.changeIds.length} changes`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="editor-context-menu-action-reject-suggestion"
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium text-rose-700 dark:text-rose-300 transition hover:bg-rose-50 dark:hover:bg-rose-950/60"
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                    }}
+                    onClick={() => {
+                      onRejectChanges(position.changeIds);
+                      close();
+                    }}
+                  >
+                    <X className="size-4 shrink-0" />
+                    <span>
+                      {position.changeIds.length === 1
+                        ? "Reject change"
+                        : `Reject ${position.changeIds.length} changes`}
+                    </span>
+                  </button>
+                  <div
+                    className="my-1 h-px bg-slate-100 dark:bg-slate-700"
+                    aria-hidden="true"
+                  />
+                </>
+              ) : null}
+              <button
+                type="button"
+                data-testid="editor-context-menu-action-add-comment"
+                className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-300 transition hover:bg-slate-50 dark:hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!editor || editor.state.selection.empty}
+                onClick={() => {
+                  onAddComment?.();
+                  close();
+                }}
+              >
+                <span>Add comment</span>
+                <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                  {shortcutLabel}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="editor-context-menu-action-suggest-insertion"
+                className="block w-full rounded-xl px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-300 transition hover:bg-slate-50 dark:hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!editor || !onSuggestInsertion}
+                onClick={() => {
+                  onSuggestInsertion?.();
+                  close();
+                }}
+              >
+                Suggest insertion
+              </button>
+              <button
+                type="button"
+                data-testid="editor-context-menu-action-suggest-deletion"
+                className="block w-full rounded-xl px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-300 transition hover:bg-slate-50 dark:hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!editor || editor.state.selection.empty}
+                onClick={() => {
+                  onSuggestDeletion?.();
+                  close();
+                }}
+              >
+                Suggest deletion
+              </button>
+              <button
+                type="button"
+                data-testid="editor-context-menu-action-suggest-replacement"
+                className="block w-full rounded-xl px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-300 transition hover:bg-slate-50 dark:hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!editor || editor.state.selection.empty}
+                onClick={() => {
+                  onSuggestReplacement?.();
+                  close();
+                }}
+              >
+                Suggest replacement
+              </button>
+              <button
+                type="button"
+                data-testid="editor-context-menu-action-paste"
+                className="block w-full rounded-xl px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-300 transition hover:bg-slate-50 dark:hover:bg-slate-700"
+                onClick={() => void handlePasteText()}
+              >
+                Paste
+              </button>
+              <button
+                type="button"
+                data-testid="editor-context-menu-action-paste-markdown"
+                className="block w-full rounded-xl px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-300 transition hover:bg-slate-50 dark:hover:bg-slate-700"
+                onClick={() => void handlePasteMarkdown()}
+              >
+                Paste Markdown
+              </button>
             </div>,
             document.body,
           )

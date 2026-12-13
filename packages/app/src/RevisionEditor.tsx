@@ -1,3 +1,5 @@
+import { isApplePlatform } from "./comment-shortcuts";
+import { useDocsShortcuts, isSaveShortcut } from "./docs-shortcuts";
 import {
   closeHistory,
   isHistoryTransaction,
@@ -75,6 +77,7 @@ import {
   RichTextEditorSurface,
 } from "./PageCard";
 import { RevisionConflictBanner } from "./RevisionConflictBanner";
+import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import { RevisionDownloadDialog } from "./RevisionDownloadDialog";
 import { RevisionOutdatedFeedback } from "./RevisionOutdatedFeedback";
 import { RevisionRecoveryDialog } from "./RevisionRecoveryDialog";
@@ -1748,7 +1751,9 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         event.code !== "KeyV" ||
         !event.altKey ||
         event.shiftKey ||
-        !(event.ctrlKey || event.metaKey) ||
+        event.getModifierState("AltGraph") ||
+        event.metaKey !== isApplePlatform() ||
+        event.ctrlKey === isApplePlatform() ||
         event.isComposing ||
         event.defaultPrevented
       )
@@ -1762,8 +1767,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
 
   useEffect(() => {
     const onSave = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s")
-        return;
+      if (!isSaveShortcut(event)) return;
       event.preventDefault();
       if (!busy && !sendOpen && !disk && !writePaused) void save();
     };
@@ -1904,7 +1908,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         {canPasteMarkdown && show(buttonHandoff ? 5 : 4) && (
           <TipButton
             tip={
-              /Mac|iPhone|iPad/.test(navigator.platform)
+              isApplePlatform()
                 ? "Paste Markdown (Cmd+Option+V)"
                 : "Paste Markdown (Ctrl+Alt+V)"
             }
@@ -1925,6 +1929,22 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     );
   };
   const showReviewBar = formatted && !previewing && count > 0;
+  function changeMode(mode: DocumentInteractionMode) {
+    currentDraft();
+    setPreferences({ interaction: mode });
+    setBlocked(false);
+  }
+  useDocsShortcuts({
+    history: reviewed.length
+      ? () => {
+          setMoreOpen(false);
+          setHistoryOpen(true);
+        }
+      : undefined,
+    mode: previewing ? undefined : changeMode,
+    navigate: showReviewBar ? navigate : undefined,
+    review: showReviewBar ? jumpToCurrentChange : undefined,
+  });
   const conflictBanner = liveConflict && (
     <RevisionConflictBanner
       conflict={liveConflict}
@@ -2050,6 +2070,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                   </Button>
                 </PopoverContent>
               </Popover>
+              <KeyboardShortcuts />
               {liveConflict ? (
                 <Button
                   className="min-h-11 shrink-0"
@@ -2095,9 +2116,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
                     mode !== "viewing"
                   )
                     return;
-                  currentDraft();
-                  setPreferences({ interaction: mode });
-                  setBlocked(false);
+                  changeMode(mode);
                 }}
               >
                 <SelectTrigger

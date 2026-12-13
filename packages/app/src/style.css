@@ -1137,3 +1137,14 @@
     font-size: 16px;
   }
 }
+
+@keyframes send-comment-down {
+  to {
+    transform: translateY(60dvh) scale(0.85);
+    opacity: 0;
+  }
+}
+
+.mobile-comment-dialog[data-ending-style] {
+  animation: send-comment-down 220ms ease-in forwards;
+}

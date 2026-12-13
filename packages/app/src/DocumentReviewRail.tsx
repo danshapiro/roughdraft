@@ -1,8 +1,10 @@
+import type { Editor } from "@tiptap/react";
 import { Check, Reply, X } from "lucide-react";
 import {
   type CSSProperties,
   memo,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -14,6 +16,7 @@ import {
   type CommentContentRenderContext,
   CommentEditorList,
 } from "./CommentEditorList";
+import { useCommentNavigation } from "./comment-navigation";
 import type {
   CriticChangeAttrs,
   CriticChangeKind,
@@ -30,6 +33,7 @@ import {
 } from "./document-comments";
 import { SUGGESTED_PARAGRAPH_SENTINEL } from "./editor-extensions";
 import { cn } from "./lib/utils";
+import type { DraftSuggestionState } from "./PageCard";
 import { reviewShortcutKeys, reviewShortcutLabel } from "./review-decisions";
 
 const SUGGESTION_QUOTE_PREVIEW_LIMIT = 140;
@@ -110,7 +114,8 @@ interface DocumentReviewRailProps {
   autosaveComments?: boolean;
   onReplyComment: (commentId: string) => void;
   onSelectComment: (commentId: string) => void;
-  onFocusComment: (commentId: string) => void;
+  onFocusComment: (commentId: string, moveSelection?: boolean) => void;
+  onExitComment: () => void;
   onHoverComment: (commentId: string | null) => void;
   onAcceptSuggestion: (changeId: string) => void;
   onRejectSuggestion: (changeId: string) => void;
@@ -121,6 +126,11 @@ interface DocumentReviewRailProps {
   pendingFocusCommentId?: string | null;
   newCommentDraftIds?: string[];
   onAutoFocusComment?: (commentId: string) => void;
+  draftSuggestion?: DraftSuggestionState | null;
+  onDraftSuggestionTextChange?: (text: string) => void;
+  onApplyDraftSuggestion?: () => void;
+  onCancelDraftSuggestion?: () => void;
+  editor?: Editor | null;
   reviewControls?: {
     canDecide: boolean;
     disabled: boolean;
@@ -275,6 +285,7 @@ export function DocumentReviewRail({
   onReplyComment,
   onSelectComment,
   onFocusComment,
+  onExitComment,
   onHoverComment,
   onAcceptSuggestion,
   onRejectSuggestion,
@@ -285,8 +296,14 @@ export function DocumentReviewRail({
   pendingFocusCommentId = null,
   newCommentDraftIds = [],
   onAutoFocusComment,
+  draftSuggestion = null,
+  onDraftSuggestionTextChange,
+  onApplyDraftSuggestion,
+  onCancelDraftSuggestion,
+  editor = null,
   reviewControls,
 }: DocumentReviewRailProps) {
+  const draftTextareaRef = useRef<HTMLTextAreaElement>(null);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const resizeRef = useRef<ResizeObserver | null>(null);
   const keysByElement = useRef(new WeakMap<Element, string>());
@@ -338,6 +355,13 @@ export function DocumentReviewRail({
     [commentGroups, comments, suggestionCommentIds],
   );
 
+  useCommentNavigation(
+    reviewControls?.disabled ? null : editor,
+    visibleCommentThreads,
+    onFocusComment,
+    onExitComment,
+  );
+
   const commentEntries = useMemo(
     () =>
       visibleCommentThreads.map((thread) => ({
@@ -362,6 +386,28 @@ export function DocumentReviewRail({
     [suggestions],
   );
 
+  const draftAnchorTop = useMemo(() => {
+    if (!draftSuggestion || !editor) return 0;
+    try {
+      const editorElement = editor.view.dom as HTMLElement;
+      const editorRect = editorElement.getBoundingClientRect();
+      const coords = editor.view.coordsAtPos(draftSuggestion.from);
+      return coords.top - editorRect.top;
+    } catch {
+      return 0;
+    }
+  }, [draftSuggestion, editor]);
+
+  const draftEntry = useMemo(() => {
+    if (!draftSuggestion) return null;
+    return {
+      type: "draft" as const,
+      key: "__draft_suggestion__",
+      anchorTop: draftAnchorTop,
+      anchorBottom: draftAnchorTop + 20,
+    };
+  }, [draftSuggestion, draftAnchorTop]);
+
   const activeSuggestionIdForComment = useMemo(
     () =>
       selectedCommentId
@@ -373,11 +419,16 @@ export function DocumentReviewRail({
   );
 
   const activeKey =
-    selectedChangeId ?? activeSuggestionIdForComment ?? activeRootThreadId;
+    draftEntry?.key ??
+    selectedChangeId ??
+    activeSuggestionIdForComment ??
+    activeRootThreadId;
   const layouts = useMemo(() => {
-    const entries = [...suggestionEntries, ...commentEntries].sort(
-      (left, right) => left.anchorTop - right.anchorTop,
-    );
+    const entries = [
+      ...suggestionEntries,
+      ...commentEntries,
+      ...(draftEntry ? [draftEntry] : []),
+    ].sort((left, right) => left.anchorTop - right.anchorTop);
     if (railLayout !== "flow")
       return resolveAnchoredRailLayouts(entries, itemHeights, activeKey);
     // Match the CSS grid's gap so an unmounted card occupies the same space.
@@ -389,7 +440,14 @@ export function DocumentReviewRail({
       top = railBottom + 12;
       return { ...entry, railTop, railBottom, height };
     });
-  }, [activeKey, commentEntries, itemHeights, railLayout, suggestionEntries]);
+  }, [
+    activeKey,
+    commentEntries,
+    draftEntry,
+    itemHeights,
+    railLayout,
+    suggestionEntries,
+  ]);
 
   const windowed = layouts.length >= WINDOWED_RAIL_THRESHOLD;
   const { railRef, range } = useReviewRailWindow(windowed);
@@ -442,12 +500,19 @@ export function DocumentReviewRail({
     };
   }, []);
 
+  useEffect(() => {
+    if (draftSuggestion && draftTextareaRef.current) {
+      draftTextareaRef.current.focus();
+    }
+  }, [draftSuggestion]);
+
   const railHeight =
     railLayout === "flow"
       ? undefined
       : Math.max(contentHeight, layouts.at(-1)?.railBottom ?? 0) + 24;
 
-  if (layouts.length === 0) {
+  const hasDraftOnly = layouts.length === 0 && !draftSuggestion;
+  if (hasDraftOnly) {
     return <aside className={cn("min-w-0", className)} aria-hidden="true" />;
   }
 
@@ -474,6 +539,7 @@ export function DocumentReviewRail({
             windowed &&
             layout.key !== focusedKey.current &&
             layout.key !== activeKey &&
+            layout.type !== "draft" &&
             (layout.railBottom < range.top || layout.railTop > range.bottom) &&
             !(
               pendingFocusCommentId &&
@@ -532,6 +598,7 @@ export function DocumentReviewRail({
                 }}
               >
                 <CommentEditorList
+                  floatNewComment={railLayout === "flow"}
                   autosave={autosaveComments}
                   comments={layout.thread.visibleComments}
                   variant="rail"
@@ -550,6 +617,89 @@ export function DocumentReviewRail({
                   newCommentDraftIds={newCommentDraftIds}
                   onAutoFocusComment={onAutoFocusComment}
                 />
+              </div>
+            );
+          }
+
+          if (layout.type === "draft") {
+            return (
+              <div
+                key={layout.key}
+                ref={(node) => setItemRef(layout.key, node)}
+                data-review-rail-key={layout.key}
+                data-testid="draft-suggestion-thread"
+                data-suggestion-thread-container="true"
+                className={cn(
+                  railLayoutItemClass(railLayout),
+                  "-translate-x-2 border-[#DFDFDC] dark:border-slate-600 bg-white dark:bg-card px-4 py-3 shadow-[0_20px_48px_rgba(57,47,38,0.14)] dark:shadow-[0_20px_48px_rgba(0,0,0,0.4)]",
+                )}
+                style={railLayoutItemStyle(railLayout, layout.railTop)}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-semibold tracking-[0.08em] text-stone-500 dark:text-stone-400 uppercase">
+                      {draftSuggestion?.type === "replacement"
+                        ? "Replacement"
+                        : "Insertion"}
+                    </div>
+                    <div className="mt-1 text-sm leading-5 text-slate-700 dark:text-slate-300">
+                      {draftSuggestion?.sourceText || "Current cursor position"}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="draft-suggestion-action-dismiss"
+                    className="flex size-7 shrink-0 items-center justify-center rounded-full text-stone-500 dark:text-stone-400 transition hover:bg-stone-100 dark:hover:bg-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-300 dark:focus-visible:ring-slate-600"
+                    aria-label="Cancel suggestion"
+                    onClick={() => onCancelDraftSuggestion?.()}
+                  >
+                    <X className="size-4" />
+                  </button>
+                </div>
+                <textarea
+                  ref={draftTextareaRef}
+                  data-testid="draft-suggestion-editor"
+                  value={draftSuggestion?.text ?? ""}
+                  rows={2}
+                  className="mt-3 min-h-16 w-full resize-y rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm leading-6 text-slate-800 dark:text-slate-200 outline-none transition focus:border-emerald-300 dark:focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100 dark:focus:ring-emerald-900"
+                  placeholder={
+                    draftSuggestion?.type === "replacement"
+                      ? "Replacement text"
+                      : "Inserted text"
+                  }
+                  onChange={(event) => {
+                    onDraftSuggestionTextChange?.(event.target.value);
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      (event.metaKey || event.ctrlKey) &&
+                      event.key.toLowerCase() === "enter"
+                    ) {
+                      event.preventDefault();
+                      onApplyDraftSuggestion?.();
+                    }
+                  }}
+                />
+                <div className="mt-3 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    data-testid="draft-suggestion-action-cancel"
+                    className="inline-flex h-8 items-center gap-1 rounded-lg px-3 text-sm font-medium text-stone-600 dark:text-stone-400 transition hover:bg-stone-100 dark:hover:bg-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-300 dark:focus-visible:ring-slate-600"
+                    onClick={() => onCancelDraftSuggestion?.()}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="draft-suggestion-action-apply"
+                    className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-600 dark:bg-emerald-700 px-3 text-sm font-medium text-white transition hover:bg-emerald-700 dark:hover:bg-emerald-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 dark:focus-visible:ring-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    disabled={!draftSuggestion?.text}
+                    onClick={() => onApplyDraftSuggestion?.()}
+                  >
+                    <Check className="size-4" />
+                    Suggest
+                  </button>
+                </div>
               </div>
             );
           }
