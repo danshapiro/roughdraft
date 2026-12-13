@@ -119,6 +119,48 @@ test.describe("CriticMarkup review flows", () => {
     });
   });
 
+  for (const width of [360, 800, 1440])
+    test(`keeps a new comment in view deep in a document at ${width}px`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 750 });
+      const paragraphs = Array.from(
+        { length: 100 },
+        (_, i) =>
+          `Paragraph ${i}. This paragraph will wrap across lines when the column changes width.`,
+      );
+      paragraphs[50] = "This paragraph has target text to review.";
+      const filePath = writeProjectFile(
+        projectDir,
+        "long-comment.md",
+        paragraphs.join("\n\n"),
+      );
+
+      await openMarkdownFile(page, filePath);
+      const target = richTextEditor(page)
+        .getByRole("paragraph")
+        .filter({ hasText: "target text" });
+      await richTextEditor(page).focus();
+      await target.evaluate((p) => p.scrollIntoView({ block: "center" }));
+      await selectRichText(page, "target text");
+      await expect(target).toBeInViewport();
+
+      await page.getByTestId("selection-menu-action-comment").click();
+      const { editor, id } = await activeCommentDraft(page);
+      await expect(editor).toBeFocused();
+      await expect(editor).toBeInViewport();
+      // Narrow screens stack comments below the document.
+      if (width >= 700) await expect(target).toBeInViewport();
+
+      await editor.fill("Clarify this phrase.");
+      await page.getByTestId(`comment-rail-${id}-action-save`).click();
+      const saved = page
+        .getByTestId("document-review-rail")
+        .getByText("Clarify this phrase.");
+      await expect(saved).toBeInViewport();
+      if (width >= 700) await expect(target).toBeInViewport();
+    });
+
   test("animates the in-memory preview layout when its review rail appears and disappears @smoke", async ({
     page,
   }) => {

@@ -2810,8 +2810,8 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       equalityFn: areCommentIdListsEqual,
     }) ?? [];
 
-  const { commentGroups, contentHeight, measureLayout } =
-    useCommentAnchorLayout(editor, comments.size > 0);
+  const { commentGroups, contentHeight, measureLayout, measuredFocusId } =
+    useCommentAnchorLayout(editor, comments.size > 0, pendingFocusCommentId);
 
   const reviewCommentGroups = useMemo(() => {
     if (!isControlled && !isEditableReview) return commentGroups;
@@ -2822,6 +2822,10 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     for (const id of comments.keys()) {
       if (suggestionIds.has(id)) continue;
       const rootId = getRootThreadIdForCommentId(id, comments) ?? id;
+      // A new card must first mount at its measured position. Otherwise
+      // autofocus scrolls to the fallback while the rail is still opening.
+      if (rootId === pendingFocusCommentId && rootId !== measuredFocusId)
+        continue;
       const ids = threads.get(rootId) ?? [];
       ids.push(id);
       threads.set(rootId, ids);
@@ -2843,6 +2847,8 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     isControlled,
     isEditableReview,
     commentGroups,
+    measuredFocusId,
+    pendingFocusCommentId,
     comments,
     reviewSuggestions,
     contentHeight,
@@ -3184,10 +3190,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
     setSelectedCommentId(comment.id);
     setPendingFocusCommentId(comment.id);
-    requestAnimationFrame(() => {
-      measureLayout();
-    });
-  }, [measureLayout]);
+  }, []);
 
   const handleSuggestDeletion = useCallback(() => {
     const currentEditor = editorRef.current;
