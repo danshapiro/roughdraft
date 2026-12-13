@@ -1,3 +1,4 @@
+import { useDocsShortcuts } from "./docs-shortcuts";
 import { reviewHistoryProposalIds } from "@roughdraft/rfm";
 import { Extension, type JSONContent } from "@tiptap/core";
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history";
@@ -452,7 +453,8 @@ function findCommentRange(editor: Editor | null, commentId: string) {
   let closed = false;
 
   editor.state.doc.descendants((node, pos) => {
-    if (closed || !node.isText) return false;
+    if (closed) return false;
+    if (!node.isText) return;
 
     const hasCommentId = node.marks.some(
       (mark) =>
@@ -1671,6 +1673,8 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           // Handle Cut (Ctrl+X / Cmd+X)
           if (
             (event.metaKey || event.ctrlKey) &&
+            !event.shiftKey &&
+            !event.altKey &&
             event.key.toLowerCase() === "x"
           ) {
             const { selection } = view.state;
@@ -3718,33 +3722,40 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     editableReviewRef.current?.onActiveChangeIdChange?.(changeId);
   }, []);
 
-  const focusComment = useCallback((commentId: string) => {
-    const currentEditor = editorRef.current;
-    if (!currentEditor) return;
+  const focusComment = useCallback(
+    (commentId: string, moveSelection = false) => {
+      const currentEditor = editorRef.current;
+      if (!currentEditor) return;
 
-    setSelectedCommentId(commentId);
-    const attached = selectedChangeIdRef.current
-      ? reviewSuggestionsRef.current
-          .find((item) => item.changeId === selectedChangeIdRef.current)
-          ?.commentIds.includes(commentId)
-      : false;
-    if (!attached) setSelectedChangeId(null);
+      setSelectedCommentId(commentId);
+      const attached = selectedChangeIdRef.current
+        ? reviewSuggestionsRef.current
+            .find((item) => item.changeId === selectedChangeIdRef.current)
+            ?.commentIds.includes(commentId)
+        : false;
+      if (!attached) setSelectedChangeId(null);
 
-    const range = findCommentRange(currentEditor, commentId);
-    if (range) {
+      // Keyboard navigation moves the caret with the thread. Pointer selection
+      // must leave the existing editor selection and private drafts alone.
+      const range = moveSelection
+        ? findCommentRange(currentEditor, commentId)
+        : null;
+      if (range) {
+        currentEditor.commands.focus(undefined, { scrollIntoView: false });
+        currentEditor.view.dispatch(
+          currentEditor.state.tr.setSelection(
+            TextSelection.create(currentEditor.state.doc, range.from, range.to),
+          ),
+        );
+        return;
+      }
+
+      if (!findCommentAnchorElement(currentEditor, commentId)) return;
+
       currentEditor.commands.focus(undefined, { scrollIntoView: false });
-      currentEditor.view.dispatch(
-        currentEditor.state.tr.setSelection(
-          TextSelection.create(currentEditor.state.doc, range.from, range.to),
-        ),
-      );
-      return;
-    }
-
-    if (!findCommentAnchorElement(currentEditor, commentId)) return;
-
-    currentEditor.commands.focus(undefined, { scrollIntoView: false });
-  }, []);
+    },
+    [],
+  );
 
   const focusSuggestion = useCallback((changeId: string) => {
     const currentEditor = editorRef.current;
@@ -3773,6 +3784,29 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     );
   }, []);
 
+  function navigateSuggestion(direction: -1 | 1) {
+    const current = reviewSuggestions.findIndex(
+      (item) => item.changeId === selectedChangeId,
+    );
+    const count = reviewSuggestions.length;
+    const index =
+      current < 0
+        ? direction === 1
+          ? 0
+          : count - 1
+        : (current + direction + count) % count;
+    const item = reviewSuggestions[index];
+    if (item) {
+      focusSuggestion(item.changeId);
+      editor?.commands.scrollIntoView();
+    }
+  }
+  const standaloneReview =
+    !isControlled && !isEditableReview && reviewSuggestions.length > 0;
+  useDocsShortcuts({
+    navigate: standaloneReview ? navigateSuggestion : undefined,
+    review: standaloneReview ? () => navigateSuggestion(1) : undefined,
+  });
   const hasReviewRail =
     comments.size > 0 ||
     reviewSuggestions.length > 0 ||
@@ -4082,6 +4116,10 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           onAcceptSuggestion={acceptSuggestion}
           onRejectSuggestion={rejectSuggestion}
           onReplySuggestion={replyToSuggestion}
+          onExitComment={() => {
+            setSelectedCommentId(null);
+            editor?.commands.focus();
+          }}
           onSelectSuggestion={selectSuggestion}
           onFocusSuggestion={focusSuggestion}
           onHoverSuggestion={setHoveredChangeId}

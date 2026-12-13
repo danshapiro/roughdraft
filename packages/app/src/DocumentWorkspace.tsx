@@ -1,3 +1,4 @@
+import { useDocsShortcuts, isSaveShortcut } from "./docs-shortcuts";
 import {
   AlertTriangle,
   Check,
@@ -305,6 +306,9 @@ export function DocumentWorkspace({
 }: DocumentWorkspaceProps) {
   const [documentInteractionMode, setDocumentInteractionMode] =
     useState<DocumentInteractionMode>("suggesting");
+  useDocsShortcuts({
+    mode: documentPage ? setDocumentInteractionMode : undefined,
+  });
   const [saveState, setSaveState] = useState<DocumentSaveState>("saved");
   const [fileCopyMenuOpen, setFileCopyMenuOpen] = useState(false);
   const [copiedFileAction, setCopiedFileAction] =
@@ -347,12 +351,7 @@ export function DocumentWorkspace({
     if (!documentPage) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      const isSaveShortcut =
-        event.key.toLowerCase() === "s" &&
-        (event.metaKey || event.ctrlKey) &&
-        !event.altKey;
-
-      if (!isSaveShortcut) return;
+      if (!isSaveShortcut(event)) return;
 
       event.preventDefault();
       event.stopPropagation();
