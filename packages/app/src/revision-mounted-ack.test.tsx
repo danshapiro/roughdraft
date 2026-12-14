@@ -347,7 +347,9 @@ test("a peer edit above a newly clicked caret leaves typing in the clicked passa
     new RevisionUiDraftStore(),
     before,
   );
-  const clicked = live.view.dom.querySelector("p:nth-child(2)")?.firstChild;
+  const clicked = Array.from(live.view.dom.children).find(
+    (block) => block.textContent === "Second paragraph.",
+  )?.firstChild;
   if (!clicked) throw new Error("Missing the second paragraph");
   await act(async () => {
     live.view.focus();
