@@ -34,6 +34,7 @@ import {
 import { SUGGESTED_PARAGRAPH_SENTINEL } from "./editor-extensions";
 import { cn } from "./lib/utils";
 import type { DraftSuggestionState } from "./PageCard";
+import type { ReferenceChange } from "./revision-reference";
 import { reviewShortcutKeys, reviewShortcutLabel } from "./review-decisions";
 
 const SUGGESTION_QUOTE_PREVIEW_LIMIT = 140;
@@ -114,7 +115,7 @@ interface DocumentReviewRailProps {
   autosaveComments?: boolean;
   onReplyComment: (commentId: string) => void;
   onSelectComment: (commentId: string) => void;
-  onFocusComment: (commentId: string, moveSelection?: boolean) => void;
+  onFocusComment: (commentId: string) => void;
   onExitComment: () => void;
   onHoverComment: (commentId: string | null) => void;
   onAcceptSuggestion: (changeId: string) => void;
@@ -131,6 +132,7 @@ interface DocumentReviewRailProps {
   onApplyDraftSuggestion?: () => void;
   onCancelDraftSuggestion?: () => void;
   editor?: Editor | null;
+  referenceChanges?: readonly ReferenceChange[];
   reviewControls?: {
     canDecide: boolean;
     disabled: boolean;
@@ -301,6 +303,7 @@ export function DocumentReviewRail({
   onApplyDraftSuggestion,
   onCancelDraftSuggestion,
   editor = null,
+  referenceChanges = [],
   reviewControls,
 }: DocumentReviewRailProps) {
   const draftTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -355,10 +358,30 @@ export function DocumentReviewRail({
     [commentGroups, comments, suggestionCommentIds],
   );
 
+  const navigationThreads = useMemo(
+    () => [
+      ...visibleCommentThreads,
+      ...suggestions
+        .filter((suggestion) =>
+          suggestion.commentIds.some((id) => comments.has(id)),
+        )
+        .map(({ changeId, commentIds }) => ({
+          rootCommentId: changeId,
+          commentIds: [changeId, ...commentIds],
+        })),
+    ],
+    [visibleCommentThreads, suggestions, comments],
+  );
+
   useCommentNavigation(
-    reviewControls?.disabled ? null : editor,
-    visibleCommentThreads,
-    onFocusComment,
+    editor,
+    navigationThreads,
+    referenceChanges,
+    (id) => {
+      if (suggestions.some((suggestion) => suggestion.changeId === id))
+        onSelectSuggestion(id);
+      else onSelectComment(id);
+    },
     onExitComment,
   );
 

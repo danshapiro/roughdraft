@@ -6,6 +6,8 @@ import { Textarea } from "./components/ui/textarea";
 interface MobileCommentDialogProps {
   id: string;
   value: string;
+  closing: boolean;
+  onClosed: () => void;
   onFocus: () => void;
   onChange: (value: string) => void;
   onSave: () => void;
@@ -15,13 +17,14 @@ interface MobileCommentDialogProps {
 export function MobileCommentDialog({
   id,
   value,
+  closing,
+  onClosed,
   onFocus,
   onChange,
   onSave,
   onCancel,
 }: MobileCommentDialogProps) {
   const input = useRef<HTMLTextAreaElement>(null);
-  const [saving, setSaving] = useState(false);
   const [viewport, setViewport] = useState({
     top: 0,
     height: window.innerHeight,
@@ -43,20 +46,18 @@ export function MobileCommentDialog({
   }, []);
 
   function save() {
-    if (!value.trim() || saving) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) onSave();
-    else setSaving(true);
+    if (!closing && value.trim()) onSave();
   }
 
   return (
     <Dialog
-      open={!saving}
+      open={!closing}
       disablePointerDismissal
       onOpenChange={(open) => {
-        if (!open && !saving) onCancel();
+        if (!open && !closing) onCancel();
       }}
       onOpenChangeComplete={(open) => {
-        if (!open && saving) onSave();
+        if (!open && closing) onClosed();
       }}
     >
       <DialogContent

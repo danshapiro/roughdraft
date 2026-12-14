@@ -184,6 +184,30 @@ test.describe("CriticMarkup review flows", () => {
       viewport: { width: 360, height: 760 },
     });
 
+    test("Save publishes a phone comment before an immediate reload", async ({
+      page,
+    }) => {
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      const file = writeProjectFile(
+        projectDir,
+        "phone.md",
+        "My phone comment.\n",
+      );
+      await openMarkdownFile(page, file);
+      await selectRichText(page, "phone");
+      await page.getByTestId("selection-menu-action-comment").tap();
+      const { editor, id } = await activeCommentDraft(page);
+      await expect(editor).toBeFocused();
+      await editor.fill("Keep my feedback.");
+      await page.getByTestId(`comment-rail-${id}-action-save`).tap();
+      await page.reload();
+      await expect
+        .poll(async () =>
+          (await readCurrentReview(page)).reviewComments?.map((c) => c.content),
+        )
+        .toContain("Keep my feedback.");
+    });
+
     test("keeps a long draft and its controls available through keyboard resize and unfolding", async ({
       page,
     }) => {

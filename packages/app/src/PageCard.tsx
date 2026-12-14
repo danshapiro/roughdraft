@@ -330,33 +330,9 @@ function areCommentIdListsEqual(
 }
 
 function highlightTransaction(editor: Editor) {
-  const { view } = editor;
   const transaction = editor.state.tr;
-  const selection = view.dom.ownerDocument.getSelection();
-  if (
-    view.composing ||
-    !view.hasFocus() ||
-    !selection?.anchorNode ||
-    !selection.focusNode ||
-    !view.dom.contains(selection.anchorNode) ||
-    !view.dom.contains(selection.focusNode) ||
-    (selection.anchorNode.nodeType !== Node.TEXT_NODE &&
-      selection.focusNode.nodeType !== Node.TEXT_NODE)
-  )
-    return transaction;
-
-  // A click can update the browser caret before ProseMirror receives its
-  // selectionchange event. Redrawing highlights must retain that newer text
-  // selection, rather than restore the previous editor-state selection.
-  const nativeSelection = TextSelection.between(
-    transaction.doc.resolve(
-      view.posAtDOM(selection.anchorNode, selection.anchorOffset),
-    ),
-    transaction.doc.resolve(
-      view.posAtDOM(selection.focusNode, selection.focusOffset),
-    ),
-  );
-  if (!nativeSelection.eq(transaction.selection))
+  const nativeSelection = currentBrowserTextSelection(editor);
+  if (nativeSelection && !nativeSelection.eq(transaction.selection))
     transaction.setSelection(nativeSelection);
   return transaction;
 }
@@ -442,53 +418,6 @@ function getPreferredCriticChangeId(
   }
 
   return changeIds[0] ?? null;
-}
-
-function findCommentRange(editor: Editor | null, commentId: string) {
-  if (!editor) return null;
-
-  const commentMarkType = editor.state.schema.marks.commentRef;
-  if (!commentMarkType) return null;
-
-  let from: number | null = null;
-  let to: number | null = null;
-  let closed = false;
-
-  editor.state.doc.descendants((node, pos) => {
-    if (closed) return false;
-    if (!node.isText) return;
-
-    const hasCommentId = node.marks.some(
-      (mark) =>
-        mark.type === commentMarkType &&
-        Array.isArray(mark.attrs.commentIds) &&
-        mark.attrs.commentIds.includes(commentId),
-    );
-
-    if (!hasCommentId) {
-      if (from != null && to != null && pos >= to) {
-        closed = true;
-      }
-      return;
-    }
-
-    if (from == null || to == null) {
-      from = pos;
-      to = pos + node.nodeSize;
-      return;
-    }
-
-    if (pos <= to) {
-      to = pos + node.nodeSize;
-      return;
-    }
-
-    closed = true;
-  });
-
-  if (from == null || to == null) return null;
-
-  return { from, to };
 }
 
 function replacementCommentMark(
@@ -3736,40 +3665,22 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     editableReviewRef.current?.onActiveChangeIdChange?.(changeId);
   }, []);
 
-  const focusComment = useCallback(
-    (commentId: string, moveSelection = false) => {
-      const currentEditor = editorRef.current;
-      if (!currentEditor) return;
+  const focusComment = useCallback((commentId: string) => {
+    const currentEditor = editorRef.current;
+    if (!currentEditor) return;
 
-      setSelectedCommentId(commentId);
-      const attached = selectedChangeIdRef.current
-        ? reviewSuggestionsRef.current
-            .find((item) => item.changeId === selectedChangeIdRef.current)
-            ?.commentIds.includes(commentId)
-        : false;
-      if (!attached) setSelectedChangeId(null);
+    setSelectedCommentId(commentId);
+    const attached = selectedChangeIdRef.current
+      ? reviewSuggestionsRef.current
+          .find((item) => item.changeId === selectedChangeIdRef.current)
+          ?.commentIds.includes(commentId)
+      : false;
+    if (!attached) setSelectedChangeId(null);
 
-      // Keyboard navigation moves the caret with the thread. Pointer selection
-      // must leave the existing editor selection and private drafts alone.
-      const range = moveSelection
-        ? findCommentRange(currentEditor, commentId)
-        : null;
-      if (range) {
-        currentEditor.commands.focus(undefined, { scrollIntoView: false });
-        currentEditor.view.dispatch(
-          currentEditor.state.tr.setSelection(
-            TextSelection.create(currentEditor.state.doc, range.from, range.to),
-          ),
-        );
-        return;
-      }
+    if (!findCommentAnchorElement(currentEditor, commentId)) return;
 
-      if (!findCommentAnchorElement(currentEditor, commentId)) return;
-
-      currentEditor.commands.focus(undefined, { scrollIntoView: false });
-    },
-    [],
-  );
+    currentEditor.commands.focus(undefined, { scrollIntoView: false });
+  }, []);
 
   const focusSuggestion = useCallback((changeId: string) => {
     const currentEditor = editorRef.current;
@@ -4133,7 +4044,9 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           onReplySuggestion={replyToSuggestion}
           onExitComment={() => {
             setSelectedCommentId(null);
-            editor?.commands.focus();
+            if (editor?.isEditable) editor.view.focus();
+            else editor?.view.dom.focus();
+            editor?.commands.scrollIntoView();
           }}
           onSelectSuggestion={selectSuggestion}
           onFocusSuggestion={focusSuggestion}
@@ -4153,6 +4066,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           }}
           onApplyDraftSuggestion={applyDraftSuggestion}
           onCancelDraftSuggestion={() => setDraftSuggestion(null)}
+          referenceChanges={editableReview?.referenceChanges}
           editor={editor}
         />
       </div>

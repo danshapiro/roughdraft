@@ -131,9 +131,10 @@ export function CommentEditorList({
     useRevisionUiDrafts();
   const interactive = interactiveProp && !readOnly;
   const textareaRefs = useRef(new Map<string, HTMLTextAreaElement>());
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [localDrafts, setLocalDrafts] = useState<Record<string, string>>({});
   const originalContent = useRef(new Map<string, string>());
   // Keep the same editor mounted if the phone unfolds mid-draft.
+  const [closingDialog, setClosingDialog] = useState(false);
   const [floatingId, setFloatingId] = useState<string | null>(null);
   const [editingCommentIds, setEditingCommentIds] = useState<string[]>([]);
   const [editingFocusCommentId, setEditingFocusCommentId] = useState<
@@ -144,26 +145,25 @@ export function CommentEditorList({
     () => new Map(comments.map((comment) => [comment.id, comment])),
     [comments],
   );
+  // The recovery store is synchronous. Read its current value directly so an
+  // effect from a previous keystroke cannot put old text back in the textarea.
+  const drafts = useMemo(() => {
+    if (!recoveryStore) return localDrafts;
+    const values: Record<string, string> = {};
+    for (const comment of comments) {
+      const draft = recoveryDrafts.comments[comment.id];
+      if (draft && commentDraftMatchesTarget(draft, comment))
+        values[comment.id] = draft.value;
+    }
+    return values;
+  }, [comments, recoveryDrafts, recoveryStore, localDrafts]);
   useEffect(() => {
     if (!recoveryStore) return;
-    const relevant = comments.filter(
-      (comment) =>
-        recoveryDrafts.comments[comment.id] &&
-        commentDraftMatchesTarget(recoveryDrafts.comments[comment.id], comment),
-    );
-    if (!relevant.length) return;
-    setDrafts((current) => {
-      const next = { ...current };
-      for (const comment of relevant)
-        next[comment.id] = recoveryDrafts.comments[comment.id].value;
-      return Object.keys(next).every((id) => next[id] === current[id])
-        ? current
-        : next;
-    });
     setEditingCommentIds((current) => {
       const next = new Set(current);
-      for (const comment of relevant) {
+      for (const comment of comments) {
         const draft = recoveryDrafts.comments[comment.id];
+        if (!draft || !commentDraftMatchesTarget(draft, comment)) continue;
         originalContent.current.set(comment.id, draft.original);
         if (draft.editing) next.add(comment.id);
       }
@@ -206,17 +206,18 @@ export function CommentEditorList({
         .map((comment) => comment.id),
     );
 
-    setDrafts((current) =>
-      Object.fromEntries(
-        Object.entries(current).filter(([commentId]) =>
-          validCommentIds.has(commentId),
+    if (!recoveryStore)
+      setLocalDrafts((current) =>
+        Object.fromEntries(
+          Object.entries(current).filter(([commentId]) =>
+            validCommentIds.has(commentId),
+          ),
         ),
-      ),
-    );
+      );
     setEditingCommentIds((current) =>
       current.filter((commentId) => validCommentIds.has(commentId)),
     );
-  }, [comments, recoveryDrafts]);
+  }, [comments, recoveryDrafts, recoveryStore]);
 
   useEffect(() => {
     if (!interactive) return;
@@ -230,11 +231,6 @@ export function CommentEditorList({
         pendingComment.content,
       );
 
-    setDrafts((current) => ({
-      ...current,
-      [pendingFocusCommentId]:
-        current[pendingFocusCommentId] ?? pendingComment.content,
-    }));
     setEditingCommentIds((current) =>
       current.includes(pendingFocusCommentId)
         ? current
@@ -286,10 +282,6 @@ export function CommentEditorList({
       ...privateFields(comment),
     });
 
-    setDrafts((current) => ({
-      ...current,
-      [commentId]: current[commentId] ?? comment.content,
-    }));
     setEditingCommentIds((current) =>
       current.includes(commentId) ? current : [...current, commentId],
     );
@@ -298,6 +290,14 @@ export function CommentEditorList({
   };
 
   const stopEditingComment = (commentId: string) => {
+    originalContent.current.delete(commentId);
+    if (recoveryStore) recoveryStore.setComment(commentId, null);
+    else
+      setLocalDrafts((current) => {
+        const next = { ...current };
+        delete next[commentId];
+        return next;
+      });
     setEditingCommentIds((current) =>
       current.filter((currentCommentId) => currentCommentId !== commentId),
     );
@@ -308,8 +308,7 @@ export function CommentEditorList({
     if (!comment) return;
 
     const nextContent = (drafts[commentId] ?? comment.content).trim();
-    originalContent.current.delete(commentId);
-    recoveryStore?.setComment(commentId, null);
+    stopEditingComment(commentId);
 
     if (nextContent.length === 0) {
       onDeleteComment(commentId);
@@ -319,27 +318,13 @@ export function CommentEditorList({
     if (nextContent !== comment.content) {
       onUpdateComment(commentId, nextContent);
     }
-
-    setDrafts((current) => {
-      const nextDrafts = { ...current };
-      delete nextDrafts[commentId];
-      return nextDrafts;
-    });
-    stopEditingComment(commentId);
   };
 
   const cancelEditingComment = (commentId: string) => {
     const comment = commentMap.get(commentId);
     if (!comment) return;
     const original = originalContent.current.get(commentId) ?? comment.content;
-    originalContent.current.delete(commentId);
-    recoveryStore?.setComment(commentId, null);
-
-    setDrafts((current) => {
-      const nextDrafts = { ...current };
-      delete nextDrafts[commentId];
-      return nextDrafts;
-    });
+    stopEditingComment(commentId);
 
     if (original.trim().length === 0) {
       onDeleteComment(commentId);
@@ -348,8 +333,6 @@ export function CommentEditorList({
 
     if (autosave && original !== comment.content)
       onUpdateComment(commentId, original);
-
-    stopEditingComment(commentId);
   };
 
   function changeDraft(commentId: string, nextContent: string) {
@@ -362,21 +345,23 @@ export function CommentEditorList({
       editing: true,
       ...privateFields(commentMap.get(commentId)),
     });
-    setDrafts((current) => ({
-      ...current,
-      [commentId]: nextContent,
-    }));
+    if (!recoveryStore)
+      setLocalDrafts((current) => ({
+        ...current,
+        [commentId]: nextContent,
+      }));
     if (autosave) onUpdateComment(commentId, nextContent);
   }
 
   const root = threads[0]?.comment;
   if (
-    interactive &&
     root &&
-    (floatNewComment || floatingId === root.id) &&
-    !root.parentCommentId &&
-    newCommentDraftIds.includes(root.id) &&
-    editingCommentIds.includes(root.id)
+    (closingDialog ||
+      (interactive &&
+        (floatNewComment || floatingId === root.id) &&
+        !root.parentCommentId &&
+        newCommentDraftIds.includes(root.id) &&
+        editingCommentIds.includes(root.id)))
   ) {
     return (
       <MobileCommentDialog
@@ -387,7 +372,13 @@ export function CommentEditorList({
           onAutoFocusComment?.(root.id);
         }}
         onChange={(value) => changeDraft(root.id, value)}
-        onSave={() => submitEditingComment(root.id)}
+        closing={closingDialog}
+        onClosed={() => setClosingDialog(false)}
+        onSave={() => {
+          if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+            setClosingDialog(true);
+          submitEditingComment(root.id);
+        }}
         onCancel={() => cancelEditingComment(root.id)}
       />
     );
@@ -710,7 +701,7 @@ function CommentThreadNode({
     <div
       data-testid={`comment-${variant}-${comment.id}`}
       data-comment-thread-root-id={isRootThread ? comment.id : undefined}
-      tabIndex={interactive && isRootThread ? 0 : undefined}
+      tabIndex={isRootThread ? (interactive ? 0 : -1) : undefined}
       className={cn(
         "relative transition-all duration-200 ease-out focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-300 dark:focus-visible:ring-slate-600",
         variant === "rail" &&

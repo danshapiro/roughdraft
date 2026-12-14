@@ -1,13 +1,24 @@
-import { useState, useEffect } from "react";
+import { TextSelection } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/react";
-import type { CommentThreadRailItem } from "./document-comments";
+import { useEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { createNavigationMatcher } from "./docs-shortcuts";
+import type { CommentThreadRailItem } from "./document-comments";
+import { currentBrowserTextSelection } from "./review-selection";
+import type { ReferenceChange } from "./revision-reference";
+
+type NavigationThread = Pick<
+  CommentThreadRailItem,
+  "rootCommentId" | "commentIds"
+>;
+type Range = { from: number; to: number };
 
 // A thread can span multiple text nodes. Compare document positions, not rail
 // coordinates: two independent comments can start on the same line.
 function commentDestination(
   editor: Editor,
-  threads: CommentThreadRailItem[],
+  threads: NavigationThread[],
+  references: readonly ReferenceChange[],
   current: string | undefined,
   direction: "n" | "p" | "e",
 ) {
@@ -15,44 +26,63 @@ function commentDestination(
   for (const thread of threads)
     for (const id of thread.commentIds) roots.set(id, thread.rootCommentId);
 
-  const positions = new Map<string, { from: number; to: number }>();
+  const positions = new Map<string, Range>();
+  const addRange = (id: string, from: number, to: number) => {
+    const root = roots.get(id);
+    if (!root) return;
+    const previous = positions.get(root);
+    positions.set(root, {
+      from: Math.min(previous?.from ?? from, from),
+      to: Math.max(previous?.to ?? to, to),
+    });
+  };
+  for (const change of references) {
+    if (change.to <= editor.state.doc.content.size)
+      addRange(change.item.changeId, change.from, change.to);
+  }
   editor.state.doc.descendants((node, pos) => {
+    const end = pos + node.nodeSize;
+    if (node.type.name === "criticChangeBlock")
+      addRange(node.attrs.change?.changeId, pos, end);
     for (const mark of node.marks) {
-      if (mark.type.name !== "commentRef") continue;
-      for (const id of mark.attrs.commentIds) {
-        const root = roots.get(id);
-        if (!root) continue;
-        const from = positions.get(root)?.from ?? pos;
-        positions.set(root, { from, to: pos + node.nodeSize });
-      }
+      if (mark.type.name === "criticChange")
+        addRange(mark.attrs.changeId, pos, end);
+      if (mark.type.name === "commentRef")
+        for (const id of mark.attrs.commentIds) addRange(id, pos, end);
     }
   });
-  const ids = [...positions.keys()];
-  for (const { rootCommentId } of threads)
-    if (!positions.has(rootCommentId)) ids.push(rootCommentId);
+  const destinations = threads
+    .map(({ rootCommentId: id }) => ({ id, range: positions.get(id) }))
+    .sort(
+      (left, right) =>
+        (left.range?.from ?? Infinity) - (right.range?.from ?? Infinity),
+    );
   if (current) {
-    const index = ids.indexOf(current);
+    const index = destinations.findIndex(({ id }) => id === current);
     if (index < 0) return;
-    return ids[index + (direction === "n" ? 1 : direction === "p" ? -1 : 0)];
+    return destinations[
+      index + (direction === "n" ? 1 : direction === "p" ? -1 : 0)
+    ];
   }
 
-  const { from, to } = editor.state.selection;
+  const { from, to } =
+    currentBrowserTextSelection(editor) ?? editor.state.selection;
   if (direction === "p")
-    return ids
+    return destinations
       .reverse()
-      .find((id) => (positions.get(id)?.to ?? Infinity) < from);
+      .find(({ range }) => (range?.to ?? Infinity) < from);
   if (direction === "n")
-    return ids.find((id) => (positions.get(id)?.from ?? Infinity) > to);
-  return ids.find((id) => {
-    const range = positions.get(id);
-    return range && range.from <= to && range.to >= from;
-  });
+    return destinations.find(({ range }) => (range?.from ?? Infinity) > to);
+  return destinations.find(
+    ({ range }) => range && range.from <= to && range.to >= from,
+  );
 }
 
 export function useCommentNavigation(
   editor: Editor | null,
-  threads: CommentThreadRailItem[],
-  focus: (id: string, moveSelection: boolean) => void,
+  threads: NavigationThread[],
+  references: readonly ReferenceChange[],
+  select: (id: string) => void,
   exit: () => void,
 ) {
   const [navigation] = useState(createNavigationMatcher);
@@ -109,24 +139,41 @@ export function useCommentNavigation(
       event.preventDefault();
       event.stopPropagation();
       if (!threads.length) return;
-      const id = commentDestination(editor, threads, current, direction);
-      if (!id) return;
-      focus(id, true);
-      // Tiptap focuses its selection on the next frame. Hand keyboard focus
-      // to the expanded card after that and after windowed cards have mounted.
-      requestAnimationFrame(() => {
-        if (editor.isDestroyed) return;
-        const cards = shell.querySelectorAll<HTMLElement>(
-          `[data-comment-thread-root-id="${CSS.escape(id)}"]`,
-        );
-        for (const card of cards) {
-          if (!card.getClientRects().length) continue;
-          card.focus();
-          break;
+      const destination = commentDestination(
+        editor,
+        threads,
+        references,
+        current,
+        direction,
+      );
+      if (!destination) return;
+      const { id, range } = destination;
+      // Mount the selected card before transferring keyboard focus. A deferred
+      // editor focus can otherwise interrupt the next shortcut or reply.
+      flushSync(() => {
+        if (range) {
+          const { doc, tr } = editor.state;
+          editor.view.dispatch(
+            tr.setSelection(
+              TextSelection.between(
+                doc.resolve(range.from),
+                doc.resolve(range.to),
+              ),
+            ),
+          );
         }
+        select(id);
       });
+      const cards = shell.querySelectorAll<HTMLElement>(
+        `[data-comment-thread-root-id="${CSS.escape(id)}"]`,
+      );
+      for (const card of cards) {
+        if (!card.getClientRects().length) continue;
+        card.focus();
+        break;
+      }
     };
     shell.addEventListener("keydown", onKeyDown, true);
     return () => shell.removeEventListener("keydown", onKeyDown, true);
-  }, [editor, threads, focus, exit, navigation]);
+  }, [editor, threads, references, select, exit, navigation]);
 }
