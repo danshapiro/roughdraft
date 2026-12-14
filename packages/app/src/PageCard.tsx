@@ -1,5 +1,5 @@
 import { useDocsShortcuts } from "./docs-shortcuts";
-import { canonicalValue, reviewHistoryProposalIds } from "@roughdraft/rfm";
+import { reviewHistoryProposalIds, sameHistoryEntry } from "@roughdraft/rfm";
 import { Extension, type JSONContent } from "@tiptap/core";
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history";
 import type {
@@ -2404,9 +2404,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             const madeDuringSave =
               newerLocal && options?.localBase && !prior && !change.stale;
             const carriedWithProse =
-              proseChanged &&
-              prior &&
-              canonicalValue(prior) === canonicalValue(change);
+              proseChanged && sameHistoryEntry(prior, change);
             if (
               madeDuringSave ||
               carriedWithProse ||

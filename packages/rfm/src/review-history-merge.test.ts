@@ -39,6 +39,23 @@ const incoming = () =>
 
 describe("History meaning and derived positions", () => {
   it.each([
+    "local",
+    "incoming",
+  ] as const)("retains corrected History positions from the %s side when the wording is unchanged", (side) => {
+    const markdown = "Use New here and New there.\n";
+    const before = draft(markdown, [history(-35)]);
+    const corrected = draft(markdown, [history(-22)]);
+    // A freshly opened page can explicitly serialize the default stale flag.
+    const idle = draft(markdown, [{ ...history(-35), stale: false }]);
+    const result =
+      side === "local"
+        ? mergeReviewDrafts(before, corrected, idle)
+        : mergeReviewDrafts(before, idle, corrected);
+    expect(result.status).toBe("merged");
+    expect(result.draft.reviewed).toEqual(corrected.reviewed);
+  });
+
+  it.each([
     false,
     true,
   ])("merges independent edits above one decision without coordinate conflicts (server=%s)", (server) => {

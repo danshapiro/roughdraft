@@ -23,6 +23,7 @@ import {
   contentSignature,
   normalizedReviewComment,
   reviewDraftSignature,
+  sameHistoryEntry,
   sameReviewDraft,
 } from "./review-values.js";
 import {
@@ -751,6 +752,24 @@ export function mergeReviewDrafts(
         `history:${id}`,
       );
       if (meaning === undefined) continue;
+      // With identical prose these positions already use the same coordinates.
+      // Preserve a one-sided correction instead of publishing the old inverse
+      // back to the page that corrected it.
+      if (
+        entries[0] &&
+        base.markdown === local.markdown &&
+        base.markdown === incoming.markdown
+      ) {
+        const updated = sameHistoryEntry(entries[0], entries[1])
+          ? entries[2]
+          : sameHistoryEntry(entries[0], entries[2])
+            ? entries[1]
+            : undefined;
+        if (updated) {
+          reviewed.push(updated);
+          continue;
+        }
+      }
       // Reuse one known coordinate system, preferably the common origin.
       // Its positions are mapped by the editor after the merged text arrives.
       const origins = [0, 2, 1].flatMap((index) =>
