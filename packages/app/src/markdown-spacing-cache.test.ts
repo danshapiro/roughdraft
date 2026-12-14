@@ -25,6 +25,8 @@ import { RevisionSource } from "./revision-source";
 
 afterEach(() => vi.restoreAllMocks());
 
+// This exercises several full-document edits under coverage. The lexer byte
+// counts below measure cache reuse independently of runner speed.
 test("repeating the real large-editor serialization and clean projection avoids lexing the unchanged document again", () => {
   const fixture = readFileSync(
     resolve(process.cwd(), "../../docs/spec/fixtures/editing-review.md"),
@@ -195,7 +197,7 @@ test("repeating the real large-editor serialization and clean projection avoids 
   expect(changedMetadata.markdown).toContain("// Newly changed code.");
   expect(changedMetadata.clean).toContain("title: Changed global metadata");
   expect(changedMetadata.clean).toContain("// Newly changed code.");
-});
+}, 30_000);
 
 test("normalization reuses only exact source, preserving CRLF and literal code", () => {
   const tail = `${"Preserved cache fixture text. ".repeat(60)}\n`;
