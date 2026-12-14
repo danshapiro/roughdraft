@@ -2,6 +2,8 @@ import type {
   Mark as ProseMirrorMark,
   Node as ProseMirrorNode,
 } from "@tiptap/pm/model";
+import { TextSelection } from "@tiptap/pm/state";
+import type { Editor } from "@tiptap/react";
 import { readCriticBlockChange } from "./editor-extensions";
 import type { ReferenceChange } from "./revision-reference";
 
@@ -148,5 +150,32 @@ export function collectSelectedReviewChangeIds({
     (left, right) =>
       (order.get(left) ?? Number.MAX_SAFE_INTEGER) -
       (order.get(right) ?? Number.MAX_SAFE_INTEGER),
+  );
+}
+
+export function currentBrowserTextSelection(editor: Editor) {
+  const { view } = editor;
+  const selection = view.dom.ownerDocument.getSelection();
+  if (
+    view.composing ||
+    !view.hasFocus() ||
+    !selection?.anchorNode ||
+    !selection.focusNode ||
+    !view.dom.contains(selection.anchorNode) ||
+    !view.dom.contains(selection.focusNode) ||
+    (selection.anchorNode.nodeType !== Node.TEXT_NODE &&
+      selection.focusNode.nodeType !== Node.TEXT_NODE)
+  )
+    return null;
+
+  // A click or navigation key can move the caret before ProseMirror receives
+  // selectionchange. Highlights and shortcuts should follow the visible caret.
+  return TextSelection.between(
+    editor.state.doc.resolve(
+      view.posAtDOM(selection.anchorNode, selection.anchorOffset),
+    ),
+    editor.state.doc.resolve(
+      view.posAtDOM(selection.focusNode, selection.focusOffset),
+    ),
   );
 }

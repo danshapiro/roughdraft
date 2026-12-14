@@ -7,9 +7,15 @@ import {
   undoDepth,
 } from "@tiptap/pm/history";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
-import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
+import {
+  type EditorState,
+  Plugin,
+  PluginKey,
+  type Transaction,
+} from "@tiptap/pm/state";
 import { DecorationSet } from "@tiptap/pm/view";
 import type { Editor } from "@tiptap/react";
+import { changedPasteTarget, pasteAtSelection } from "./editor-paste";
 import {
   Check,
   ClipboardPaste,
@@ -71,7 +77,7 @@ import {
   readCriticBlockChange,
 } from "./editor-extensions";
 import { cn } from "./lib/utils";
-import { splitYamlDocumentMetadata, toHtml } from "./markdown";
+import { splitYamlDocumentMetadata } from "./markdown";
 import {
   type DocumentInteractionMode,
   RichTextEditorSurface,
@@ -605,7 +611,11 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const [blocked, setBlocked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [manualPaste, setManualPaste] = useState<string | null>(null);
+  const [manualPaste, setManualPaste] = useState<{
+    text: string;
+    target: EditorState;
+    error?: string;
+  } | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const {
     containerRef: toolbarContainerRef,
@@ -1713,41 +1723,20 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const canPasteMarkdown =
     formatted && !previewing && interaction !== "viewing";
   const pasteDisabled = decisionsDisabled || !editor;
-  function insertMarkdown(text: string) {
-    if (
-      !text ||
-      pasteDisabled ||
-      !editor ||
-      editor.isDestroyed ||
-      !editor.isEditable
-    )
-      return;
-    // Route formatted input through the editor's normal paste handling so
-    // Suggest mode, comment anchors and pending changes are respected.
-    editor.view.focus();
-    editor.view.pasteHTML(toHtml(text, editableMarkdownOptions));
-  }
-
   async function pasteMarkdown() {
-    if (pasteDisabled || !editor) return;
+    if (pasteDisabled || !editor || !editor.isEditable) return;
     setMoreOpen(false);
-    const { doc, selection } = editor.state;
+    setActionError("");
+    const target = editor.state;
     let text: string;
     try {
       text = await navigator.clipboard.readText();
     } catch {
-      // HTTP and browsers without clipboard permission still support manual paste.
-      setManualPaste("");
+      if (!editor.isDestroyed) setManualPaste({ text: "", target });
       return;
     }
-    if (editor.isDestroyed) return;
-    if (editor.state.doc !== doc || !selection.eq(editor.state.selection)) {
-      setActionError(
-        "The document or selection changed. Choose where to paste and try again.",
-      );
-      return;
-    }
-    insertMarkdown(text);
+    if (!pasteAtSelection(editor, target, text, editableMarkdownOptions))
+      setActionError(changedPasteTarget);
   }
 
   useEffect(() => {
@@ -2814,19 +2803,48 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
               aria-label="Markdown"
               className="max-h-[40dvh] text-base md:text-base"
               data-testid="paste-markdown-text"
-              value={manualPaste ?? ""}
-              onChange={(event) => setManualPaste(event.target.value)}
+              value={manualPaste?.text ?? ""}
+              onChange={(event) => {
+                if (manualPaste)
+                  setManualPaste({ ...manualPaste, text: event.target.value });
+              }}
             />
+            {manualPaste?.error && (
+              <p
+                data-testid="paste-markdown-error"
+                role="alert"
+                className="text-destructive"
+              >
+                {manualPaste.error}
+              </p>
+            )}
             <DialogFooter>
               <Button variant="outline" onClick={() => setManualPaste(null)}>
                 Cancel
               </Button>
               <Button
                 data-testid="paste-markdown-apply"
-                disabled={!manualPaste || pasteDisabled}
+                disabled={
+                  !manualPaste?.text ||
+                  pasteDisabled ||
+                  Boolean(manualPaste.error)
+                }
                 onClick={() => {
-                  setManualPaste(null);
-                  if (manualPaste) insertMarkdown(manualPaste);
+                  if (!editor || !manualPaste) return;
+                  if (
+                    pasteAtSelection(
+                      editor,
+                      manualPaste.target,
+                      manualPaste.text,
+                      editableMarkdownOptions,
+                    )
+                  )
+                    setManualPaste(null);
+                  else
+                    setManualPaste({
+                      ...manualPaste,
+                      error: changedPasteTarget,
+                    });
                 }}
               >
                 Insert

@@ -36,13 +36,15 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "./components/ui/tooltip";
-import { toHtml } from "./markdown";
+import { currentBrowserTextSelection } from "./review-selection";
+import { changedPasteTarget, pasteAtSelection } from "./editor-paste";
 import type { StorageBackend } from "./storage";
 
 interface EditorContextMenuProps {
   editor: Editor | null;
   backend: StorageBackend;
   resolveLinkUrl?: (path: string) => string | null;
+  pasteEnabled?: boolean;
   pendingChangeIds?: ReadonlySet<string>;
   getSelectedChangeIds?: (editor: Editor) => string[];
   onAcceptChanges?: (changeIds: string[]) => void;
@@ -146,8 +148,9 @@ function findActiveLinkAnchor(
   }
 
   const { from, to } = editor.state.selection;
-  const startDom = editor.view.domAtPos(from);
-  const endDom = editor.view.domAtPos(to);
+  // At the boundary of a fully selected link, look inside the selection.
+  const startDom = editor.view.domAtPos(from, from === to ? 0 : 1);
+  const endDom = editor.view.domAtPos(to, from === to ? 0 : -1);
   candidates.push(
     getElementFromDomNode(startDom.node),
     getElementFromDomNode(endDom.node),
@@ -214,6 +217,7 @@ export function EditorContextMenu({
   backend,
   resolveLinkUrl,
   pendingChangeIds,
+  pasteEnabled = true,
   getSelectedChangeIds,
   onAcceptChanges,
   onRejectChanges,
@@ -223,6 +227,7 @@ export function EditorContextMenu({
   onSuggestInsertion,
   children,
 }: EditorContextMenuProps) {
+  const [pasteError, setPasteError] = useState("");
   const [position, setPosition] = useState<MenuPosition | null>(null);
   const [selectionActionPosition, setSelectionActionPosition] =
     useState<SelectionActionPosition | null>(null);
@@ -419,16 +424,12 @@ export function EditorContextMenu({
     (anchor: HTMLAnchorElement, focusInput = false) => {
       if (!editor) return;
 
-      const firstChild = anchor.firstChild;
-      if (firstChild) {
-        try {
-          const position = editor.view.posAtDOM(firstChild, 0);
-          editor.commands.setTextSelection(
-            anchor.textContent ? position + 1 : position,
-          );
-        } catch {
-          // Fall back to the current editor selection if the DOM mapping changed.
-        }
+      try {
+        const from = editor.view.posAtDOM(anchor, 0);
+        const to = editor.view.posAtDOM(anchor, anchor.childNodes.length);
+        editor.commands.setTextSelection({ from, to });
+      } catch {
+        // Fall back to the current editor selection if the DOM mapping changed.
       }
 
       const rect = anchor.getBoundingClientRect();
@@ -470,22 +471,10 @@ export function EditorContextMenu({
       // An arrow key can collapse the browser selection before ProseMirror
       // has processed selectionchange. Insert at that caret, never over the
       // text that was selected a moment ago.
-      const selection = window.getSelection();
-      if (
-        focusExisting &&
-        selection?.isCollapsed &&
-        selection.anchorNode &&
-        editor.view.dom.contains(selection.anchorNode)
-      ) {
-        const pos = editor.view.posAtDOM(
-          selection.anchorNode,
-          selection.anchorOffset,
-        );
-        if (
-          pos >= 0 &&
-          (!editor.state.selection.empty || editor.state.selection.from !== pos)
-        )
-          editor.commands.setTextSelection(pos);
+      if (focusExisting) {
+        const selection = currentBrowserTextSelection(editor);
+        if (selection && !selection.eq(editor.state.selection))
+          editor.view.dispatch(editor.state.tr.setSelection(selection));
       }
       const anchor = findActiveLinkAnchor(editor, containerRef.current);
 
@@ -697,40 +686,27 @@ export function EditorContextMenu({
     });
   }, [linkPopoverState?.focusInput]);
 
-  const handlePasteText = useCallback(async () => {
-    if (!editor) return;
-
+  const paste = async (markdown: boolean) => {
+    if (!editor?.isEditable || !pasteEnabled) return;
+    const target = editor.state;
+    setPasteError("");
+    close();
     try {
       const text = await navigator.clipboard.readText();
-      if (text) {
-        editor.chain().focus().insertContent(text).run();
-      }
-    } finally {
-      close();
+      const options = markdown
+        ? {
+            resolveFileUrl: (path: string) => backend.resolveFileUrl(path),
+            resolveLinkUrl,
+          }
+        : undefined;
+      if (!pasteAtSelection(editor, target, text, options))
+        setPasteError(changedPasteTarget);
+    } catch {
+      setPasteError(
+        "Clipboard access is unavailable. Use your browser’s Paste command.",
+      );
     }
-  }, [close, editor]);
-
-  const handlePasteMarkdown = useCallback(async () => {
-    if (!editor) return;
-
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        editor
-          .chain()
-          .focus()
-          .insertContent(
-            toHtml(text, {
-              resolveFileUrl: (path) => backend.resolveFileUrl(path),
-              resolveLinkUrl,
-            }),
-          )
-          .run();
-      }
-    } finally {
-      close();
-    }
-  }, [backend, close, editor, resolveLinkUrl]);
+  };
 
   return (
     <div
@@ -785,6 +761,11 @@ export function EditorContextMenu({
       }}
     >
       {children}
+      {pasteError && (
+        <p role="alert" className="text-destructive">
+          {pasteError}
+        </p>
+      )}
       {renderedSelectionMenu
         ? createPortal(
             <div
@@ -1141,7 +1122,8 @@ export function EditorContextMenu({
                 type="button"
                 data-testid="editor-context-menu-action-paste"
                 className="block w-full rounded-xl px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-300 transition hover:bg-slate-50 dark:hover:bg-slate-700"
-                onClick={() => void handlePasteText()}
+                disabled={!pasteEnabled || !editor?.isEditable}
+                onClick={() => void paste(false)}
               >
                 Paste
               </button>
@@ -1149,7 +1131,8 @@ export function EditorContextMenu({
                 type="button"
                 data-testid="editor-context-menu-action-paste-markdown"
                 className="block w-full rounded-xl px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-300 transition hover:bg-slate-50 dark:hover:bg-slate-700"
-                onClick={() => void handlePasteMarkdown()}
+                disabled={!pasteEnabled || !editor?.isEditable}
+                onClick={() => void paste(true)}
               >
                 Paste Markdown
               </button>

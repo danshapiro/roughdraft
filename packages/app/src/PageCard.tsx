@@ -59,6 +59,7 @@ import {
   getRootThreadIdForCommentId,
   parseCommentIds,
 } from "./document-comments";
+import { withoutClipboardReview } from "./editor-paste";
 import { EditorContextMenu } from "./EditorContextMenu";
 import {
   commentHighlightPluginKey,
@@ -82,6 +83,7 @@ import {
 } from "./review-decisions";
 import {
   collectSelectedReviewChangeIds,
+  currentBrowserTextSelection,
   findChangeIdFromElement,
 } from "./review-selection";
 import {
@@ -1308,6 +1310,15 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       shouldRerenderOnTransaction: false,
       editorProps: {
         handleDOMEvents: {
+          paste: (view) => {
+            const current = editorRef.current;
+            if (current?.isEditable) {
+              const selection = currentBrowserTextSelection(current);
+              if (selection && !selection.eq(view.state.selection))
+                view.dispatch(view.state.tr.setSelection(selection));
+            }
+            return false;
+          },
           compositionstart: (view) => {
             const previous = compositionSessionRef.current;
             if (previous && view.composing) return false;
@@ -1340,6 +1351,8 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           void insertFiles(files);
           return true;
         },
+        transformPasted: (slice, view) =>
+          view.dragging?.move ? slice : withoutClipboardReview(slice),
         handlePaste: (view, event, slice) => {
           const files = Array.from(event.clipboardData?.files ?? []);
           if (files.length > 0) {
@@ -4011,6 +4024,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
                 editor={isControlled ? null : editor}
                 backend={backend}
                 resolveLinkUrl={resolveLinkUrl}
+                pasteEnabled={canDecideFromMenu}
                 pendingChangeIds={pendingChangeIds}
                 getSelectedChangeIds={getSelectedChangeIds}
                 onAcceptChanges={
