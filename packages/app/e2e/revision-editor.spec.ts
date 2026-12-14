@@ -927,6 +927,80 @@ test.describe("the single revision editor", () => {
     });
   }
 
+  for (const scenario of [
+    {
+      name: "retains an independent paragraph edit when rejecting the preceding insertion",
+      original: "Start.\n\nEnd.\n",
+      proposed: "Start.\n\nProposed paragraph.\n\nEnd.\n",
+      from: "End.",
+      to: "Finish.",
+      expected: "Start.\n\nFinish.\n",
+    },
+    {
+      name: "keeps the rewritten preceding paragraph through bulk Revert and Undo",
+      original: "Start.\n\nEnd.\n",
+      proposed: "Start.\n\nProposed paragraph.\n\nEnd.\n",
+      from: "Start.",
+      to: "Begin.",
+      expected: "Begin.\n\nEnd.\n",
+      bulk: true,
+    },
+    {
+      name: "keeps a reworded insertion pending when it repeats the next word",
+      original: "They had enough.\n",
+      proposed: "They almost had enough.\n",
+      from: "almost",
+      to: "had",
+      expected: "They had enough.\n",
+    },
+  ]) {
+    test(scenario.name, async ({ page, request }) => {
+      const beforePath = writeProjectFile(
+        project,
+        "before.md",
+        scenario.original,
+      );
+      const afterPath = writeProjectFile(
+        project,
+        "after.md",
+        scenario.proposed,
+      );
+      await openReview(
+        page,
+        request,
+        { beforePath, afterPath },
+        { autosave: afterPath },
+      );
+      await expect(page.getByTestId("revision-pending")).toHaveText("1");
+      await selectMode(page, "edit");
+      await selectRichText(page, scenario.from);
+      await page.keyboard.insertText(scenario.to);
+      await expect
+        .poll(() => contents(afterPath))
+        .toBe(scenario.proposed.replace(scenario.from, scenario.to));
+      await page.reload();
+      await expect(page.getByTestId(revert)).toHaveCount(1);
+      const action = scenario.bulk ? "revision-reject-all" : revert;
+      await page.getByTestId(action).click();
+      await expect.poll(() => contents(afterPath)).toBe(scenario.expected);
+      await expect(page.getByTestId("revision-pending")).toBeEmpty();
+      if (scenario.bulk) {
+        await page.getByTestId("revision-undo").click();
+        await expect
+          .poll(() => contents(afterPath))
+          .toBe(scenario.proposed.replace(scenario.from, scenario.to));
+        await expect(page.getByTestId("revision-pending")).toHaveText("1");
+        await page.getByTestId("revision-redo").click();
+        await expect.poll(() => contents(afterPath)).toBe(scenario.expected);
+      }
+      logE2eEvent("comparison.edited-passage-decided", {
+        scenario: scenario.name,
+        remainingPending: 0,
+        diskMatched: true,
+      });
+    });
+  }
+
   test("Send feedback does not initiate a pending autosave", async ({
     page,
     request,

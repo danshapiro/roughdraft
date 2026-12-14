@@ -2507,7 +2507,7 @@ export function editorStateToCriticMarkdown(
   }
   const encodedCodeComments = encodeCommentedCode(fragment);
   const encodedYamlChanges = encodeYamlProposalText(fragment);
-  const service = createTurndownService();
+  const service = createTurndownService({ preserveImageSources: true });
   const escapeMarkdownText = service.escape.bind(service);
   // Review wrappers are introduced by the annotation rules after text escapes.
   // A user typing the same punctuation in the document is writing literal text.

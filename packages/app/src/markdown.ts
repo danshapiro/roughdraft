@@ -471,7 +471,7 @@ export function createMarkedRenderer(options?: MarkdownOptions) {
     const renderedHref = renderedMarkdownImageUrl(rawHref, options);
     const alt = text || "";
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
-    const markdownSrcAttr = ` data-markdown-src="${escapeHtml(rawHref)}"`;
+    const markdownSrcAttr = ` data-markdown-src="${escapeHtml(source)}"`;
 
     return `<img src="${escapeHtml(renderedHref)}" alt="${escapeHtml(alt)}"${titleAttr}${markdownSrcAttr}>`;
   };
@@ -498,7 +498,9 @@ export function createMarkedRenderer(options?: MarkdownOptions) {
   return renderer;
 }
 
-export function createTurndownService(): TurndownService {
+export function createTurndownService(options?: {
+  preserveImageSources?: boolean;
+}): TurndownService {
   const service = new TurndownService({
     headingStyle: "atx",
     codeBlockStyle: "fenced",
@@ -611,9 +613,10 @@ export function createTurndownService(): TurndownService {
         element.getAttribute("data-markdown-src") ||
         element.getAttribute("src") ||
         "";
-      const normalizedSrc = isExternalUrl(src)
-        ? src
-        : normalizeMarkdownPath(src);
+      const normalizedSrc =
+        options?.preserveImageSources || isExternalUrl(src)
+          ? src
+          : normalizeMarkdownPath(src);
       const alt = element.getAttribute("alt") || "";
       const title = element.getAttribute("title");
       const titleMarkdown = title

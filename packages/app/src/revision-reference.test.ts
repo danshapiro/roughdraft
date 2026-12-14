@@ -1,4 +1,4 @@
-import { getSchema } from "@tiptap/core";
+import { Extension, getSchema } from "@tiptap/core";
 import { EditorState, type Transaction } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import { describe, expect, it } from "vitest";
@@ -12,7 +12,18 @@ import {
   revisedPendingIds,
 } from "./revision-reference";
 
-const schema = getSchema(createEditorExtensions(""));
+const schema = getSchema([
+  ...createEditorExtensions(""),
+  Extension.create({
+    name: "savedReviewDecisions",
+    addGlobalAttributes: () => [
+      {
+        types: ["doc"],
+        attributes: { kept: { default: [], rendered: false } },
+      },
+    ],
+  }),
+]);
 const doc = (markdown: string) =>
   schema.nodeFromJSON(criticMarkdownToEditorState(markdown).doc);
 const state = (markdown: string) => EditorState.create({ doc: doc(markdown) });
@@ -280,6 +291,36 @@ describe("direct edits near pending comparison passages", () => {
       .filter(({ item }) => pending.has(item.changeId))
       .map(({ item }) => [item.oldText, item.newText]);
   }
+
+  it("respects a saved decision from a comparison that combined the proposal with its neighbor", () => {
+    const fixed = doc("Start.\n\nEnd.");
+    const original = doc("Start.\n\nProposed paragraph.\n\nEnd.");
+    const current = state("Start.\n\nProposed paragraph.\n\nFinish.");
+    const [legacy] = referenceChanges(fixed, current.doc);
+    const kept = current.tr.setDocAttribute("kept", [legacy.item.changeId]).doc;
+    const changes = createReferenceComparison(fixed, "new", original)(kept);
+    expect(changes.map((change) => change.item.changeId)).toEqual([
+      legacy.item.changeId,
+    ]);
+  });
+
+  it.each([
+    "new",
+    "old",
+  ] as const)("marks the revised proposal when its word now matches its neighbor on the %s side", (base) => {
+    const fixed = doc("They had enough.");
+    const proposed = doc("They almost had enough.");
+    const current = state("They had had enough.");
+    const [insertion] = createReferenceComparison(
+      fixed,
+      base,
+      proposed,
+    )(current.doc);
+    expect(insertion.from).toBe(6);
+    expect(revertReferenceChange(current, insertion)?.doc.textContent).toBe(
+      fixed.textContent,
+    );
+  });
 
   it("keeps the proposed deletion pending when the preceding space goes with the replacement", () => {
     const current = state("Start blue end.");

@@ -355,7 +355,7 @@ export function diffRenderedComparison(
 }
 
 /** Keep reusable comparisons local to one reference editor. */
-export function createRenderedComparisonObserver() {
+export function createRenderedComparisonObserver(originalBase?: JSONContent[]) {
   const matcher = createMatcher(true);
   const subtrees: SubtreeCache = new WeakMap();
   const runs: RunCache = new WeakMap();
@@ -406,12 +406,16 @@ export function createRenderedComparisonObserver() {
     };
     return parts;
   };
+  let fixedIndices: number[] | undefined;
   const observe = (
     before: JSONContent[],
     after: JSONContent[],
     observe: DifferenceObserver,
     referenceOnLeft: boolean,
   ) => {
+    let originalIndices: number[] | undefined;
+    const fixed = referenceOnLeft ? before : after;
+    const edited = referenceOnLeft ? after : before;
     compareRendered(
       before,
       after,
@@ -421,6 +425,27 @@ export function createRenderedComparisonObserver() {
       subtrees,
       runs,
       (left, right) => topLevelAlignment(left, right, referenceOnLeft),
+      originalBase
+        ? (left, right) => {
+            fixedIndices ??= pairedBlockIndices(
+              fixed,
+              originalBase,
+              key,
+              false,
+            );
+            originalIndices ??= pairedBlockIndices(
+              originalBase,
+              edited,
+              key,
+              true,
+            );
+            const original = originalIndices[referenceOnLeft ? right : left];
+            return (
+              original !== undefined &&
+              fixedIndices[original] === (referenceOnLeft ? left : right)
+            );
+          }
+        : undefined,
     );
   };
   return {
@@ -446,6 +471,43 @@ function alignment(
     return id;
   };
   return diffArrays(before.map(tokenId), after.map(tokenId));
+}
+
+/** Match unchanged blocks first. Between two such anchors, a one-for-one
+ * rewrite retains the block in its place even if every word was replaced. */
+function pairedBlockIndices(
+  before: JSONContent[],
+  after: JSONContent[],
+  key: (node: JSONContent) => string,
+  includeRewrites: boolean,
+): number[] {
+  const pairs: number[] = [];
+  const parts = alignment(before, after, key);
+  let oldIndex = 0,
+    newIndex = 0;
+  for (let i = 0; i < parts.length; ) {
+    const oldStart = oldIndex,
+      newStart = newIndex;
+    const changed = parts[i].added || parts[i].removed;
+    if (changed) {
+      while (i < parts.length && (parts[i].added || parts[i].removed)) {
+        const part = parts[i++];
+        if (part.added) newIndex += part.count;
+        else oldIndex += part.count;
+      }
+      if (!includeRewrites || oldIndex - oldStart !== newIndex - newStart)
+        continue;
+    } else {
+      const { count } = parts[i++];
+      oldIndex += count;
+      newIndex += count;
+    }
+    for (let offset = 0; offset < oldIndex - oldStart; offset++) {
+      if (before[oldStart + offset].type === after[newStart + offset].type)
+        pairs[newStart + offset] = oldStart + offset;
+    }
+  }
+  return pairs;
 }
 
 type SubtreeCache = WeakMap<
@@ -646,6 +708,7 @@ function compareRendered(
     before: JSONContent[],
     after: JSONContent[],
   ) => ReturnType<typeof alignment>,
+  sameOriginalBlock?: (left: number, right: number) => boolean,
 ): RenderedComparisonDifference {
   const oldSummary: string[] = [];
   const newSummary: string[] = [];
@@ -709,14 +772,17 @@ function compareRendered(
     previous: JSONContent[],
     next: JSONContent[],
     positional: boolean,
+    paired?: (left: number, right: number) => boolean,
   ): Array<[number, number]> => {
     if (!previous.length || !next.length) return [];
     // Exact unchanged nodes are already anchors. Among the remaining nodes,
     // retain the strongest ordered matches even when a sibling was inserted.
     const width = next.length + 1;
     const scores = new Float64Array((previous.length + 1) * width);
-    const matchScores = previous.map((left) =>
-      next.map((right) => mergeScore(left, right, positional)),
+    const matchScores = previous.map((left, oldIndex) =>
+      next.map((right, newIndex) =>
+        paired?.(oldIndex, newIndex) ? 2 : mergeScore(left, right, positional),
+      ),
     );
     for (let oldIndex = 1; oldIndex <= previous.length; oldIndex++) {
       for (let newIndex = 1; newIndex <= next.length; newIndex++) {
@@ -982,14 +1048,24 @@ function compareRendered(
       } else {
         let oldStart = 0;
         let newStart = 0;
+        const oldBlockOffset = oldIndex - oldNodes.length;
+        const newBlockOffset = newIndex - newNodes.length;
         for (const [oldIndex, newIndex] of alignChangedNodes(
           oldNodes,
           newNodes,
           positional,
+          parent === "doc" &&
+            sameOriginalBlock &&
+            (oldNodes.length > 1 || newNodes.length > 1)
+            ? (left, right) =>
+                sameOriginalBlock(oldBlockOffset + left, newBlockOffset + right)
+            : undefined,
         )) {
           if (oldIndex > oldStart || newIndex > newStart)
             replaceRange(oldStart, oldIndex, newStart, newIndex);
-          result.push(mergeAt(oldIndex, newIndex));
+          if (mergeScore(oldNodes[oldIndex], newNodes[newIndex], positional))
+            result.push(mergeAt(oldIndex, newIndex));
+          else replaceRange(oldIndex, oldIndex + 1, newIndex, newIndex + 1);
           oldStart = oldIndex + 1;
           newStart = newIndex + 1;
         }

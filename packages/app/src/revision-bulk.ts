@@ -20,6 +20,7 @@ import {
 import { suggestionPositions } from "./revision-projection";
 import {
   type BaseSide,
+  type FrozenComparison,
   type ReferenceChange,
   referenceChangeIds,
   referenceChanges,
@@ -64,7 +65,7 @@ export function suggestionDetail(doc: Node, id: string) {
 
 function applyBulkDecisions(
   state: EditorState,
-  reference: Node | null,
+  reference: Node | FrozenComparison | null,
   base: BaseSide,
   decision: ReviewDecision,
   record: boolean,
@@ -101,14 +102,16 @@ function applyBulkDecisions(
   );
 
   const source = reviewState(state.doc).sourceMetadata?.markdown;
+  const referenceDoc =
+    reference && ("changes" in reference ? reference.doc : reference);
   const otherSource =
-    reference && reviewState(reference).sourceMetadata?.markdown;
+    referenceDoc && reviewState(referenceDoc).sourceMetadata?.markdown;
   const beforeMetadata = documentMetadata(source ?? "");
   const otherMetadata = documentMetadata(otherSource ?? "");
   const frontmatterInContent = Boolean(
     state.doc.attrs.frontmatterInContent ||
       state.doc.firstChild?.type.name === "yamlFrontmatter" ||
-      reference?.firstChild?.type.name === "yamlFrontmatter",
+      referenceDoc?.firstChild?.type.name === "yamlFrontmatter",
   );
   const metadataPending =
     source !== undefined &&
@@ -320,7 +323,7 @@ function applyBulkDecisions(
 /** Shared semantics for real bulk decisions and detached outcome previews. */
 export function decideReviewChanges(
   state: EditorState,
-  reference: Node | null,
+  reference: Node | FrozenComparison | null,
   base: BaseSide,
   decision: ReviewDecision,
   record: boolean,
@@ -334,7 +337,7 @@ export function decideReviewChanges(
 /** Decide an explicit subset of selected native suggestions and reference diffs atomically. */
 export function decideSelectedReviewChanges(
   state: EditorState,
-  reference: Node | null,
+  reference: Node | FrozenComparison | null,
   base: BaseSide,
   decision: ReviewDecision,
   selectedIds: ReadonlySet<string>,

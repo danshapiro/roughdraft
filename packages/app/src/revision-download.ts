@@ -14,12 +14,12 @@ import {
   sameRevisionMarkup,
 } from "./revision-markdown";
 import { outcomeDocument } from "./revision-outcomes";
-import type { BaseSide } from "./revision-reference";
+import type { BaseSide, FrozenComparison } from "./revision-reference";
 
 /** Use the complete detached outcome, independently of the visible preview. */
 export function acceptedRevisionDownload(
   current: Node,
-  reference: Node | null,
+  reference: Node | FrozenComparison | null,
   base: BaseSide,
 ): string {
   const outcome = outcomeDocument(current, reference, base, "accept");
@@ -32,8 +32,11 @@ export function acceptedRevisionDownload(
       endmatter: metadata?.endmatter,
     },
   );
-  const source = reviewState(base === "old" && reference ? reference : current)
-    .sourceMetadata?.markdown;
+  const referenceDoc =
+    reference && ("changes" in reference ? reference.doc : reference);
+  const source = reviewState(
+    base === "old" && referenceDoc ? referenceDoc : current,
+  ).sourceMetadata?.markdown;
   if (typeof source !== "string") return canonical;
   const parsed = criticMarkdownToEditorState(source, editableMarkdownOptions);
   const clean = cleanRevisionSourceMarkdown(source);

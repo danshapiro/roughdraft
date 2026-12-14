@@ -4,12 +4,12 @@ import type { ReviewDecision } from "./review-decisions";
 import { decideReviewChanges } from "./revision-bulk";
 import { undecidedDocument } from "./revision-history";
 import { projectAcceptedDocument } from "./revision-projection";
-import type { BaseSide } from "./revision-reference";
+import type { BaseSide, FrozenComparison } from "./revision-reference";
 
 /** Detached state never touches the live editor, history or save queue. */
 export function outcomeDocument(
   doc: Node,
-  reference: Node | null,
+  reference: Node | FrozenComparison | null,
   base: BaseSide,
   decision: ReviewDecision,
 ): Node {

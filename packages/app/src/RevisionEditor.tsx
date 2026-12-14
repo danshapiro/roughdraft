@@ -155,8 +155,8 @@ import {
 import { publicRevisionNode } from "./revision-private-comments";
 import { suggestionPositions } from "./revision-projection";
 import {
-  type BaseSide,
   createReferenceComparison,
+  type FrozenComparison,
   revisedPendingIds,
   type ReferenceChange,
   referenceChangeIds,
@@ -258,20 +258,14 @@ function referenceDocument(schema: Editor["schema"], markdown: string) {
 
 function useReference(
   editor: Editor | null,
-  markdown: string | null,
-  baseSide: BaseSide,
+  reference: FrozenComparison | null,
   mode: DocumentInteractionMode,
 ) {
   const modeRef = useRef(mode);
   modeRef.current = mode;
   useEffect(() => {
-    if (!editor || markdown === null) return;
-    const parsed = criticMarkdownToEditorState(
-      markdown,
-      editableMarkdownOptions,
-    );
-    const reference = editor.schema.nodeFromJSON(parsed.doc);
-    const compare = createReferenceComparison(reference, baseSide);
+    if (!editor || !reference) return;
+    const compare = reference.changes;
     let previousDecorations:
       | {
           content: ProseMirrorNode["content"];
@@ -378,7 +372,7 @@ function useReference(
     return () => {
       if (!editor.isDestroyed) editor.unregisterPlugin(referenceKey);
     };
-  }, [editor, markdown, baseSide]);
+  }, [editor, reference]);
 }
 
 function pathLeaf(path: string) {
@@ -890,7 +884,21 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     };
   }, [editor, registerAdapter, uiDraftStore, readDraft]);
 
-  useReference(editor, reference, baseSide, interaction);
+  const originalBase =
+    baseSide === "new" ? initial.afterText : initial.beforeText;
+  const frozenComparison = useMemo(() => {
+    if (!editor || reference === null) return null;
+    const doc = referenceDocument(editor.schema, reference);
+    return {
+      doc,
+      changes: createReferenceComparison(
+        doc,
+        baseSide,
+        referenceDocument(editor.schema, originalBase),
+      ),
+    };
+  }, [editor, reference, baseSide, originalBase]);
+  useReference(editor, frozenComparison, interaction);
 
   useEffect(() => {
     if (!editor) return;
@@ -1185,7 +1193,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       if (changeId === "document-metadata" && reference !== null) {
         const transaction = decideReviewChanges(
           live.state,
-          referenceDocument(live.schema, reference),
+          frozenComparison,
           baseSide,
           keep ? "accept" : "reject",
           true,
@@ -1252,7 +1260,13 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       }
       return true;
     },
-    [baseSide, reference, beginNativeDecision, finishNativeDecision],
+    [
+      baseSide,
+      reference,
+      frozenComparison,
+      beginNativeDecision,
+      finishNativeDecision,
+    ],
   );
 
   const decideAll = useCallback(
@@ -1265,8 +1279,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           [...suggestionPositions(live.state.doc).keys()],
           decision,
         );
-        const other =
-          reference === null ? null : referenceDocument(live.schema, reference);
+        const other = frozenComparison;
         const transaction = decideReviewChanges(
           live.state,
           other,
@@ -1287,7 +1300,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         setActionError(error instanceof Error ? error.message : String(error));
       }
     },
-    [baseSide, reference, beginNativeDecision, finishNativeDecision],
+    [baseSide, frozenComparison, beginNativeDecision, finishNativeDecision],
   );
 
   const decideMany = useCallback(
@@ -1309,8 +1322,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         const spelling = nativeIds.length
           ? beginNativeDecision(nativeIds, decision)
           : null;
-        const other =
-          reference === null ? null : referenceDocument(live.schema, reference);
+        const other = frozenComparison;
         const cachedRefs = referenceKey.getState(live.state) ?? noChanges;
         const transaction = decideSelectedReviewChanges(
           live.state,
@@ -1342,7 +1354,13 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         return false;
       }
     },
-    [baseSide, beginNativeDecision, deciding, finishNativeDecision, reference],
+    [
+      baseSide,
+      beginNativeDecision,
+      deciding,
+      finishNativeDecision,
+      frozenComparison,
+    ],
   );
 
   const renderedChanges = editor
@@ -1398,10 +1416,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const preview = useMemo(() => {
     if (!editorDoc || view === "changes") return null;
     try {
-      const other =
-        reference === null
-          ? null
-          : referenceDocument(editorDoc.type.schema, reference);
+      const other = frozenComparison;
       const doc = outcomeDocument(
         editorDoc,
         other,
@@ -1430,7 +1445,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         error: error instanceof Error ? error.message : String(error),
       };
     }
-  }, [editorDoc, reference, baseSide, view, draft.markdown]);
+  }, [editorDoc, frozenComparison, baseSide, view, draft.markdown]);
   const navigation = useMemo(() => {
     const positions = new Map<string, number>();
     if (metadataPending) positions.set("document-metadata", -1);
@@ -2861,10 +2876,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             const current = ownEditor.current?.state.doc;
             if (!current)
               throw new Error("The document is still loading. Try again.");
-            const other =
-              reference === null
-                ? null
-                : referenceDocument(current.type.schema, reference);
+            const other = frozenComparison;
             downloadRevisionMarkdown(
               acceptedRevisionDownload(current, other, baseSide),
               filename,
