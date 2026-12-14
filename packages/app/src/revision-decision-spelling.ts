@@ -4,6 +4,7 @@ import type { Node } from "@tiptap/pm/model";
 import type { EditorState } from "@tiptap/pm/state";
 import type { CriticComment } from "./critic-markup";
 import { resolveSuggestionsSource } from "./resolve-suggestion";
+import { splitYamlDocumentMetadata } from "./markdown";
 import {
   applySuggestionDecisions,
   type ReviewDecision,
@@ -215,7 +216,7 @@ export class RevisionDecisionSpelling {
       )
         markdown = retained;
     }
-    const resolved = resolveSuggestionsSource(markdown, ids, decision);
+    let resolved = resolveSuggestionsSource(markdown, ids, decision);
     if (resolved === null) return null;
     const before = this.snapshot(
       markdown,
@@ -228,8 +229,23 @@ export class RevisionDecisionSpelling {
     if (
       previousClean !== undefined &&
       this.cleanMatches(previousClean, state.doc, state, before.canonicalClean)
-    )
+    ) {
+      // Review metadata has its own blank separator. When the last entry is
+      // removed, keep the saved file's actual ending, including no newline.
+      const reviewEnding = before.cleanMarkdown.match(/(?:\r?\n)+$/)?.[0];
+      if (
+        previousClean !== before.cleanMarkdown &&
+        reviewEnding &&
+        resolved.endsWith(reviewEnding) &&
+        splitYamlDocumentMetadata(markdown).endmatter &&
+        !splitYamlDocumentMetadata(resolved).endmatter
+      ) {
+        resolved =
+          resolved.slice(0, -reviewEnding.length) +
+          (previousClean.match(/(?:\r?\n)+$/)?.[0] ?? "");
+      }
       before.cleanMarkdown = previousClean;
+    }
     const transaction = state.tr;
     if (!applySuggestionDecisions(transaction, ids, decision)) return null;
     const after = this.snapshot(
