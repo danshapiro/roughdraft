@@ -7,6 +7,10 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
+      // Like the server suite, run against workspace source before the first build.
+      "@roughdraft/rfm": fileURLToPath(
+        new URL("../rfm/src/index.ts", import.meta.url),
+      ),
     },
   },
   test: {
