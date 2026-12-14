@@ -3,6 +3,7 @@ import { expect, type Page, test } from "@playwright/test";
 import {
   createMarkdownProject,
   logE2eEvent,
+  openMarkdownFile,
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
@@ -35,6 +36,41 @@ async function placeAppendCaret(page: Page, text: string) {
   logE2eEvent("typing-dom-stability.append-caret", { collapsed: true });
   return paragraph;
 }
+
+test("the first click keeps typing in the clicked paragraph when selection notification is late", async ({
+  page,
+}) => {
+  const project = createMarkdownProject("first-click-caret");
+  try {
+    const original = "# Title\n\nEdit this paragraph.\n";
+    const target = writeProjectFile(project, "draft.md", original);
+    await openMarkdownFile(page, target, "rich-text");
+    await setRevisionMode(page, "Edit");
+    const paragraph = richTextEditor(page).getByText("Edit this paragraph.");
+    // The native caret moves on mouse down. A busy tab can deliver its
+    // selectionchange notification after the editor has finished focusing.
+    await page.evaluate(() => {
+      const defer = (event: Event) => event.stopImmediatePropagation();
+      document.addEventListener("selectionchange", defer, true);
+      document.addEventListener(
+        "mouseup",
+        () => {
+          document.removeEventListener("selectionchange", defer, true);
+          document.dispatchEvent(new Event("selectionchange"));
+        },
+        { capture: true, once: true },
+      );
+    });
+    await paragraph.click({ delay: 100 });
+    await page.keyboard.press("End");
+    await page.keyboard.type(" More.");
+    await expect
+      .poll(() => fs.readFileSync(target, "utf8"))
+      .toBe("# Title\n\nEdit this paragraph. More.\n");
+  } finally {
+    removeMarkdownProject(project);
+  }
+});
 
 test("typing in an old-file proposal preserves untouched text and image elements @smoke", async ({
   page,

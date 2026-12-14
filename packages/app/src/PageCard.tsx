@@ -331,12 +331,18 @@ function areCommentIdListsEqual(
   return current.every((commentId, index) => commentId === next[index]);
 }
 
-function highlightTransaction(editor: Editor) {
+function selectionTransaction(editor: Editor) {
   const transaction = editor.state.tr;
   const nativeSelection = currentBrowserTextSelection(editor);
   if (nativeSelection && !nativeSelection.eq(transaction.selection))
     transaction.setSelection(nativeSelection);
   return transaction;
+}
+
+function syncBrowserTextSelection(editor: Editor | null) {
+  if (!editor || editor.isDestroyed || !editor.isEditable) return;
+  const transaction = selectionTransaction(editor);
+  if (transaction.selectionSet) editor.view.dispatch(transaction);
 }
 
 function getSelectionCommentIds(editor: Editor | null): string[] {
@@ -1241,13 +1247,18 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       shouldRerenderOnTransaction: false,
       editorProps: {
         handleDOMEvents: {
-          paste: (view) => {
-            const current = editorRef.current;
-            if (current?.isEditable) {
-              const selection = currentBrowserTextSelection(current);
-              if (selection && !selection.eq(view.state.selection))
-                view.dispatch(view.state.tr.setSelection(selection));
+          mousedown: (view, event) => {
+            if (view.editable && !view.hasFocus() && event.button === 0) {
+              const current = editorRef.current;
+              // Let the native click place the caret. ProseMirror's delayed
+              // focus check can otherwise restore the old selection before
+              // the browser delivers selectionchange on a busy page.
+              setTimeout(() => syncBrowserTextSelection(current), 0);
             }
+            return false;
+          },
+          paste: () => {
+            syncBrowserTextSelection(editorRef.current);
             return false;
           },
           compositionstart: (view) => {
@@ -2760,7 +2771,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
   useEffect(() => {
     if (!editor || !isControlled) return;
     editor.view.dispatch(
-      highlightTransaction(editor).setMeta(controlledReviewHighlightKey, {
+      selectionTransaction(editor).setMeta(controlledReviewHighlightKey, {
         blockHighlights: controlledReview?.blockHighlights,
         suggestions: controlledReview?.suggestions,
         comments: controlledReview?.comments,
@@ -2986,7 +2997,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       : null;
 
     editor.view.dispatch(
-      highlightTransaction(editor).setMeta(commentHighlightPluginKey, {
+      selectionTransaction(editor).setMeta(commentHighlightPluginKey, {
         selectedCommentId,
         hoveredCommentId: effectiveHoveredCommentId,
       }),
@@ -2999,7 +3010,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     const effectiveHoveredChangeId = selectedChangeId ? hoveredChangeId : null;
 
     editor.view.dispatch(
-      highlightTransaction(editor).setMeta(criticChangeHighlightPluginKey, {
+      selectionTransaction(editor).setMeta(criticChangeHighlightPluginKey, {
         selectedChangeId,
         hoveredChangeId: effectiveHoveredChangeId,
       }),
