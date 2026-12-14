@@ -89,7 +89,13 @@ for (const viewport of [
       await expect(notice).toContainText("File saving is paused");
       expect(fs.readFileSync(target, "utf8")).toBe(original);
     } finally {
-      removeMarkdownProject(project);
+      try {
+        // Reload can still have a state request in flight when assertions finish.
+        await page.unrouteAll({ behavior: "wait" });
+        await page.goto("about:blank");
+      } finally {
+        removeMarkdownProject(project);
+      }
     }
   });
 }
