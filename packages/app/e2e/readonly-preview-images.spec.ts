@@ -96,8 +96,8 @@ for (const mode of ["document", "comparison"] as const) {
         "aria-label",
         "Not saved to a file",
       );
-      const changesImage = richTextEditor(page).getByRole("img", {
-        name: "Test image",
+      const changesImage = richTextEditor(page).getByAltText("Test image", {
+        exact: true,
       });
       await changesImage.scrollIntoViewIfNeeded();
       await expect(changesImage).toHaveJSProperty("naturalWidth", finalWidth);
@@ -121,7 +121,7 @@ for (const mode of ["document", "comparison"] as const) {
         const body = preview.locator(".ProseMirror");
         await expect(body).toHaveAttribute("contenteditable", "false");
         await expect(body).toContainText(wording);
-        const image = preview.getByRole("img", { name: "Test image" });
+        const image = preview.getByAltText("Test image", { exact: true });
         await image.scrollIntoViewIfNeeded();
         await expect(image).toHaveJSProperty("naturalWidth", expectedWidth);
         expect(imageRequests.map((url) => new URL(url).pathname)).toEqual(
@@ -182,7 +182,7 @@ for (const mode of ["document", "comparison"] as const) {
     } finally {
       const image = page
         .getByTestId("revision-preview")
-        .getByRole("img", { name: "Test image" });
+        .getByAltText("Test image", { exact: true });
       const rendered = (await image.count())
         ? await image
             .evaluate((node: HTMLImageElement) => ({
@@ -254,8 +254,8 @@ test("a sibling image below the reading viewport downloads only when brought int
         ),
     );
     expect(imageRequests).toEqual([]);
-    const image = richTextEditor(page).getByRole("img", {
-      name: "Deferred diagram",
+    const image = richTextEditor(page).getByAltText("Deferred diagram", {
+      exact: true,
     });
     await image.scrollIntoViewIfNeeded();
     await expect(image).toHaveJSProperty("naturalWidth", 40);
