@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { expect, test } from "@playwright/test";
 import {
   createMarkdownProject,
+  logE2eEvent,
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
@@ -192,22 +193,39 @@ test("an image failure keeps its loading space and typed text stable @smoke", as
       '[data-markdown-image-preview="true"]',
     );
     await expect(frame).toHaveAttribute("data-image-state", "loading");
-    await selectRichText(page, "Type beside the image.");
-    await page.keyboard.press("ArrowRight");
-    const paragraph = await richTextEditor(page)
+    const editor = richTextEditor(page);
+    const paragraph = await editor
       .getByText("Type beside the image.", { exact: true })
       .elementHandle();
     if (!paragraph) throw new Error("Missing typing paragraph");
+    // Append to the last paragraph without first selecting text for replacement.
+    await editor.focus();
+    await page.keyboard.press("ControlOrMeta+End");
+    await expect
+      .poll(() =>
+        paragraph.evaluate((node) => {
+          const selection = window.getSelection();
+          return Boolean(
+            selection?.isCollapsed &&
+              node.contains(selection.anchorNode) &&
+              selection.anchorOffset === node.textContent?.length,
+          );
+        }),
+      )
+      .toBe(true);
     const before = await paragraph.boundingBox();
     await page.keyboard.type(" Steady typing.");
+    const expected = "Type beside the image. Steady typing.";
+    await expect(editor).toContainText(expected);
+    await expect(frame).toHaveAttribute("data-image-state", "loading");
+    logE2eEvent("image-failure.typing-verified", { imageState: "loading" });
     releaseImage?.();
     await expect(frame).toHaveAttribute("data-image-state", "error");
     const after = await paragraph.boundingBox();
     expect(await paragraph.evaluate((node) => node.isConnected)).toBe(true);
     expect(after?.y).toBe(before?.y);
-    await expect(richTextEditor(page)).toContainText(
-      "Type beside the image. Steady typing.",
-    );
+    await expect(editor).toContainText(expected);
+    logE2eEvent("image-failure.typing-verified", { imageState: "error" });
   } finally {
     releaseImage?.();
     await page.unroute("**/api/files?**");
