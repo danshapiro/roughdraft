@@ -2407,6 +2407,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             }
             editor.view.dispatch(
               partial
+                .setMeta("roughdraftRemote", true)
                 .setMeta("addToHistory", false)
                 .setMeta(explicitReviewEdit, true),
             );

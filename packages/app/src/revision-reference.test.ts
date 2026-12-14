@@ -1,5 +1,5 @@
 import { getSchema } from "@tiptap/core";
-import { EditorState } from "@tiptap/pm/state";
+import { EditorState, type Transaction } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import { describe, expect, it } from "vitest";
 import { criticMarkdownToEditorState } from "./critic-markup";
@@ -9,6 +9,7 @@ import {
   referenceChanges,
   referenceDecorations,
   revertReferenceChange,
+  revisedPendingIds,
 } from "./revision-reference";
 
 const schema = getSchema(createEditorExtensions(""));
@@ -265,5 +266,85 @@ describe("reference review in the editable document", () => {
       return marks;
     };
     expect(next && pending(next.doc)).toEqual(pending(current.doc));
+  });
+});
+
+describe("direct edits near pending comparison passages", () => {
+  function pendingAfter(reference: string, tr: Transaction) {
+    const original = doc(reference);
+    const previous = referenceChanges(original, tr.before);
+    const changes = referenceChanges(original, tr.doc);
+    const pending = revisedPendingIds(previous, changes, []);
+    return changes
+      .flatMap((change) => change.parts ?? [change])
+      .filter(({ item }) => pending.has(item.changeId))
+      .map(({ item }) => [item.oldText, item.newText]);
+  }
+
+  it("keeps the proposed deletion pending when the preceding space goes with the replacement", () => {
+    const current = state("Start blue end.");
+    expect(pendingAfter("Start red end.", current.tr.delete(6, 11))).toEqual([
+      ["red", ""],
+    ]);
+  });
+
+  it("keeps the proposed deletion pending after removing the spare space in a second edit", () => {
+    const initial = state("Start blue end.");
+    const current = initial.apply(initial.tr.delete(7, 11));
+    expect(pendingAfter("Start red end.", current.tr.delete(6, 7))).toEqual([
+      ["red", ""],
+    ]);
+  });
+
+  it("keeps the original paragraph reviewable after clearing its replacement and joining the empty paragraph", () => {
+    const initial = state(
+      "First.\n\nCompletely different words here.\n\nLast.",
+    );
+    const from = initial.doc.child(0).nodeSize;
+    const current = initial.apply(
+      initial.tr.delete(from + 1, from + 1 + initial.doc.child(1).content.size),
+    );
+    expect(
+      pendingAfter(
+        "First.\n\nOld paragraph.\n\nLast.",
+        current.tr.delete(from - 1, from + 1),
+      ),
+    ).toEqual([["Old paragraph.", ""]]);
+  });
+
+  it("keeps a deletion reviewable when the next word is rewritten", () => {
+    const current = state("Use markers.");
+    expect(
+      pendingAfter("Use red markers.", current.tr.insertText("pens", 5, 12)),
+    ).toEqual([["red markers", "pens"]]);
+  });
+
+  const paint = "Choose red or tan paint for the outside of the building.";
+
+  it("keeps edits to the connecting word inside a pending group in review", () => {
+    const current = state(
+      "Choose sky or sea paint for the outside of the building.",
+    );
+    expect(pendingAfter(paint, current.tr.insertText("and", 12, 14))).toEqual([
+      ["red", "sky"],
+      ["or", "and"],
+      ["tan", "sea"],
+    ]);
+  });
+
+  it("keeps a separate paste after a pending insertion out of review", () => {
+    const current = state("Start blue end.");
+    expect(
+      pendingAfter("Start end.", current.tr.insertText("end, then ", 12)),
+    ).toEqual([["", "blue"]]);
+  });
+
+  it("keeps only the original pending word in review when a nearby edit creates a group", () => {
+    const current = state(
+      "Choose sky or tan paint for the outside of the building.",
+    );
+    expect(pendingAfter(paint, current.tr.insertText("sea", 15, 18))).toEqual([
+      ["red", "sky"],
+    ]);
   });
 });

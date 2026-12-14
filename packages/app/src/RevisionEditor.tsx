@@ -298,7 +298,8 @@ function useReference(
           // changes made directly by the user. Undo carries the IDs in its step.
           if (
             !transactions.some((tr) => tr.docChanged) ||
-            transactions.some(isHistoryTransaction)
+            transactions.some(isHistoryTransaction) ||
+            transactions.some((tr) => tr.getMeta("roughdraftRemote"))
           )
             return null;
           const old = referenceKey.getState(previous) ?? noChanges;
@@ -319,16 +320,9 @@ function useReference(
             (modeRef.current === "editing" || explicit)
           ) {
             const previousIds = new Set(old.flatMap(referenceChangeIds));
-            const revised = explicit
-              ? null
-              : revisedPendingIds(
-                  old,
-                  changes,
-                  transactions,
-                  kept(previous.doc),
-                );
+            const revised = revisedPendingIds(old, changes, kept(previous.doc));
             for (const id of ids) {
-              if (!previousIds.has(id) && !revised?.has(id)) next.add(id);
+              if (!previousIds.has(id) && !revised.has(id)) next.add(id);
             }
           }
           return currentKept.length === next.size &&

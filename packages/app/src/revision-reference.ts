@@ -6,7 +6,7 @@ import {
   Slice,
 } from "@tiptap/pm/model";
 import type { EditorState, Transaction } from "@tiptap/pm/state";
-import { Mapping, ReplaceStep } from "@tiptap/pm/transform";
+import { ReplaceStep } from "@tiptap/pm/transform";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { ReviewedChange } from "./comparison-types";
 import { criticFrontmatterToEditorState } from "./critic-markup";
@@ -31,6 +31,9 @@ export interface ReferenceChange {
   /** Identifies a frozen comparison passage in either projection. */
   pairId: string;
   baseSide: BaseSide;
+  /** Coordinates in the fixed comparison file, independent of edits and whitespace alignment. */
+  referenceFrom: number;
+  referenceTo: number;
   from: number;
   to: number;
   structural: boolean;
@@ -53,36 +56,35 @@ export function referenceChangeIds(change: ReferenceChange): string[] {
 export function revisedPendingIds(
   previous: ReferenceChange[],
   changes: ReferenceChange[],
-  transactions: readonly Transaction[],
   previousKept: readonly string[],
 ) {
   const revised = new Set<string>();
   if (!previous.length || !changes.length) return revised;
   const decided = new Set(previousKept);
-  const mapping = new Mapping();
-  for (const tr of transactions) mapping.appendMapping(tr.mapping);
-  const pending = previous
-    .flatMap((group) => group.parts ?? [group])
-    .filter((change) => !decided.has(change.item.changeId))
-    .map(({ from, to }) => ({
-      from: mapping.map(from, -1),
-      to: mapping.map(to, 1),
-    }));
+  // The previous card was one reviewable passage, including any connecting
+  // words. Compare each new part separately to exclude nearby direct edits.
+  const pending = previous.filter(
+    (change) => !decided.has(change.item.changeId),
+  );
 
-  // Both lists follow document order. Check individual differences so a nearby
-  // direct edit grouped with the pending text can still be kept independently.
+  // Both lists follow document order in the fixed file. An insertion has a
+  // point anchor there, even when all its editable text has been replaced.
   let index = 0;
   for (const group of changes) {
     for (const change of group.parts ?? [group]) {
-      const { from, to } = change;
-      while (index < pending.length && pending[index].to < from) index++;
-      for (let i = index; i < pending.length && pending[i].from <= to; i++) {
+      const { referenceFrom: from, referenceTo: to } = change;
+      while (index < pending.length && pending[index].referenceTo < from)
+        index++;
+      for (
+        let i = index;
+        i < pending.length && pending[i].referenceFrom <= to;
+        i++
+      ) {
         const range = pending[i];
-        // Deleting the entire new side of a replacement leaves a deletion
-        // at the same point. It still needs a decision about the original.
         if (
-          (range.from < to && from < range.to) ||
-          (from === to && range.from === from && range.to === to)
+          (range.referenceFrom < to && from < range.referenceTo) ||
+          from === to ||
+          range.referenceFrom === range.referenceTo
         ) {
           revised.add(change.item.changeId);
           break;
@@ -188,6 +190,7 @@ function groupReferenceChanges(
       ...previous,
       parts: [...(previous.parts ?? [previous]), change],
       to: change.to,
+      referenceTo: change.referenceTo,
       restore,
       expected,
       item: {
@@ -368,6 +371,8 @@ export function createReferenceComparison(
               },
               pairId,
               baseSide,
+              referenceFrom: isOld ? newFrom : oldFrom,
+              referenceTo: isOld ? newTo : oldTo,
               from: isOld ? oldFrom : newFrom,
               to: isOld ? oldTo : newTo,
               structural,

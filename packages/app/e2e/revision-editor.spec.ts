@@ -8,11 +8,13 @@ import {
 } from "@playwright/test";
 import type { ComparisonReviewData } from "../src/comparison-types";
 import {
+  codeEditor,
   createMarkdownProject,
   logE2eEvent,
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
+  setRevisionFormat,
   writeProjectFile,
 } from "./helpers";
 
@@ -257,6 +259,71 @@ test.describe("the single revision editor", () => {
         .toBe(after.replace("ABC ", ""));
     });
   }
+
+  async function openPendingInsertion(page: Page, request: APIRequestContext) {
+    const beforePath = writeProjectFile(
+      project,
+      "before.md",
+      "End.\n\nLast line.\n",
+    );
+    const afterPath = writeProjectFile(
+      project,
+      "after.md",
+      "ABC End.\n\nLast line.\n",
+    );
+    await openReview(
+      page,
+      request,
+      { beforePath, afterPath },
+      { autosave: afterPath },
+    );
+    await expect(page.getByTestId("revision-pending")).toHaveText("1");
+    return afterPath;
+  }
+
+  test("editing a pending insertion in Markdown source preserves the review", async ({
+    page,
+    request,
+  }) => {
+    const afterPath = await openPendingInsertion(page, request);
+    await setRevisionFormat(page, "code");
+    await codeEditor(page).focus();
+    await page.keyboard.press("Control+Home");
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("Delete");
+    await expect
+      .poll(() => contents(afterPath))
+      .toBe("AC End.\n\nLast line.\n");
+    await setRevisionFormat(page, "rich-text");
+    await expect(page.getByTestId("revision-pending")).toHaveText("1");
+    await page.reload();
+    await page.getByTestId(revert).click();
+    await expect.poll(() => contents(afterPath)).toBe("End.\n\nLast line.\n");
+  });
+
+  test("syncing a pending insertion to another tab preserves the review through an unrelated edit", async ({
+    page,
+    context,
+    request,
+  }) => {
+    const afterPath = await openPendingInsertion(page, request);
+    const other = await context.newPage();
+    await other.goto(page.url());
+    const pending = other.getByTestId("revision-pending");
+    await expect(pending).toHaveText("1");
+    await selectRichText(page, "B");
+    await page.keyboard.press("Backspace");
+    await expect(richTextEditor(other)).toContainText("AC End.");
+    await selectRichText(other, "Last");
+    await other.keyboard.insertText("Final");
+    await expect
+      .poll(() => contents(afterPath))
+      .toBe("AC End.\n\nFinal line.\n");
+    await expect(pending).toHaveText("1");
+    await other.reload();
+    await other.getByTestId(revert).click();
+    await expect.poll(() => contents(afterPath)).toBe("End.\n\nFinal line.\n");
+  });
 
   for (const decision of ["Accept", "Reject"] as const) {
     test(`${decision} all chooses an exact version; one undo restores all undecided changes`, async ({
