@@ -34,5 +34,10 @@ jobs:
       - name: Run browser smoke tests
         run: pnpm test:smoke
 
+      - name: Test release coordination and the isolated browser proof
+        run: |
+          python3 -B -m unittest discover -s scripts/rollout
+          node scripts/rollout/browser_test.mjs
+
       - name: Run coverage thresholds
         run: pnpm test:coverage

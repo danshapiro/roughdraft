@@ -217,6 +217,16 @@ pnpm check
 ```
 
 `pnpm check` is the same command the pull request workflow runs before merge.
+## Releasing Dan’s fork
+
+Start independent work from a fresh fetch of `danshapiro/roughdraft` on
+`origin/main`. Keep `upstream` for deliberate imports from Lex-Inc.
+
+Run `scripts/release --dry-run` on garageserver to see each installed editor
+and backend. The [release command](docs/release.md) covers garageserver,
+every registered Glowfer bot and Yente on shapiroserver2. Repeat the same
+command after an interruption to recheck healthy editors and finish the rest.
+
 ## Publishing
 Roughdraft publishes from `main` when the root `package.json` version is newer than the current npm `latest` version.
 

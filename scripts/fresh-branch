@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Create an independent branch outside T3 without touching the current checkout.
+set -euo pipefail
+[[ $# == 1 ]] || { echo 'Usage: scripts/fresh-branch NAME' >&2; exit 2; }
+git check-ref-format --branch "$1" >/dev/null
+case "$(git remote get-url origin)" in
+  https://github.com/danshapiro/roughdraft.git|https://danshapiro@github.com/danshapiro/roughdraft.git|git@github.com:danshapiro/roughdraft.git) ;;
+  *) echo 'Expected danshapiro/roughdraft as origin' >&2; exit 1 ;;
+esac
+git fetch origin refs/heads/main:refs/remotes/origin/main
+git branch --no-track "$1" refs/remotes/origin/main

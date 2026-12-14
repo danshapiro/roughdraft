@@ -1,5 +1,20 @@
 # Roughdraft Agent Instructions
 
+## Fork and release defaults
+
+Use `origin/main` on danshapiro/roughdraft. Fetch before starting independent
+work. In T3 use a worktree with base `origin/main` and `startFromOrigin: true`.
+Preserve explicitly selected branches and dependent work. Outside T3,
+`scripts/fresh-branch NAME` creates a branch from the freshly fetched fork.
+Only fetch or integrate Lex-Inc via `upstream` for an intentional import.
+
+Use [the release command](docs/release.md) for installations. Include the
+changed behavior in `scripts/rollout/feature.mjs` with application changes.
+Prepare the reviewed owner pins as part of release work. Run `scripts/release`
+from the tested fork checkout. Only pass `--approved-outage` after Dan approves
+the outage. A dry run, a narrow scope or an incomplete result cannot establish
+a full release.
+
 ## Shared application source
 
 This repository's `main` is the shared application source for all three
