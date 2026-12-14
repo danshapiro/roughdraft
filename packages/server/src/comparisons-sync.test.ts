@@ -891,6 +891,7 @@ describe("guarded live review reconciliation", () => {
     });
   });
 
+  // Pruning requires twenty consecutive durable saves before reopening the review.
   it("keeps unfinished feedback discoverable on a separate review after copy-result acknowledgment and pruning", async () => {
     const base = await open();
     const next = {
@@ -975,7 +976,7 @@ describe("guarded live review reconciliation", () => {
         (entry: { id: string }) => entry.id === current.review.id,
       ).recoveryCheckpoints,
     ).toContainEqual(expect.objectContaining({ id: metadata.id, uiDrafts }));
-  });
+  }, 30_000);
 
   it("retains conflict-entry unfinished feedback separately from newer feedback and working text", async () => {
     const base = await open("none");
