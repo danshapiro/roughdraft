@@ -2191,6 +2191,10 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             active.dataset.composing === "true"))
       )
         return blocked("composing-identity");
+      // A click can move the DOM caret before selectionchange reaches
+      // ProseMirror. Rebase from that visible position so a peer edit above
+      // it maps subsequent typing back into the same passage.
+      if (!compositionSessionRef.current) syncBrowserTextSelection(editor);
       const previous = editor.state;
       const previousMarkdown = currentMarkdownRef.current;
       // Source spelling belongs to the last serialized snapshot. The live

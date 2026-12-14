@@ -340,6 +340,30 @@ async function mountEditor(
   };
 }
 
+test("a peer edit above a newly clicked caret leaves typing in the clicked passage", async () => {
+  const before = "Heading\n\nSecond paragraph.\n";
+  const after = before.replace("Heading", "An expanded heading");
+  const { live, remote } = await mountEditor(
+    new RevisionUiDraftStore(),
+    before,
+  );
+  const clicked = live.view.dom.querySelector("p:nth-child(2)")?.firstChild;
+  if (!clicked) throw new Error("Missing the second paragraph");
+  await act(async () => {
+    live.view.focus();
+    // The browser has placed its caret. Its queued selectionchange has not
+    // yet reached the editor when the peer's merge result arrives.
+    document.getSelection()?.collapse(clicked, "Second".length);
+    expect(
+      remote.current?.(draft(after), { localBase: draft(before) }),
+    ).toBeTruthy();
+    live.commands.insertContent(" edited");
+  });
+  expect(live.getText()).toBe(
+    "An expanded heading\n\nSecond edited paragraph.",
+  );
+});
+
 test("a source update checks composition against its final rebase across newer preedit", async () => {
   const store = privateDrafts();
   const { live, remote, reflectSource } = await mountEditor(
