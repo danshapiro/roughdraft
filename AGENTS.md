@@ -2,16 +2,25 @@
 
 ## Shared application source
 
-This repository's `main` is the application source for both garageserver's local
-editor and Glowfer. Shared editor, comparison, link and endnote behavior belongs
-here. The machines repository owns local mounts, wrapper and packaging; the
-Glowfer repository owns its authorization, bot isolation, wrapper and packaging.
-Both deployments pin a tested commit from this repository. App changes need
-new deployment artifacts and each installation's documented rollout; merging
-app source alone does not update either running service.
+This repository's `main` is the shared application source for all three
+Roughdraft installations. Shared editor, comparison, link and endnote behavior
+belongs here. Each installation owns its packaging, access and deployment.
 
-When the user requests an install or deployment, update every installation that
-uses Roughdraft, including garageserver and Glowfer, unless they specify a narrower scope.
+When Dan asks for an install or deployment, include all three unless he
+explicitly names a narrower scope. Follow each repository's instructions and
+rollout procedure.
+
+1. **Garageserver local editor** — `machines/garageserver/docs/roughdraft.md`.
+2. **Glowfer** — `nanoclaw-glowforge-slack/docs/operations/roughdraft.md`.
+   Verify every active bot, including those outside the initial test group.
+3. **Yente on shapiroserver2** — `shapiroserver2/srv/roughdraft/DEPLOY.md`.
+   Verify the separate editor at `roughdraft.home.danshapiro.com`.
+
+Before reporting completion, verify the installed revision includes the
+requested change and exercise the changed behavior through each installation's
+actual user route. Check any installation Dan reported directly. Report the
+result for each target and identify any unverified or blocked rollout as
+incomplete. A source merge alone updates none of the running editors.
 
 Agent technical reference: [Original-file source service](docs/source-file-service.md)
 
