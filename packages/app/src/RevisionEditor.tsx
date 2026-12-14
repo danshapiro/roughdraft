@@ -126,6 +126,7 @@ import {
   recordReviewedChange,
   reopenReviewedChange,
   reviewedChanges,
+  serializedReviewedChanges,
 } from "./revision-history";
 import {
   cleanRevisionMarkdown,
@@ -1094,7 +1095,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             decisions: Object.fromEntries(
               kept(current).map((id) => [id, "kept"]),
             ),
-            reviewed: reviewedChanges(publicCurrent),
+            reviewed: serializedReviewedChanges(publicCurrent, reviewMarkdown),
             ...(reviewState(publicCurrent).materializedReferences?.length
               ? {
                   materializedReferences:

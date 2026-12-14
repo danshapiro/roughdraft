@@ -1,5 +1,5 @@
 import { useDocsShortcuts } from "./docs-shortcuts";
-import { reviewHistoryProposalIds } from "@roughdraft/rfm";
+import { canonicalValue, reviewHistoryProposalIds } from "@roughdraft/rfm";
 import { Extension, type JSONContent } from "@tiptap/core";
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history";
 import type {
@@ -96,6 +96,7 @@ import {
   hydrateReviewedChanges,
   mapRemoteReviewedChanges,
   reviewedChanges,
+  serializedReviewedChanges,
 } from "./revision-history";
 import {
   createReviewIdentityPlugin,
@@ -121,6 +122,7 @@ import {
 import type { ReferenceChange } from "./revision-reference";
 import { rebaseRemoteMetadata } from "./revision-remote-metadata";
 import {
+  omittedTypingSpaces,
   parseRemoteRevision,
   replaceRevisionContent,
 } from "./revision-remote-source";
@@ -2219,10 +2221,13 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
         if (rebased !== draft.markdown)
           draft = { ...draft, markdown: rebased, cleanMarkdown: undefined };
       }
-      let baseDoc = options?.localBase
-        ? (sourceDocSnapshots.current.get(options.localBase.markdown) ??
-          parseRemoteRevision(options.localBase.markdown, previous).doc)
-        : previousSourceDoc;
+      // Both sides of the incoming patch must use Markdown coordinates. A
+      // serialized native snapshot can still contain a space after the last
+      // word that Markdown omits. It remains local typing until the next word.
+      let baseDoc = parseRemoteRevision(
+        options?.localBase?.markdown ?? previousMarkdown,
+        previous,
+      ).doc;
       if (options?.idRemap)
         for (const target of Object.values(options.idRemap)) {
           const existing = rangesOfId(previous.doc, target);
@@ -2287,9 +2292,13 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           ...documentProposalIdentities(baseDoc).map((item) => item.changeId),
           // A parsed Markdown base has no sidecar History attributes. Its
           // known inverse IDs still belong to the same original proposals.
-          ...[...reviewHistoryProposalIds(options?.localBase?.reviewed)].map(
-            (id) => options?.idRemap?.[id] ?? id,
-          ),
+          ...[
+            ...reviewHistoryProposalIds(
+              options?.localBase
+                ? options.localBase.reviewed
+                : reviewedChanges(previousSourceDoc),
+            ),
+          ].map((id) => options?.idRemap?.[id] ?? id),
         ]);
         const liveIds = new Set(
           documentProposalIdentities(identityState.doc).map(
@@ -2374,12 +2383,37 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             transaction,
           ).map((change) => [change.id, change]),
         );
+        const sourceHistory = new Map(
+          (options?.localBase?.reviewed ?? []).map((entry) => [
+            entry.id,
+            entry,
+          ]),
+        );
+        const proseChanged =
+          options?.localBase && options.localBase.markdown !== draft.markdown;
         const history = hydrateReviewedChanges(
           parsed.doc,
           draft.reviewed ?? [],
         ).map((change) => {
           const local = localHistory.get(change.id);
-          if (local && local.decision === change.decision) return local;
+          if (local?.decision === change.decision) {
+            const prior = sourceHistory.get(change.id);
+            // A new decision made while a save was in flight uses this
+            // editor's positions. A prose-only update can also carry an
+            // existing entry verbatim, still in its old coordinates.
+            const madeDuringSave =
+              newerLocal && options?.localBase && !prior && !change.stale;
+            const carriedWithProse =
+              proseChanged &&
+              prior &&
+              canonicalValue(prior) === canonicalValue(change);
+            if (
+              madeDuringSave ||
+              carriedWithProse ||
+              change.staleReason === "needs-remap"
+            )
+              return local;
+          }
           const origin = change.originSignature
             ? options?.originDrafts?.[change.originSignature]
             : undefined;
@@ -2421,12 +2455,13 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             );
         // History, private anchors and the final typing paragraph can differ
         // from the serialized base without adding public review content.
+        const publicNext = publicRevisionNode(transaction.doc, nextPrivateIds);
+        const sourceProjection = newerLocal
+          ? omittedTypingSpaces(publicNext, () => parsed.doc)
+          : null;
         const newerPublicContent =
           newerLocal &&
-          !sameSourceContent(
-            publicRevisionNode(transaction.doc, nextPrivateIds),
-            parsed.doc,
-          );
+          !sameSourceContent(sourceProjection?.doc ?? publicNext, parsed.doc);
         const nextMarkdown = newerPublicContent
           ? (createSourceSpellingPreserver(
               previousMarkdown,
@@ -2529,8 +2564,9 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
                   .materializedReferences,
               }
             : {}),
-          reviewed: reviewedChanges(
+          reviewed: serializedReviewedChanges(
             publicRevisionNode(transaction.doc, nextPrivateIds),
+            nextMarkdown,
           ),
         };
       } finally {

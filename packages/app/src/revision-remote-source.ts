@@ -1,5 +1,5 @@
 import { Fragment, type Mark, type Node } from "@tiptap/pm/model";
-import type { EditorState, Transaction } from "@tiptap/pm/state";
+import { EditorState, type Transaction } from "@tiptap/pm/state";
 import { diffArrays, diffChars } from "diff";
 import { Marked } from "marked";
 import {
@@ -633,4 +633,35 @@ export function replaceRevisionContent(state: EditorState, next: Node) {
   const transaction = state.tr;
   patchFragment(transaction, state.doc.content, next.content, 0);
   return transaction;
+}
+
+/** Map live positions to Markdown when its spelling omits paragraph-end spaces. */
+export function omittedTypingSpaces(
+  doc: Node,
+  readSource: (state: EditorState) => Node,
+) {
+  const ranges: Array<{ end: number; count: number }> = [];
+  doc.descendants((node, position) => {
+    if (!node.isTextblock) return;
+    const count = node.lastChild?.text?.match(/ +$/)?.[0].length;
+    if (count) ranges.push({ end: position + node.nodeSize - 1, count });
+    return false;
+  });
+  if (!ranges.length) return null;
+  const state = EditorState.create({ doc });
+  const source = readSource(state);
+  const mapping = replaceRevisionContent(state, source).mapping;
+  const projection = state.tr;
+  for (const { end, count } of ranges.reverse()) {
+    const target = source.resolve(mapping.map(end, -1));
+    if (
+      !target.parent.isTextblock ||
+      target.parentOffset !== target.parent.content.size
+    )
+      continue;
+    const retained =
+      target.parent.lastChild?.text?.match(/ +$/)?.[0].length ?? 0;
+    if (retained < count) projection.delete(end - count + retained, end);
+  }
+  return projection.docChanged ? projection : null;
 }
