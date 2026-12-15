@@ -94,6 +94,7 @@ import {
   type ReviewDecision,
   reviewShortcut,
 } from "./review-decisions";
+import { syncBrowserTextSelection } from "./review-selection";
 import {
   decideReviewChanges,
   decideSelectedReviewChanges,
@@ -1743,6 +1744,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     if (pasteDisabled || !editor || !editor.isEditable) return;
     setMoreOpen(false);
     setActionError("");
+    syncBrowserTextSelection(editor);
     const target = editor.state;
     let text: string;
     try {

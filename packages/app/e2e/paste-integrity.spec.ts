@@ -196,3 +196,92 @@ test("immediate native paste uses the browser caret after moving off a selection
     removeMarkdownProject(project);
   }
 });
+
+test("empty paragraph click syncs browser caret before immediate native paste", async ({
+  page,
+}) => {
+  const project = createMarkdownProject("empty-paragraph-paste");
+  try {
+    await openMarkdownFile(
+      page,
+      writeProjectFile(
+        project,
+        "draft.md",
+        "First paragraph.\n\nPlaceholder\n\nSecond paragraph.\n",
+      ),
+    );
+    await setRevisionMode(page, "Edit");
+    await selectRichText(page, "Placeholder");
+    await page.keyboard.press("Backspace");
+    await expect(richTextEditor(page)).not.toContainText("Placeholder");
+    await selectRichText(page, "First");
+    await richTextEditor(page).evaluate((element) => {
+      const empty = element.children[1];
+      if (!empty) throw new Error("Expected empty middle paragraph");
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.collapse(empty, 0);
+      const data = new DataTransfer();
+      data.setData("text/plain", "Inserted");
+      element.dispatchEvent(
+        new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: data,
+        }),
+      );
+    });
+    await expect
+      .poll(() => readProjectFile(project, "draft.md"))
+      .toBe("First paragraph.\n\nInserted\n\nSecond paragraph.\n");
+  } finally {
+    removeMarkdownProject(project);
+  }
+});
+
+test("Paste Markdown shortcut uses the moved browser caret immediately", async ({
+  page,
+  context,
+}) => {
+  const project = createMarkdownProject("paste-markdown-moved-caret");
+  try {
+    await openMarkdownFile(
+      page,
+      writeProjectFile(
+        project,
+        "draft.md",
+        "First paragraph.\n\nSecond paragraph.\n",
+      ),
+    );
+    await setRevisionMode(page, "Edit");
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.evaluate(() => navigator.clipboard.writeText("**bolded**"));
+    await selectRichText(page, "First");
+    await richTextEditor(page).evaluate((element) => {
+      const second = element.children[1]?.firstChild;
+      if (!second || second.nodeType !== Node.TEXT_NODE) {
+        throw new Error("Expected second paragraph text node");
+      }
+      const selection = window.getSelection();
+      selection?.setBaseAndExtent(second, 6, second, 6);
+      const apple = /Mac|iP(hone|ad|od)/.test(navigator.platform);
+      element.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "v",
+          code: "KeyV",
+          altKey: true,
+          ctrlKey: !apple,
+          metaKey: apple,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await expect
+      .poll(() => readProjectFile(project, "draft.md"))
+      .toBe("First paragraph.\n\nSecond**bolded** paragraph.\n");
+    await expect(richTextEditor(page)).toContainText("First paragraph.");
+  } finally {
+    removeMarkdownProject(project);
+  }
+});

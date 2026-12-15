@@ -36,7 +36,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "./components/ui/tooltip";
-import { currentBrowserTextSelection } from "./review-selection";
+import {
+  currentBrowserTextSelection,
+  syncBrowserTextSelection,
+} from "./review-selection";
 import { changedPasteTarget, pasteAtSelection } from "./editor-paste";
 import type { StorageBackend } from "./storage";
 
@@ -688,6 +691,7 @@ export function EditorContextMenu({
 
   const paste = async (markdown: boolean) => {
     if (!editor?.isEditable || !pasteEnabled) return;
+    syncBrowserTextSelection(editor);
     const target = editor.state;
     setPasteError("");
     close();
@@ -753,6 +757,7 @@ export function EditorContextMenu({
           return;
         event.preventDefault();
         event.stopPropagation();
+        syncBrowserTextSelection(editor);
         const { left, bottom } = editor.view.coordsAtPos(
           editor.state.selection.from,
         );

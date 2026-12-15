@@ -1,12 +1,14 @@
-import { getSchema } from "@tiptap/core";
-import { EditorState, TextSelection } from "@tiptap/pm/state";
+import { getSchema, type Editor } from "@tiptap/core";
+import { EditorState, NodeSelection, TextSelection } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import { describe, expect, it } from "vitest";
 import { criticMarkdownToEditorState } from "./critic-markup";
 import { createEditorExtensions } from "./editor-extensions";
 import {
   collectSelectedReviewChangeIds,
+  currentBrowserTextSelection,
   findChangeIdFromElement,
+  syncBrowserTextSelection,
 } from "./review-selection";
 import { referenceChanges, referenceDecorations } from "./revision-reference";
 
@@ -241,6 +243,104 @@ describe("review-selection", () => {
       ).toEqual([]);
     } finally {
       window.getSelection()?.removeAllRanges();
+      view.destroy();
+      host.remove();
+    }
+  });
+
+  it("resolves a collapsed browser caret inside an empty paragraph element while ignoring widgets and NodeSelections", () => {
+    const emptyMiddleDoc = schema.nodeFromJSON({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "First" }] },
+        { type: "paragraph" },
+        { type: "horizontalRule" },
+        { type: "paragraph", content: [{ type: "text", text: "Last" }] },
+      ],
+    });
+    const host = document.createElement("div");
+    document.body.append(host);
+    const widget = document.createElement("span");
+    widget.setAttribute("contenteditable", "false");
+    widget.textContent = "Removed";
+    const view = new EditorView(host, {
+      state: EditorState.create({ doc: emptyMiddleDoc }),
+    });
+    view.hasFocus = () => true;
+    const editor = {
+      view,
+      get state() {
+        return view.state;
+      },
+      isDestroyed: false,
+      isEditable: true,
+    } as unknown as Editor;
+
+    try {
+      const firstRange = findTextRange(view.state, "First");
+      view.dispatch(
+        view.state.tr.setSelection(
+          TextSelection.create(view.state.doc, firstRange.from, firstRange.to),
+        ),
+      );
+      const paragraphs = [...view.dom.children].filter(
+        (node) => node.tagName === "P",
+      );
+      const emptyParagraph = paragraphs[1];
+      if (!emptyParagraph) throw new Error("Expected empty paragraph element");
+
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.collapse(emptyParagraph, 0);
+
+      const resolved = currentBrowserTextSelection(editor);
+      expect(resolved).not.toBeNull();
+      // First paragraph is 1 ("<p>") + 5 ("First") + 1 ("</p>") = 7; inside second <p> is 8.
+      expect(resolved?.from).toBe(8);
+      expect(resolved?.empty).toBe(true);
+      expect(syncBrowserTextSelection(editor)).toBe(true);
+      expect(view.state.selection.from).toBe(8);
+      expect(syncBrowserTextSelection(editor)).toBe(false);
+
+      // Ignore DOM selections inside non-editable reference widgets.
+      view.dom.append(widget);
+      const widgetText = widget.firstChild;
+      if (!widgetText) throw new Error("Expected widget text");
+      selection?.removeAllRanges();
+      selection?.collapse(widgetText, 2);
+      expect(currentBrowserTextSelection(editor)).toBeNull();
+      widget.remove();
+
+      // Preserve existing NodeSelection (e.g. clicking an image or horizontalRule).
+      const hrPos = view.state.doc.child(0).nodeSize + view.state.doc.child(1).nodeSize;
+      view.dispatch(
+        view.state.tr.setSelection(NodeSelection.create(view.state.doc, hrPos)),
+      );
+      const lastParagraph = paragraphs[2];
+      const lastText = lastParagraph?.firstChild;
+      if (!lastText) throw new Error("Expected last paragraph text");
+      selection?.removeAllRanges();
+      selection?.collapse(lastText, 1);
+      expect(currentBrowserTextSelection(editor)).toBeNull();
+
+      // Reject non-textblock atom element ranges.
+      view.dispatch(
+        view.state.tr.setSelection(
+          TextSelection.create(view.state.doc, firstRange.from, firstRange.to),
+        ),
+      );
+      const hrDom = [...view.dom.children].find((node) => node.tagName === "HR");
+      if (!hrDom || !hrDom.parentElement) throw new Error("Expected hr element");
+      const hrIndex = [...hrDom.parentElement.childNodes].indexOf(hrDom);
+      const atomRange = document.createRange();
+      atomRange.setStart(hrDom.parentElement, hrIndex);
+      atomRange.setEnd(hrDom.parentElement, hrIndex + 1);
+      selection?.removeAllRanges();
+      selection?.addRange(atomRange);
+      expect(currentBrowserTextSelection(editor)).toBeNull();
+    } finally {
+      window.getSelection()?.removeAllRanges();
+      widget.remove();
       view.destroy();
       host.remove();
     }

@@ -85,6 +85,7 @@ import {
   collectSelectedReviewChangeIds,
   currentBrowserTextSelection,
   findChangeIdFromElement,
+  syncBrowserTextSelection,
 } from "./review-selection";
 import {
   cleanRevisionNode,
@@ -337,12 +338,6 @@ function selectionTransaction(editor: Editor) {
   if (nativeSelection && !nativeSelection.eq(transaction.selection))
     transaction.setSelection(nativeSelection);
   return transaction;
-}
-
-function syncBrowserTextSelection(editor: Editor | null) {
-  if (!editor || editor.isDestroyed || !editor.isEditable) return;
-  const transaction = selectionTransaction(editor);
-  if (transaction.selectionSet) editor.view.dispatch(transaction);
 }
 
 function getSelectionCommentIds(editor: Editor | null): string[] {
@@ -1255,6 +1250,11 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
               // the browser delivers selectionchange on a busy page.
               setTimeout(() => syncBrowserTextSelection(current), 0);
             }
+            return false;
+          },
+          mouseup: (view, event) => {
+            if (view.editable && event.button === 0)
+              syncBrowserTextSelection(editorRef.current);
             return false;
           },
           paste: () => {
