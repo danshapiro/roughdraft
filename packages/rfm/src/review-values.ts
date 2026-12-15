@@ -1,4 +1,4 @@
-import type { SyncComment, SyncDraft } from "./review-sync.js";
+import type { SyncComment, SyncDraft, SyncHistory } from "./review-sync.js";
 
 /** Deterministic content encoding; object insertion order is never identity. */
 export function canonicalValue(value: unknown): string {
@@ -40,6 +40,35 @@ export function normalizedReviewComment(comment: SyncComment) {
   };
 }
 
+function normalizedHistory(change: SyncHistory) {
+  return {
+    ...change,
+    keptId: change.keptId ?? null,
+    keptIds: change.keptIds ?? [],
+    stale: Boolean(change.stale),
+    staleReason: change.staleReason ?? null,
+    unmappedSince: change.unmappedSince ?? null,
+    originSignature: change.originSignature ?? null,
+    metadata: change.metadata ?? null,
+    frontmatterInContent: Boolean(change.frontmatterInContent),
+  };
+}
+
+export function sameHistoryEntry(
+  left: SyncHistory | undefined,
+  right: SyncHistory | undefined,
+) {
+  return (
+    left === right ||
+    Boolean(
+      left &&
+        right &&
+        canonicalValue(normalizedHistory(left)) ===
+          canonicalValue(normalizedHistory(right)),
+    )
+  );
+}
+
 function normalizedDraft(draft: SyncDraft) {
   return {
     markdown: draft.markdown,
@@ -53,17 +82,7 @@ function normalizedDraft(draft: SyncDraft) {
         }
       : {}),
     reviewComments: draft.reviewComments.map(normalizedReviewComment),
-    reviewed: (draft.reviewed ?? []).map((change) => ({
-      ...change,
-      keptId: change.keptId ?? null,
-      keptIds: change.keptIds ?? [],
-      stale: Boolean(change.stale),
-      staleReason: change.staleReason ?? null,
-      unmappedSince: change.unmappedSince ?? null,
-      originSignature: change.originSignature ?? null,
-      metadata: change.metadata ?? null,
-      frontmatterInContent: Boolean(change.frontmatterInContent),
-    })),
+    reviewed: (draft.reviewed ?? []).map(normalizedHistory),
     outdatedSuggestions: draft.outdatedSuggestions ?? [],
     ...(draft.diskOrigin ? { diskOrigin: draft.diskOrigin } : {}),
   };

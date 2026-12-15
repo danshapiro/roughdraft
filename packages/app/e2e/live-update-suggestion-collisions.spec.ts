@@ -50,8 +50,9 @@ suggestions:
     by: AI
     at: "2026-11-22T12:00:00.000Z"
 `;
-const alphaInitial = "Alpha-a";
-const alphaComplete = "Alpha-a-continued";
+// The separator typed after the period belongs to the proposed insertion.
+const alphaInitial = " Alpha-a";
+const alphaComplete = `${alphaInitial}-continued`;
 const replyText = "This unfinished reply belongs to Alpha's own proposal.";
 
 function deferred() {
@@ -279,7 +280,7 @@ for (const { peer, arrival } of [
         }
       });
 
-      await append(page, "Alpha", ` ${alphaInitial}`);
+      await append(page, "Alpha", alphaInitial);
       await expect.poll(() => Boolean(initialRequest)).toBe(true);
       if (!initialRequest) throw new Error("Alpha's first save was not held");
       const originalId = onlyProposal(
@@ -294,9 +295,9 @@ for (const { peer, arrival } of [
       await expect(reply).toHaveValue(replyText);
       await expect(page.getByTestId("revision-pending")).toHaveText("2");
 
-      const peerText = peer === "another Suggest tab" ? "Beta-b" : "Agent-b";
+      const peerText = peer === "another Suggest tab" ? " Beta-b" : "Agent-b";
       if (peer === "another Suggest tab") {
-        await append(second, "Beta", ` ${peerText}`);
+        await append(second, "Beta", peerText);
         await expect
           .poll(async () => {
             const review = await readReview(request, id);

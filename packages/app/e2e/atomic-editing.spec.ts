@@ -33,7 +33,14 @@ for (const operation of ["Delete", "type"] as const) {
       const image = richTextEditor(page).locator('img[alt="Red square"]');
       await image.click();
       await richTextEditor(page).focus();
-      await expect(image).toHaveClass(/ProseMirror-selectednode/);
+      // The selected node is the image preview, including its loading state.
+      await expect
+        .poll(() =>
+          image.evaluate(
+            (element) => element.closest(".ProseMirror-selectednode") !== null,
+          ),
+        )
+        .toBe(true);
       if (operation === "Delete") await page.keyboard.press("Delete");
       else await page.keyboard.type("Replacement");
       await expect(page.getByTestId("revision-pending")).toHaveText("1");

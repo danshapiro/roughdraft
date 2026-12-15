@@ -1,4 +1,4 @@
-import { getSchema } from "@tiptap/core";
+import { Extension, getSchema } from "@tiptap/core";
 import { EditorState, type Transaction } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import { describe, expect, it } from "vitest";
@@ -6,13 +6,25 @@ import { criticMarkdownToEditorState } from "./critic-markup";
 import { createEditorExtensions } from "./editor-extensions";
 import {
   createReferenceComparison,
+  referenceChangeIds,
   referenceChanges,
   referenceDecorations,
   revertReferenceChange,
   revisedPendingIds,
 } from "./revision-reference";
 
-const schema = getSchema(createEditorExtensions(""));
+const schema = getSchema([
+  ...createEditorExtensions(""),
+  Extension.create({
+    name: "savedReviewDecisions",
+    addGlobalAttributes: () => [
+      {
+        types: ["doc"],
+        attributes: { kept: { default: [], rendered: false } },
+      },
+    ],
+  }),
+]);
 const doc = (markdown: string) =>
   schema.nodeFromJSON(criticMarkdownToEditorState(markdown).doc);
 const state = (markdown: string) => EditorState.create({ doc: doc(markdown) });
@@ -281,6 +293,36 @@ describe("direct edits near pending comparison passages", () => {
       .map(({ item }) => [item.oldText, item.newText]);
   }
 
+  it("respects a saved decision from a comparison that combined the proposal with its neighbor", () => {
+    const fixed = doc("Start.\n\nEnd.");
+    const original = doc("Start.\n\nProposed paragraph.\n\nEnd.");
+    const current = state("Start.\n\nProposed paragraph.\n\nFinish.");
+    const [legacy] = referenceChanges(fixed, current.doc);
+    const kept = current.tr.setDocAttribute("kept", [legacy.item.changeId]).doc;
+    const changes = createReferenceComparison(fixed, "new", original)(kept);
+    expect(changes.map((change) => change.item.changeId)).toEqual([
+      legacy.item.changeId,
+    ]);
+  });
+
+  it.each([
+    "new",
+    "old",
+  ] as const)("marks the revised proposal when its word now matches its neighbor on the %s side", (base) => {
+    const fixed = doc("They had enough.");
+    const proposed = doc("They almost had enough.");
+    const current = state("They had had enough.");
+    const [insertion] = createReferenceComparison(
+      fixed,
+      base,
+      proposed,
+    )(current.doc);
+    expect(insertion.from).toBe(6);
+    expect(revertReferenceChange(current, insertion)?.doc.textContent).toBe(
+      fixed.textContent,
+    );
+  });
+
   it("keeps the proposed deletion pending when the preceding space goes with the replacement", () => {
     const current = state("Start blue end.");
     expect(pendingAfter("Start red end.", current.tr.delete(6, 11))).toEqual([
@@ -346,5 +388,284 @@ describe("direct edits near pending comparison passages", () => {
     expect(pendingAfter(paint, current.tr.insertText("sea", 15, 18))).toEqual([
       ["red", "sky"],
     ]);
+  });
+
+  function simulateEditAndRevert(
+    fixedMarkdown: string,
+    proposedMarkdown: string,
+    editedMarkdown: string,
+    base: "new" | "old" = "new",
+  ) {
+    const fixed = doc(fixedMarkdown);
+    const proposed = doc(proposedMarkdown);
+    const edited = doc(editedMarkdown);
+    const compare = createReferenceComparison(fixed, base, proposed);
+    const oldChanges = compare(proposed);
+    const oldIds = new Set(oldChanges.flatMap(referenceChangeIds));
+    const afterChanges = compare(edited);
+    const revised = revisedPendingIds(oldChanges, afterChanges, []);
+    const autoKept = new Set<string>();
+    for (const change of afterChanges) {
+      for (const id of referenceChangeIds(change)) {
+        if (!oldIds.has(id) && !revised.has(id)) autoKept.add(id);
+      }
+    }
+    const editedWithKept = EditorState.create({
+      doc: edited,
+    }).tr.setDocAttribute("kept", [...autoKept]).doc;
+    const reopened = createReferenceComparison(
+      fixed,
+      base,
+      proposed,
+    )(editedWithKept);
+    const pending = reopened.filter(
+      (change) => !autoKept.has(change.item.changeId),
+    );
+    expect(pending).toHaveLength(1);
+    const reverted = revertReferenceChange(
+      EditorState.create({ doc: editedWithKept }),
+      pending[0],
+    );
+    const afterRevert = reverted
+      ? createReferenceComparison(
+          fixed,
+          base,
+          proposed,
+        )(reverted.doc).filter((change) => !autoKept.has(change.item.changeId))
+      : undefined;
+    return { pending, autoKept, reverted, afterRevert };
+  }
+
+  it.each([
+    "new",
+    "old",
+  ] as const)("does not duplicate an adjacent bolded word when reverting an insertion on the %s side", (base) => {
+    const { pending, reverted, afterRevert } = simulateEditAndRevert(
+      "We have enough.",
+      "We almost have enough.",
+      "We almost **have** enough.",
+      base,
+    );
+    expect(pending[0].item[base === "new" ? "newText" : "oldText"]).toBe(
+      "almost",
+    );
+    expect(reverted?.doc.content.eq(doc("We **have** enough.").content)).toBe(
+      true,
+    );
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("does not duplicate an adjacent replaced word when reverting an insertion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We have enough.",
+      "We almost have enough.",
+      "We almost had enough.",
+    );
+    expect(reverted?.doc.textContent).toBe("We had enough.");
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("does not duplicate a preceding edited word when reverting an insertion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We have enough.",
+      "We almost have enough.",
+      "They almost have enough.",
+    );
+    expect(reverted?.doc.textContent).toBe("They have enough.");
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps bolding adjacent to a deletion independent when reverting the deletion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We almost have enough.",
+      "We have enough.",
+      "We **have** enough.",
+    );
+    expect(
+      reverted?.doc.content.eq(doc("We almost **have** enough.").content),
+    ).toBe(true);
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps bolding before a deletion independent when reverting the deletion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We have almost.",
+      "We have.",
+      "We **have**.",
+    );
+    expect(reverted?.doc.content.eq(doc("We **have** almost.").content)).toBe(
+      true,
+    );
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps independent edits on both sides of a deletion separate when reverting the deletion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We almost have enough.",
+      "We have enough.",
+      "They **have** enough.",
+    );
+    expect(
+      reverted?.doc.content.eq(doc("They almost **have** enough.").content),
+    ).toBe(true);
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps edits to the proposed word itself pending instead of auto-keeping", () => {
+    const fixed = doc("We have enough.");
+    const proposed = doc("We almost have enough.");
+    const edited = doc("We nearly have enough.");
+    const compare = createReferenceComparison(fixed, "new", proposed);
+    const oldChanges = compare(proposed);
+    const afterChanges = compare(edited);
+    const revised = revisedPendingIds(oldChanges, afterChanges, []);
+    expect(revised.has(afterChanges[0].item.changeId)).toBe(true);
+    const reverted = revertReferenceChange(
+      EditorState.create({ doc: edited }),
+      afterChanges[0],
+    );
+    expect(reverted?.doc.textContent).toBe("We have enough.");
+  });
+
+  it("preserves independent block formatting on a neighboring paragraph when reverting a proposed paragraph", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "Start.\n\nEnd.",
+      "Start.\n\nProposed paragraph.\n\nEnd.",
+      "Start.\n\nProposed paragraph.\n\n# End.",
+    );
+    expect(reverted?.doc.content.eq(doc("Start.\n\n# End.").content)).toBe(
+      true,
+    );
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("preserves independent block formatting even when another sibling paragraph is added", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "Start.\n\nEnd.",
+      "Start.\n\nProposed paragraph.\n\nEnd.",
+      "Start.\n\nProposed paragraph.\n\n# End.\n\nExtra.",
+    );
+    expect(
+      reverted?.doc.content.eq(doc("Start.\n\n# End.\n\nExtra.").content),
+    ).toBe(true);
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("preserves a heading-level reformat even when another sibling paragraph is added", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "Start.\n\n## End.",
+      "Start.\n\nProposed paragraph.\n\n## End.",
+      "Start.\n\nProposed paragraph.\n\n# End.\n\nExtra.",
+    );
+    expect(
+      reverted?.doc.content.eq(doc("Start.\n\n# End.\n\nExtra.").content),
+    ).toBe(true);
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps a revised insertion independent from a subsequent edit to the following word", () => {
+    const fixed = doc("Start end.");
+    const proposed = doc("Start ABC end.");
+    const compare = createReferenceComparison(fixed, "new", proposed);
+    const initial = compare(proposed);
+    const step1Doc = doc("Start AX end.");
+    const step1Changes = compare(step1Doc);
+    const kept1 = new Set<string>();
+    const revised1 = revisedPendingIds(initial, step1Changes, []);
+    const initialIds = new Set(initial.flatMap(referenceChangeIds));
+    for (const change of step1Changes) {
+      for (const id of referenceChangeIds(change)) {
+        if (!initialIds.has(id) && !revised1.has(id)) kept1.add(id);
+      }
+    }
+    const step2Doc = doc("Start AX finish.");
+    const step2Changes = compare(step2Doc);
+    const step1Ids = new Set(step1Changes.flatMap(referenceChangeIds));
+    const revised2 = revisedPendingIds(step1Changes, step2Changes, [...kept1]);
+    const kept2 = new Set(kept1);
+    for (const change of step2Changes) {
+      for (const id of referenceChangeIds(change)) {
+        if (!step1Ids.has(id) && !revised2.has(id)) kept2.add(id);
+      }
+    }
+    const reopened = EditorState.create({
+      doc: step2Doc,
+    }).tr.setDocAttribute("kept", [...kept2]).doc;
+    const reopenedChanges = createReferenceComparison(
+      fixed,
+      "new",
+      proposed,
+    )(reopened);
+    const pending = reopenedChanges.filter(
+      (change) => !kept2.has(change.item.changeId),
+    );
+    expect(pending).toHaveLength(1);
+    expect(pending[0].item.newText).toBe("AX");
+    const reverted = revertReferenceChange(
+      EditorState.create({ doc: reopened }),
+      pending[0],
+    );
+    expect(reverted?.doc.textContent).toBe("Start finish.");
+    const afterRevert = reverted
+      ? createReferenceComparison(
+          fixed,
+          "new",
+          proposed,
+        )(reverted.doc).filter((change) => !kept2.has(change.item.changeId))
+      : undefined;
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps a revised insertion independent from a subsequent edit to the preceding word", () => {
+    const fixed = doc("Start end.");
+    const proposed = doc("Start ABC end.");
+    const compare = createReferenceComparison(fixed, "new", proposed);
+    const initial = compare(proposed);
+    const step1Doc = doc("Start AX end.");
+    const step1Changes = compare(step1Doc);
+    const kept1 = new Set<string>();
+    const revised1 = revisedPendingIds(initial, step1Changes, []);
+    const initialIds = new Set(initial.flatMap(referenceChangeIds));
+    for (const change of step1Changes) {
+      for (const id of referenceChangeIds(change)) {
+        if (!initialIds.has(id) && !revised1.has(id)) kept1.add(id);
+      }
+    }
+    const step2Doc = doc("Begin AX end.");
+    const step2Changes = compare(step2Doc);
+    const step1Ids = new Set(step1Changes.flatMap(referenceChangeIds));
+    const revised2 = revisedPendingIds(step1Changes, step2Changes, [...kept1]);
+    const kept2 = new Set(kept1);
+    for (const change of step2Changes) {
+      for (const id of referenceChangeIds(change)) {
+        if (!step1Ids.has(id) && !revised2.has(id)) kept2.add(id);
+      }
+    }
+    const reopened = EditorState.create({
+      doc: step2Doc,
+    }).tr.setDocAttribute("kept", [...kept2]).doc;
+    const reopenedChanges = createReferenceComparison(
+      fixed,
+      "new",
+      proposed,
+    )(reopened);
+    const pending = reopenedChanges.filter(
+      (change) => !kept2.has(change.item.changeId),
+    );
+    expect(pending).toHaveLength(1);
+    expect(pending[0].item.newText).toBe("AX");
+    const reverted = revertReferenceChange(
+      EditorState.create({ doc: reopened }),
+      pending[0],
+    );
+    expect(reverted?.doc.textContent).toBe("Begin end.");
+    const afterRevert = reverted
+      ? createReferenceComparison(
+          fixed,
+          "new",
+          proposed,
+        )(reverted.doc).filter((change) => !kept2.has(change.item.changeId))
+      : undefined;
+    expect(afterRevert).toEqual([]);
   });
 });

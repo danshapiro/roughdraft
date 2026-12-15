@@ -63,6 +63,7 @@ export function revisedPendingIds(
   const decided = new Set(previousKept);
   // The previous card was one reviewable passage, including any connecting
   // words. Compare each new part separately to exclude nearby direct edits.
+  const currentIds = new Set(changes.flatMap(referenceChangeIds));
   const pending = previous.filter(
     (change) => !decided.has(change.item.changeId),
   );
@@ -81,6 +82,16 @@ export function revisedPendingIds(
         i++
       ) {
         const range = pending[i];
+        // An unchanged change already owns its exact slot. A neighboring
+        // replacement or point insertion belongs to the user's independent edit.
+        if (
+          currentIds.has(range.item.changeId) &&
+          range.item.changeId !== change.item.changeId &&
+          (range.referenceFrom === range.referenceTo ||
+            (from === to &&
+              (from === range.referenceFrom || from === range.referenceTo)))
+        )
+          continue;
         if (
           (range.referenceFrom < to && from < range.referenceTo) ||
           from === to ||
@@ -257,10 +268,83 @@ function hashIdentity(json: string) {
   return ((BigInt(high) << 32n) | BigInt(low)).toString(36);
 }
 
+type ProjectedChange = Omit<ReferenceChange, "expected" | "overlapsSuggestion">;
+const inlineInsertion = (change: ProjectedChange) =>
+  !change.structural && change.referenceFrom === change.referenceTo;
+
+function frozenInsertionAnchors(
+  reference: ProseMirrorNode,
+  original: ProseMirrorNode,
+  base: BaseSide,
+) {
+  const anchors = new Map<number, number[]>();
+  for (const group of createReferenceComparison(reference, base)(original)) {
+    for (const part of group.parts ?? [group]) {
+      if (!inlineInsertion(part)) continue;
+      const block = reference.resolve(part.referenceFrom).start();
+      const points = anchors.get(block) ?? [];
+      points.push(part.referenceFrom);
+      anchors.set(block, points);
+    }
+  }
+  return anchors;
+}
+
+/** Repeating a neighboring word can move an insertion in the raw diff. Restore
+ * its original location only if deleting either copy produces identical content.
+ * Keep the raw diff ID so previous saved decisions still apply. */
+function alignRepeatedInsertions(
+  changes: ProjectedChange[],
+  fixed: ProseMirrorNode,
+  edited: ProseMirrorNode,
+  anchors: Map<number, number[]>,
+) {
+  for (const [index, change] of changes.entries()) {
+    if (!inlineInsertion(change)) continue;
+    const point = change.referenceFrom;
+    const points = anchors.get(fixed.resolve(point).start());
+    if (!points || points.includes(point)) continue;
+    const previous = changes[index - 1],
+      next = changes[index + 1];
+    const matches = points.filter((anchor) => {
+      if (
+        anchor < (previous?.referenceTo ?? 0) ||
+        anchor > (next?.referenceFrom ?? fixed.content.size)
+      )
+        return false;
+      const left = Math.min(anchor - point, 0),
+        right = Math.max(anchor - point, 0);
+      if (
+        change.from + left < (previous?.to ?? 0) ||
+        change.to + right > (next?.from ?? edited.content.size)
+      )
+        return false;
+      const unchanged = fixed.slice(point + left, point + right);
+      return (
+        unchanged.eq(edited.slice(change.from + left, change.from + right)) &&
+        unchanged.eq(edited.slice(change.to + left, change.to + right))
+      );
+    });
+    if (matches.length !== 1) continue;
+    const delta = matches[0] - point;
+    change.from += delta;
+    change.to += delta;
+    change.referenceFrom = change.referenceTo = matches[0];
+    const side = change.baseSide === "old" ? "oldText" : "newText";
+    change.item[side] = summarizeComparisonContent(
+      edited
+        .slice(change.from, change.to)
+        .content.content.map((node) => node.toJSON()),
+      false,
+    );
+  }
+}
+
 export function createReferenceComparison(
   reference: ProseMirrorNode,
   baseSide: BaseSide = "new",
-) {
+  originalBase?: ProseMirrorNode,
+): (current: ProseMirrorNode) => ReferenceChange[] {
   const opposite = project(reference).doc;
   // ProseMirror shares unchanged nodes between transactions. Keep their JSON
   // stable so the matcher can reuse text, semantic keys and alignment scores.
@@ -277,7 +361,9 @@ export function createReferenceComparison(
     json.set(node, value);
     return value;
   };
-  const comparison = createRenderedComparisonObserver();
+  const comparison = createRenderedComparisonObserver(
+    originalBase && toJson(project(originalBase).doc).content,
+  );
   type LocalChange = {
     digest: string;
     kind: CriticChangeRailItem["kind"];
@@ -287,10 +373,10 @@ export function createReferenceComparison(
   const identity = (fragment: Fragment) =>
     comparison.identity(fragment.content.map(toJson));
 
-  type ProjectedChange = Omit<
-    ReferenceChange,
-    "expected" | "overlapsSuggestion"
-  >;
+  let insertionAnchors: Map<number, number[]> | undefined;
+  let legacyComparison:
+    | ReturnType<typeof createReferenceComparison>
+    | undefined;
   let previousAccepted: ProseMirrorNode | undefined;
   let projectedChanges: ProjectedChange[] = [];
   const isOld = baseSide === "old";
@@ -382,6 +468,23 @@ export function createReferenceComparison(
           },
           !isOld,
         );
+        if (
+          originalBase &&
+          !edited.content.eq(originalBase.content) &&
+          projectedChanges.some(inlineInsertion)
+        ) {
+          insertionAnchors ??= frozenInsertionAnchors(
+            opposite,
+            originalBase,
+            baseSide,
+          );
+          alignRepeatedInsertions(
+            projectedChanges,
+            opposite,
+            edited,
+            insertionAnchors,
+          );
+        }
       }
     }
     const map = projection.mapping.maps.length
@@ -443,21 +546,59 @@ export function createReferenceComparison(
       current.firstChild?.type.name === "yamlFrontmatter"
         ? current.firstChild.nodeSize
         : 0;
-    return groupReferenceChanges(
+    const groups = groupReferenceChanges(
       current,
       legacyMetadataKept
         ? mapped.filter((change) => change.to > yamlEnd)
         : mapped,
     );
+    if (!originalBase) return groups;
+    // Older reviews could keep a structural replacement that included the
+    // neighboring paragraph. Honor its saved ID until the passage is edited.
+    const keptIds: string[] = reviewState(current).kept ?? [];
+    if (!keptIds.length) return groups;
+    const currentIds = new Set(groups.flatMap(referenceChangeIds));
+    const unknown = new Set(
+      keptIds.filter(
+        (id) => id.startsWith("reference-") && !currentIds.has(id),
+      ),
+    );
+    if (!unknown.size) return groups;
+    legacyComparison ??= createReferenceComparison(reference, baseSide);
+    const recorded = legacyComparison(current).filter(
+      (change) => change.structural && unknown.has(change.item.changeId),
+    );
+    if (!recorded.length) return groups;
+    const others = groups.filter(
+      (change) =>
+        !recorded.some(
+          (old) =>
+            old.from <= change.from &&
+            change.to <= old.to &&
+            old.referenceFrom <= change.referenceFrom &&
+            change.referenceTo <= old.referenceTo,
+        ),
+    );
+    return [...others, ...recorded].sort(
+      (a, b) => a.from - b.from || a.referenceFrom - b.referenceFrom,
+    );
   };
 }
 
+/** Reuse the same frozen pair for the live editor and detached outcomes. */
+export interface FrozenComparison {
+  doc: ProseMirrorNode;
+  changes: (doc: ProseMirrorNode) => ReferenceChange[];
+}
+
 export function referenceChanges(
-  reference: ProseMirrorNode,
+  reference: ProseMirrorNode | FrozenComparison,
   current: ProseMirrorNode,
   baseSide: BaseSide = "new",
 ): ReferenceChange[] {
-  return createReferenceComparison(reference, baseSide)(current);
+  return "changes" in reference
+    ? reference.changes(current)
+    : createReferenceComparison(reference, baseSide)(current);
 }
 
 export function revertReferenceChange(

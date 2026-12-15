@@ -168,6 +168,9 @@ export function serializeRevisionNode(
       const body = fragment.body;
       if (body.trim()) bodies.push(body);
     }
+    // Empty typing paragraphs serialize to nothing. A placeholder for an
+    // empty run would leave its paragraph breaks around the adjacent review.
+    if (!bodies.length) continue;
     const ordinal = substitutions.length;
     const token = `${cache.prefix}${ordinal}z`;
     cache.placeholders[ordinal] ??= doc.type.schema.nodes.paragraph.create(

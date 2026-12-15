@@ -88,33 +88,46 @@ test("source-created comment keeps a later reply when its source creation is und
   request,
 }) => {
   const plain = "# Editing notes\n\nRead guidance carefully.\n";
-  const { read } = await open(page, request, plain);
-  await replaceSource(page, original);
+  const { filename, read } = await open(page, request, plain);
+  const revised = original.replace("# Editing notes", "# Revised notes");
+  await replaceSource(page, revised);
   await expect
     .poll(async () => (await read()).reviewComments?.length ?? 0)
     .toBe(1);
   await page.getByTestId("revision-format").click();
   await page.getByTestId("comment-thread-c1").click();
   await page.getByTestId("comment-rail-c1-action-reply").click();
-  const reply = page.getByTestId("comment-rail-c2-editor");
+  const { editor: reply, id: replyId } = await activeCommentDraft(page);
+  await expect(reply).toBeFocused();
   await reply.fill("Later reply");
   await reply.press("Control+Enter");
-  await expect
-    .poll(async () => (await read()).reviewComments?.map((c) => c.content))
-    .toContain("Later reply");
+  const expectSavedThread = () =>
+    expect
+      .poll(async () => (await read()).reviewComments)
+      .toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "c1", content: "Original comment" }),
+          expect.objectContaining({
+            id: replyId,
+            parentCommentId: "c1",
+            content: "Later reply",
+          }),
+        ]),
+      );
+  const expectFileHeading = (heading: string) =>
+    expect
+      .poll(() => fs.readFileSync(filename, "utf8").split("\n")[0])
+      .toBe(heading);
+  await expectFileHeading("# Revised notes");
+  await expectSavedThread();
   await page.getByTestId("revision-undo").click();
-  await expect
-    .poll(async () => (await read()).reviewComments?.map((c) => c.content))
-    .toContain("Original comment");
-  await expect
-    .poll(async () => (await read()).reviewComments?.map((c) => c.content))
-    .toContain("Later reply");
+  await expectFileHeading("# Editing notes");
+  await expectSavedThread();
   await page.getByTestId("revision-redo").click();
-  await expect
-    .poll(async () => (await read()).reviewComments?.map((c) => c.content))
-    .toContain("Later reply");
+  await expectFileHeading("# Revised notes");
+  await expectSavedThread();
   await page.reload();
-  await expect(page.getByTestId("document-review-rail")).toContainText(
+  await expect(page.getByTestId("comment-thread-c1")).toContainText(
     "Later reply",
   );
 });

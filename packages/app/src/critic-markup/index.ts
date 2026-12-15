@@ -98,6 +98,87 @@ interface CriticChangeToken {
 const schema = getSchema(createEditorExtensions(""));
 const htmlParser = ProseMirrorDOMParser.fromSchema(schema);
 const domSerializer = DOMSerializer.fromSchema(schema);
+const INLINE_CRITIC_EXCLUDE =
+  "pre, code, [data-yaml-frontmatter], [data-critic-block]";
+
+function stripTextMarker(
+  node: JSONContent,
+  marker: string,
+): JSONContent | null {
+  if (node.type === "text") {
+    const text = (node.text ?? "").replaceAll(marker, "");
+    return text ? { ...node, text } : null;
+  }
+  if (!node.content) return node;
+  return {
+    ...node,
+    content: node.content
+      .map((child) => stripTextMarker(child, marker))
+      .filter((child): child is JSONContent => child !== null),
+  };
+}
+
+function hasInlineCriticChange(node: Node | null): boolean {
+  if (!(node instanceof Element)) return false;
+  if (node.matches("span[data-critic-change-kind]")) {
+    return !node.closest(INLINE_CRITIC_EXCLUDE);
+  }
+  for (const span of node.querySelectorAll("span[data-critic-change-kind]")) {
+    if (!span.closest(INLINE_CRITIC_EXCLUDE)) return true;
+  }
+  return false;
+}
+
+function protectHtmlWhitespaceAroundCriticChanges(
+  element: HTMLElement,
+): string | null {
+  if (!hasInlineCriticChange(element)) return null;
+  let marker = "\uE000";
+  const html = element.innerHTML;
+  while (html.includes(marker)) {
+    marker = String.fromCodePoint((marker.codePointAt(0) ?? 0xe000) + 1);
+  }
+  const walker = element.ownerDocument.createTreeWalker(
+    element,
+    NodeFilter.SHOW_TEXT,
+  );
+  const textNodes: Text[] = [];
+  for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+    textNodes.push(current as Text);
+  }
+  const isHtmlWhitespace = (char: string | undefined) =>
+    char === " " ||
+    char === "\t" ||
+    char === "\n" ||
+    char === "\r" ||
+    char === "\f";
+  for (const textNode of textNodes) {
+    const parent = textNode.parentElement;
+    if (!parent || parent.closest(INLINE_CRITIC_EXCLUDE)) continue;
+    let value = textNode.data;
+    if (!value) continue;
+    const insideCritic = Boolean(
+      parent.closest("span[data-critic-change-kind]"),
+    );
+    const afterCritic =
+      insideCritic || hasInlineCriticChange(textNode.previousSibling);
+    const beforeCritic =
+      insideCritic || hasInlineCriticChange(textNode.nextSibling);
+    if (
+      afterCritic &&
+      isHtmlWhitespace(value[0]) &&
+      (insideCritic || Boolean(value.trim()) || Boolean(textNode.nextSibling))
+    ) {
+      value = `${marker}${value}`;
+    }
+    if (beforeCritic && isHtmlWhitespace(value[value.length - 1])) {
+      value = `${value}${marker}`;
+    }
+    textNode.data = value;
+  }
+  return marker;
+}
+
 const parseHtml = (html: string): JSONContent => {
   const element = elementFromString(html);
   // TipTap removes whitespace-only HTML text nodes. These marked newlines are
@@ -106,7 +187,11 @@ const parseHtml = (html: string): JSONContent => {
     '[data-yaml-frontmatter] span[data-yaml-line-ending="crlf"]',
   ))
     if (!newline.textContent) newline.textContent = "\n";
-  return htmlParser.parse(element).toJSON();
+  // HTML collapses spaces adjacent to inline suggestion <span> tags. Preserve
+  // boundary whitespace across CriticMarkup changes in a sentinel pass.
+  const marker = protectHtmlWhitespaceAroundCriticChanges(element);
+  const parsed = htmlParser.parse(element).toJSON();
+  return marker ? (stripTextMarker(parsed, marker) ?? parsed) : parsed;
 };
 const renderHtml = (doc: JSONContent) =>
   getHTMLFromFragment(schema.nodeFromJSON(doc).content, schema);
@@ -1324,7 +1409,11 @@ function addCriticCommentRule(
         return serializeCriticChangeElement(
           service,
           criticChangeElement,
-          service.turndown(criticChangeElement.innerHTML).trim(),
+          serializeInlineChangeInner(
+            service,
+            criticChangeElement,
+            Boolean(readCriticBlockChange(criticChangeElement)),
+          ),
           comments,
           commentIds,
           useEndmatter,
@@ -1551,6 +1640,19 @@ function getChangeCommentBlocks(
   );
 }
 
+function serializeInlineChangeInner(
+  service: TurndownService,
+  element: HTMLElement,
+  block: boolean,
+): string {
+  if (block) return service.turndown(element).trim();
+  const inner = service.turndown(element.innerHTML).trim();
+  const text = element.textContent ?? "";
+  return inner
+    ? `${/^\s*/.exec(text)?.[0] ?? ""}${inner}${/\s*$/.exec(text)?.[0] ?? ""}`
+    : text;
+}
+
 function serializeCriticChangeElement(
   service: TurndownService,
   element: HTMLElement,
@@ -1620,15 +1722,9 @@ function serializeCriticChangeElement(
       change.changeId,
     )
   ) {
-    let replacement = literalReplacement
+    const replacement = literalReplacement
       ? literalReplacement(nextElement)
-      : service.turndown(nextElement).trim();
-    if (!block && !literalReplacement) {
-      const text = nextElement.textContent ?? "";
-      replacement = replacement
-        ? `${/^\s*/.exec(text)?.[0] ?? ""}${replacement}${/\s*$/.exec(text)?.[0] ?? ""}`
-        : text;
-    }
+      : serializeInlineChangeInner(service, nextElement, block);
     return `{~~${body}~>${payload(replacement)}~~}${metadata}${commentBlocks}`;
   }
 
@@ -1692,6 +1788,12 @@ function addCriticChangeRule(
       );
     },
   };
+  service.addRule("criticWhitespaceBarrier", {
+    filter: (node) =>
+      node.nodeName === "WBR" &&
+      (node as HTMLElement).hasAttribute("data-roughdraft-ws-barrier"),
+    replacement: () => "",
+  });
   service.addRule("criticChange", changeRule);
   const selectRule = service.rules.forNode.bind(service.rules);
   service.rules.forNode = (node) => {
@@ -2476,6 +2578,23 @@ function encodeYamlProposalText(
   return ids;
 }
 
+function insertCriticWhitespaceBarriers(
+  fragment: HTMLElement | DocumentFragment,
+) {
+  const document = fragment.ownerDocument;
+  for (const span of fragment.querySelectorAll<HTMLElement>(
+    "span[data-critic-change-kind]",
+  )) {
+    if (span.closest(INLINE_CRITIC_EXCLUDE)) continue;
+    const leading = document.createElement("wbr");
+    leading.setAttribute("data-roughdraft-ws-barrier", "1");
+    const trailing = document.createElement("wbr");
+    trailing.setAttribute("data-roughdraft-ws-barrier", "1");
+    span.prepend(leading);
+    span.append(trailing);
+  }
+}
+
 export function editorStateToCriticMarkdown(
   doc: JSONContent,
   comments: Map<string, CriticComment>,
@@ -2507,7 +2626,7 @@ export function editorStateToCriticMarkdown(
   }
   const encodedCodeComments = encodeCommentedCode(fragment);
   const encodedYamlChanges = encodeYamlProposalText(fragment);
-  const service = createTurndownService();
+  const service = createTurndownService({ preserveImageSources: true });
   const escapeMarkdownText = service.escape.bind(service);
   // Review wrappers are introduced by the annotation rules after text escapes.
   // A user typing the same punctuation in the document is writing literal text.
@@ -2584,6 +2703,7 @@ export function editorStateToCriticMarkdown(
     frontmatterSuggestions,
     encodedYamlChanges,
   );
+  insertCriticWhitespaceBarriers(fragment);
   const body = service.turndown(fragment).trimEnd();
   let normalized = body
     ? normalizeBlockSpacing(`${body}\n`)

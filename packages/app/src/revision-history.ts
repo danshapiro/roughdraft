@@ -9,6 +9,10 @@ import {
   criticMarkdownToEditorState,
 } from "./critic-markup";
 import { splitYamlFrontmatter } from "./markdown";
+import {
+  omittedTypingSpaces,
+  parseRemoteRevision,
+} from "./revision-remote-source";
 import { createEditorExtensions } from "./editor-extensions";
 import {
   documentMetadata,
@@ -18,6 +22,20 @@ import {
 
 export function reviewedChanges(doc: Node): ReviewedChange[] {
   return reviewState(doc).reviewed ?? [];
+}
+
+/** Sidecar positions use the document another editor will read from this Markdown. */
+export function serializedReviewedChanges(
+  doc: Node,
+  markdown: string,
+): ReviewedChange[] {
+  const history = reviewedChanges(doc);
+  if (!history.length) return history;
+  const projection = omittedTypingSpaces(
+    doc,
+    (state) => parseRemoteRevision(markdown, state).doc,
+  );
+  return projection ? mapReviewedChanges(history, projection) : history;
 }
 
 let migrationSchema: ReturnType<typeof getSchema> | undefined;

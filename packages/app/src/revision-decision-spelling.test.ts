@@ -233,3 +233,30 @@ test.each([
     }),
   );
 });
+
+test.each([
+  "",
+  "\n",
+  "\r\n",
+  "\r\n\r\n\r\n",
+])("removing the last review metadata preserves the saved file ending %j", (ending) => {
+  const source =
+    "First {++new ++}{#s1}word.\r\n\r\nLast line.\r\n\r\n---\r\nsuggestions:\r\n  s1:\r\n    by: AI\r\n    at: 2026-11-19T05:13:01.272Z\r\n";
+  const clean = `First word.\r\n\r\nLast line.${ending}`;
+  const schema = getSchema([...createEditorExtensions(""), RevisionSource]);
+  const parsed = criticMarkdownToEditorState(source);
+  const state = EditorState.create({ doc: schema.nodeFromJSON(parsed.doc) });
+  const prepared = new RevisionDecisionSpelling().begin(
+    source,
+    state,
+    ["s1"],
+    "accept",
+    parsed.comments,
+    new Set(),
+    clean,
+  );
+  expect(prepared?.after.markdown).toBe(
+    clean.replace("First word.", "First new word."),
+  );
+  expect(prepared?.after.cleanMarkdown).toBe(prepared?.after.markdown);
+});

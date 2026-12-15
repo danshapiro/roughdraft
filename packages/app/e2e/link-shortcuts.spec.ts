@@ -125,3 +125,32 @@ test("navigation skips unrelated headings and links, enters a note, and opens th
     removeMarkdownProject(project);
   }
 });
+
+test("the link shortcut edits a one-character link without changing its neighbors", async ({
+  page,
+}) => {
+  const project = createMarkdownProject("one-letter-link");
+  try {
+    await openMarkdownFile(
+      page,
+      writeProjectFile(
+        project,
+        "draft.md",
+        "Open [x](https://old.example/) here.\n",
+      ),
+    );
+    await setRevisionMode(page, "Edit");
+    await selectRichText(page, "x");
+    await page.keyboard.press("ControlOrMeta+k");
+    const input = page.getByTestId("link-url-input");
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue("https://old.example/");
+    await input.fill("https://new.example/");
+    await input.press("Enter");
+    await expect
+      .poll(() => readProjectFile(project, "draft.md"))
+      .toBe("Open [x](https://new.example/) here.\n");
+  } finally {
+    removeMarkdownProject(project);
+  }
+});

@@ -2,6 +2,8 @@ import type {
   Mark as ProseMirrorMark,
   Node as ProseMirrorNode,
 } from "@tiptap/pm/model";
+import { NodeSelection, TextSelection } from "@tiptap/pm/state";
+import type { Editor } from "@tiptap/react";
 import { readCriticBlockChange } from "./editor-extensions";
 import type { ReferenceChange } from "./revision-reference";
 
@@ -149,4 +151,53 @@ export function collectSelectedReviewChangeIds({
       (order.get(left) ?? Number.MAX_SAFE_INTEGER) -
       (order.get(right) ?? Number.MAX_SAFE_INTEGER),
   );
+}
+
+export function currentBrowserTextSelection(editor: Editor) {
+  const { view } = editor;
+  const selection = view.dom.ownerDocument.getSelection();
+  if (
+    view.composing ||
+    !view.hasFocus() ||
+    editor.state.selection instanceof NodeSelection ||
+    !selection?.anchorNode ||
+    !selection.focusNode ||
+    !view.dom.contains(selection.anchorNode) ||
+    !view.dom.contains(selection.focusNode)
+  )
+    return null;
+
+  const insideNonEditable = (node: Node) => {
+    const element = node instanceof Element ? node : node.parentElement;
+    return Boolean(element?.closest('[contenteditable="false"]'));
+  };
+  if (
+    insideNonEditable(selection.anchorNode) ||
+    insideNonEditable(selection.focusNode)
+  )
+    return null;
+
+  // A click or navigation key can move the caret before ProseMirror receives
+  // selectionchange, including into empty paragraph elements (<p><br></p>).
+  // Highlights and shortcuts should follow the visible caret.
+  try {
+    const $anchor = editor.state.doc.resolve(
+      view.posAtDOM(selection.anchorNode, selection.anchorOffset),
+    );
+    const $focus = editor.state.doc.resolve(
+      view.posAtDOM(selection.focusNode, selection.focusOffset),
+    );
+    if (!$anchor.parent.isTextblock || !$focus.parent.isTextblock) return null;
+    return TextSelection.between($anchor, $focus);
+  } catch {
+    return null;
+  }
+}
+
+export function syncBrowserTextSelection(editor: Editor | null): boolean {
+  if (!editor || editor.isDestroyed || !editor.isEditable) return false;
+  const nextSelection = currentBrowserTextSelection(editor);
+  if (!nextSelection || nextSelection.eq(editor.state.selection)) return false;
+  editor.view.dispatch(editor.state.tr.setSelection(nextSelection));
+  return true;
 }

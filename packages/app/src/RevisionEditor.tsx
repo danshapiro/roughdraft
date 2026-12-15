@@ -7,9 +7,15 @@ import {
   undoDepth,
 } from "@tiptap/pm/history";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
-import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
+import {
+  type EditorState,
+  Plugin,
+  PluginKey,
+  type Transaction,
+} from "@tiptap/pm/state";
 import { DecorationSet } from "@tiptap/pm/view";
 import type { Editor } from "@tiptap/react";
+import { changedPasteTarget, pasteAtSelection } from "./editor-paste";
 import {
   Check,
   ClipboardPaste,
@@ -71,7 +77,7 @@ import {
   readCriticBlockChange,
 } from "./editor-extensions";
 import { cn } from "./lib/utils";
-import { splitYamlDocumentMetadata, toHtml } from "./markdown";
+import { splitYamlDocumentMetadata } from "./markdown";
 import {
   type DocumentInteractionMode,
   RichTextEditorSurface,
@@ -88,6 +94,7 @@ import {
   type ReviewDecision,
   reviewShortcut,
 } from "./review-decisions";
+import { syncBrowserTextSelection } from "./review-selection";
 import {
   decideReviewChanges,
   decideSelectedReviewChanges,
@@ -120,6 +127,7 @@ import {
   recordReviewedChange,
   reopenReviewedChange,
   reviewedChanges,
+  serializedReviewedChanges,
 } from "./revision-history";
 import {
   cleanRevisionMarkdown,
@@ -149,8 +157,8 @@ import {
 import { publicRevisionNode } from "./revision-private-comments";
 import { suggestionPositions } from "./revision-projection";
 import {
-  type BaseSide,
   createReferenceComparison,
+  type FrozenComparison,
   revisedPendingIds,
   type ReferenceChange,
   referenceChangeIds,
@@ -252,20 +260,14 @@ function referenceDocument(schema: Editor["schema"], markdown: string) {
 
 function useReference(
   editor: Editor | null,
-  markdown: string | null,
-  baseSide: BaseSide,
+  reference: FrozenComparison | null,
   mode: DocumentInteractionMode,
 ) {
   const modeRef = useRef(mode);
   modeRef.current = mode;
   useEffect(() => {
-    if (!editor || markdown === null) return;
-    const parsed = criticMarkdownToEditorState(
-      markdown,
-      editableMarkdownOptions,
-    );
-    const reference = editor.schema.nodeFromJSON(parsed.doc);
-    const compare = createReferenceComparison(reference, baseSide);
+    if (!editor || !reference) return;
+    const compare = reference.changes;
     let previousDecorations:
       | {
           content: ProseMirrorNode["content"];
@@ -372,7 +374,7 @@ function useReference(
     return () => {
       if (!editor.isDestroyed) editor.unregisterPlugin(referenceKey);
     };
-  }, [editor, markdown, baseSide]);
+  }, [editor, reference]);
 }
 
 function pathLeaf(path: string) {
@@ -605,7 +607,11 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const [blocked, setBlocked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [manualPaste, setManualPaste] = useState<string | null>(null);
+  const [manualPaste, setManualPaste] = useState<{
+    text: string;
+    target: EditorState;
+    error?: string;
+  } | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const {
     containerRef: toolbarContainerRef,
@@ -880,7 +886,21 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
     };
   }, [editor, registerAdapter, uiDraftStore, readDraft]);
 
-  useReference(editor, reference, baseSide, interaction);
+  const originalBase =
+    baseSide === "new" ? initial.afterText : initial.beforeText;
+  const frozenComparison = useMemo(() => {
+    if (!editor || reference === null) return null;
+    const doc = referenceDocument(editor.schema, reference);
+    return {
+      doc,
+      changes: createReferenceComparison(
+        doc,
+        baseSide,
+        referenceDocument(editor.schema, originalBase),
+      ),
+    };
+  }, [editor, reference, baseSide, originalBase]);
+  useReference(editor, frozenComparison, interaction);
 
   useEffect(() => {
     if (!editor) return;
@@ -1076,7 +1096,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             decisions: Object.fromEntries(
               kept(current).map((id) => [id, "kept"]),
             ),
-            reviewed: reviewedChanges(publicCurrent),
+            reviewed: serializedReviewedChanges(publicCurrent, reviewMarkdown),
             ...(reviewState(publicCurrent).materializedReferences?.length
               ? {
                   materializedReferences:
@@ -1175,7 +1195,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       if (changeId === "document-metadata" && reference !== null) {
         const transaction = decideReviewChanges(
           live.state,
-          referenceDocument(live.schema, reference),
+          frozenComparison,
           baseSide,
           keep ? "accept" : "reject",
           true,
@@ -1242,7 +1262,13 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
       }
       return true;
     },
-    [baseSide, reference, beginNativeDecision, finishNativeDecision],
+    [
+      baseSide,
+      reference,
+      frozenComparison,
+      beginNativeDecision,
+      finishNativeDecision,
+    ],
   );
 
   const decideAll = useCallback(
@@ -1255,8 +1281,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
           [...suggestionPositions(live.state.doc).keys()],
           decision,
         );
-        const other =
-          reference === null ? null : referenceDocument(live.schema, reference);
+        const other = frozenComparison;
         const transaction = decideReviewChanges(
           live.state,
           other,
@@ -1277,7 +1302,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         setActionError(error instanceof Error ? error.message : String(error));
       }
     },
-    [baseSide, reference, beginNativeDecision, finishNativeDecision],
+    [baseSide, frozenComparison, beginNativeDecision, finishNativeDecision],
   );
 
   const decideMany = useCallback(
@@ -1299,8 +1324,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         const spelling = nativeIds.length
           ? beginNativeDecision(nativeIds, decision)
           : null;
-        const other =
-          reference === null ? null : referenceDocument(live.schema, reference);
+        const other = frozenComparison;
         const cachedRefs = referenceKey.getState(live.state) ?? noChanges;
         const transaction = decideSelectedReviewChanges(
           live.state,
@@ -1332,7 +1356,13 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         return false;
       }
     },
-    [baseSide, beginNativeDecision, deciding, finishNativeDecision, reference],
+    [
+      baseSide,
+      beginNativeDecision,
+      deciding,
+      finishNativeDecision,
+      frozenComparison,
+    ],
   );
 
   const renderedChanges = editor
@@ -1388,10 +1418,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const preview = useMemo(() => {
     if (!editorDoc || view === "changes") return null;
     try {
-      const other =
-        reference === null
-          ? null
-          : referenceDocument(editorDoc.type.schema, reference);
+      const other = frozenComparison;
       const doc = outcomeDocument(
         editorDoc,
         other,
@@ -1420,7 +1447,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
         error: error instanceof Error ? error.message : String(error),
       };
     }
-  }, [editorDoc, reference, baseSide, view, draft.markdown]);
+  }, [editorDoc, frozenComparison, baseSide, view, draft.markdown]);
   const navigation = useMemo(() => {
     const positions = new Map<string, number>();
     if (metadataPending) positions.set("document-metadata", -1);
@@ -1713,41 +1740,21 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
   const canPasteMarkdown =
     formatted && !previewing && interaction !== "viewing";
   const pasteDisabled = decisionsDisabled || !editor;
-  function insertMarkdown(text: string) {
-    if (
-      !text ||
-      pasteDisabled ||
-      !editor ||
-      editor.isDestroyed ||
-      !editor.isEditable
-    )
-      return;
-    // Route formatted input through the editor's normal paste handling so
-    // Suggest mode, comment anchors and pending changes are respected.
-    editor.view.focus();
-    editor.view.pasteHTML(toHtml(text, editableMarkdownOptions));
-  }
-
   async function pasteMarkdown() {
-    if (pasteDisabled || !editor) return;
+    if (pasteDisabled || !editor || !editor.isEditable) return;
     setMoreOpen(false);
-    const { doc, selection } = editor.state;
+    setActionError("");
+    syncBrowserTextSelection(editor);
+    const target = editor.state;
     let text: string;
     try {
       text = await navigator.clipboard.readText();
     } catch {
-      // HTTP and browsers without clipboard permission still support manual paste.
-      setManualPaste("");
+      if (!editor.isDestroyed) setManualPaste({ text: "", target });
       return;
     }
-    if (editor.isDestroyed) return;
-    if (editor.state.doc !== doc || !selection.eq(editor.state.selection)) {
-      setActionError(
-        "The document or selection changed. Choose where to paste and try again.",
-      );
-      return;
-    }
-    insertMarkdown(text);
+    if (!pasteAtSelection(editor, target, text, editableMarkdownOptions))
+      setActionError(changedPasteTarget);
   }
 
   useEffect(() => {
@@ -2814,19 +2821,48 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
               aria-label="Markdown"
               className="max-h-[40dvh] text-base md:text-base"
               data-testid="paste-markdown-text"
-              value={manualPaste ?? ""}
-              onChange={(event) => setManualPaste(event.target.value)}
+              value={manualPaste?.text ?? ""}
+              onChange={(event) => {
+                if (manualPaste)
+                  setManualPaste({ ...manualPaste, text: event.target.value });
+              }}
             />
+            {manualPaste?.error && (
+              <p
+                data-testid="paste-markdown-error"
+                role="alert"
+                className="text-destructive"
+              >
+                {manualPaste.error}
+              </p>
+            )}
             <DialogFooter>
               <Button variant="outline" onClick={() => setManualPaste(null)}>
                 Cancel
               </Button>
               <Button
                 data-testid="paste-markdown-apply"
-                disabled={!manualPaste || pasteDisabled}
+                disabled={
+                  !manualPaste?.text ||
+                  pasteDisabled ||
+                  Boolean(manualPaste.error)
+                }
                 onClick={() => {
-                  setManualPaste(null);
-                  if (manualPaste) insertMarkdown(manualPaste);
+                  if (!editor || !manualPaste) return;
+                  if (
+                    pasteAtSelection(
+                      editor,
+                      manualPaste.target,
+                      manualPaste.text,
+                      editableMarkdownOptions,
+                    )
+                  )
+                    setManualPaste(null);
+                  else
+                    setManualPaste({
+                      ...manualPaste,
+                      error: changedPasteTarget,
+                    });
                 }}
               >
                 Insert
@@ -2843,10 +2879,7 @@ export function RevisionEditor({ initial }: { initial: ComparisonReviewData }) {
             const current = ownEditor.current?.state.doc;
             if (!current)
               throw new Error("The document is still loading. Try again.");
-            const other =
-              reference === null
-                ? null
-                : referenceDocument(current.type.schema, reference);
+            const other = frozenComparison;
             downloadRevisionMarkdown(
               acceptedRevisionDownload(current, other, baseSide),
               filename,

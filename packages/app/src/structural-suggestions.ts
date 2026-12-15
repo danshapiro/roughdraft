@@ -26,7 +26,7 @@ import {
 import { documentMetadata, sameMetadata } from "./revision-metadata";
 import { documentProposalIdentities } from "./revision-proposal-identities";
 
-function sameAcceptedDocument(left: Node, right: Node) {
+export function sameAcceptedDocument(left: Node, right: Node) {
   if (left.type !== right.type || !left.content.eq(right.content)) return false;
   const leftSource = reviewState(left).sourceMetadata?.markdown ?? "";
   const rightSource = reviewState(right).sourceMetadata?.markdown ?? "";

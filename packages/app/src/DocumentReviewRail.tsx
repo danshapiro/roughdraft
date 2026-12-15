@@ -34,12 +34,23 @@ import {
 import { SUGGESTED_PARAGRAPH_SENTINEL } from "./editor-extensions";
 import { cn } from "./lib/utils";
 import type { DraftSuggestionState } from "./PageCard";
+import type { ReferenceChange } from "./revision-reference";
 import { reviewShortcutKeys, reviewShortcutLabel } from "./review-decisions";
 
 const SUGGESTION_QUOTE_PREVIEW_LIMIT = 140;
 const WINDOWED_RAIL_THRESHOLD = 60;
 const RAIL_WINDOW_STEP = 200;
 const RAIL_OVERSCAN = 600;
+
+function estimatedRailItemHeight(
+  itemHeights: Record<string, number>,
+  fallback = 120,
+) {
+  const measured = Object.values(itemHeights).filter((height) => height > 0);
+  if (!measured.length) return fallback;
+  measured.sort((left, right) => left - right);
+  return measured[Math.floor(measured.length / 2)] ?? fallback;
+}
 
 // Large reviews can have thousands of word-level changes. Keep their positions
 // in the layout, but mount editors and action controls only near the viewport.
@@ -114,7 +125,7 @@ interface DocumentReviewRailProps {
   autosaveComments?: boolean;
   onReplyComment: (commentId: string) => void;
   onSelectComment: (commentId: string) => void;
-  onFocusComment: (commentId: string, moveSelection?: boolean) => void;
+  onFocusComment: (commentId: string) => void;
   onExitComment: () => void;
   onHoverComment: (commentId: string | null) => void;
   onAcceptSuggestion: (changeId: string) => void;
@@ -131,6 +142,7 @@ interface DocumentReviewRailProps {
   onApplyDraftSuggestion?: () => void;
   onCancelDraftSuggestion?: () => void;
   editor?: Editor | null;
+  referenceChanges?: readonly ReferenceChange[];
   reviewControls?: {
     canDecide: boolean;
     disabled: boolean;
@@ -301,6 +313,7 @@ export function DocumentReviewRail({
   onApplyDraftSuggestion,
   onCancelDraftSuggestion,
   editor = null,
+  referenceChanges = [],
   reviewControls,
 }: DocumentReviewRailProps) {
   const draftTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -308,6 +321,7 @@ export function DocumentReviewRail({
   const resizeRef = useRef<ResizeObserver | null>(null);
   const keysByElement = useRef(new WeakMap<Element, string>());
   const focusedKey = useRef<string | null>(null);
+  const railWidthRef = useRef<number | null>(null);
   const [itemHeights, setItemHeights] = useState<Record<string, number>>({});
 
   const activeRootThreadId = useMemo(
@@ -355,10 +369,30 @@ export function DocumentReviewRail({
     [commentGroups, comments, suggestionCommentIds],
   );
 
+  const navigationThreads = useMemo(
+    () => [
+      ...visibleCommentThreads,
+      ...suggestions
+        .filter((suggestion) =>
+          suggestion.commentIds.some((id) => comments.has(id)),
+        )
+        .map(({ changeId, commentIds }) => ({
+          rootCommentId: changeId,
+          commentIds: [changeId, ...commentIds],
+        })),
+    ],
+    [visibleCommentThreads, suggestions, comments],
+  );
+
   useCommentNavigation(
-    reviewControls?.disabled ? null : editor,
-    visibleCommentThreads,
-    onFocusComment,
+    editor,
+    navigationThreads,
+    referenceChanges,
+    (id) => {
+      if (suggestions.some((suggestion) => suggestion.changeId === id))
+        onSelectSuggestion(id);
+      else onSelectComment(id);
+    },
     onExitComment,
   );
 
@@ -424,17 +458,24 @@ export function DocumentReviewRail({
     activeSuggestionIdForComment ??
     activeRootThreadId;
   const layouts = useMemo(() => {
+    const defaultHeight = estimatedRailItemHeight(itemHeights);
     const entries = [
       ...suggestionEntries,
       ...commentEntries,
       ...(draftEntry ? [draftEntry] : []),
     ].sort((left, right) => left.anchorTop - right.anchorTop);
     if (railLayout !== "flow")
-      return resolveAnchoredRailLayouts(entries, itemHeights, activeKey);
+      return resolveAnchoredRailLayouts(
+        entries,
+        itemHeights,
+        activeKey,
+        16,
+        defaultHeight,
+      );
     // Match the CSS grid's gap so an unmounted card occupies the same space.
     let top = 0;
     return entries.map((entry) => {
-      const height = itemHeights[entry.key] ?? 120;
+      const height = itemHeights[entry.key] ?? defaultHeight;
       const railTop = top;
       const railBottom = top + height;
       top = railBottom + 12;
@@ -449,8 +490,39 @@ export function DocumentReviewRail({
     suggestionEntries,
   ]);
 
+  const hasDraftOnly = layouts.length === 0 && !draftSuggestion;
   const windowed = layouts.length >= WINDOWED_RAIL_THRESHOLD;
   const { railRef, range } = useReviewRailWindow(windowed);
+
+  useLayoutEffect(() => {
+    if (hasDraftOnly) return;
+    const rail = railRef.current;
+    if (!rail) return;
+    const syncWidth = () => {
+      const width = Math.round(rail.getBoundingClientRect().width);
+      if (!width) return;
+      if (railWidthRef.current === null) {
+        railWidthRef.current = width;
+        return;
+      }
+      if (railWidthRef.current === width) return;
+      railWidthRef.current = width;
+      // Discard cached heights from the old rail width so unmounted cards use
+      // the median height of the currently visible cards instead of jumping.
+      const fresh: Record<string, number> = {};
+      for (const [key, node] of itemRefs.current) {
+        const height = Math.ceil(
+          normalizeCommentMeasurement(node.getBoundingClientRect().height, 1),
+        );
+        if (height > 0) fresh[key] = height;
+      }
+      setItemHeights(fresh);
+    };
+    syncWidth();
+    const observer = new ResizeObserver(syncWidth);
+    observer.observe(rail, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [hasDraftOnly, railRef]);
 
   const setItemRef = useCallback((key: string, node: HTMLDivElement | null) => {
     const previous = itemRefs.current.get(key);
@@ -511,7 +583,6 @@ export function DocumentReviewRail({
       ? undefined
       : Math.max(contentHeight, layouts.at(-1)?.railBottom ?? 0) + 24;
 
-  const hasDraftOnly = layouts.length === 0 && !draftSuggestion;
   if (hasDraftOnly) {
     return <aside className={cn("min-w-0", className)} aria-hidden="true" />;
   }

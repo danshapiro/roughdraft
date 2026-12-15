@@ -12,6 +12,7 @@ import {
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
+  setRevisionMode,
   writeProjectFile,
 } from "./helpers";
 
@@ -182,6 +183,30 @@ test.describe("CriticMarkup review flows", () => {
       hasTouch: true,
       isMobile: true,
       viewport: { width: 360, height: 760 },
+    });
+
+    test("Save publishes a phone comment before an immediate reload", async ({
+      page,
+    }) => {
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      const file = writeProjectFile(
+        projectDir,
+        "phone.md",
+        "My phone comment.\n",
+      );
+      await openMarkdownFile(page, file);
+      await selectRichText(page, "phone");
+      await page.getByTestId("selection-menu-action-comment").tap();
+      const { editor, id } = await activeCommentDraft(page);
+      await expect(editor).toBeFocused();
+      await editor.fill("Keep my feedback.");
+      await page.getByTestId(`comment-rail-${id}-action-save`).tap();
+      await page.reload();
+      await expect
+        .poll(async () =>
+          (await readCurrentReview(page)).reviewComments?.map((c) => c.content),
+        )
+        .toContain("Keep my feedback.");
     });
 
     test("keeps a long draft and its controls available through keyboard resize and unfolding", async ({
@@ -455,6 +480,29 @@ test.describe("CriticMarkup review flows", () => {
       commentId: "c1",
       changeId: "s24",
     });
+  });
+
+  test("reverting a suggested replacement with a trailing space preserves the original space", async ({
+    page,
+  }) => {
+    const filePath = writeProjectFile(
+      projectDir,
+      "space-boundary.md",
+      "ABC xyz\n",
+    );
+    await openMarkdownFile(page, filePath);
+    await setRevisionMode(page, "Suggest");
+    await selectRichText(page, "ABC");
+    await page.keyboard.type("foo ");
+    await expect
+      .poll(async () => (await readCurrentReview(page)).draft?.markdown)
+      .toContain("{~~ABC~>foo ~~}");
+    await page.reload();
+    await page.getByTestId(/^comment-rail-.*-action-reject$/).click();
+    await expect
+      .poll(() => readProjectFile(projectDir, "space-boundary.md"))
+      .toBe("ABC xyz\n");
+    await expect(richTextEditor(page)).toContainText("ABC xyz");
   });
 });
 

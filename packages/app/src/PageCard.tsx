@@ -1,5 +1,5 @@
 import { useDocsShortcuts } from "./docs-shortcuts";
-import { reviewHistoryProposalIds } from "@roughdraft/rfm";
+import { reviewHistoryProposalIds, sameHistoryEntry } from "@roughdraft/rfm";
 import { Extension, type JSONContent } from "@tiptap/core";
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history";
 import type {
@@ -59,6 +59,7 @@ import {
   getRootThreadIdForCommentId,
   parseCommentIds,
 } from "./document-comments";
+import { withoutClipboardReview } from "./editor-paste";
 import { EditorContextMenu } from "./EditorContextMenu";
 import {
   commentHighlightPluginKey,
@@ -82,7 +83,9 @@ import {
 } from "./review-decisions";
 import {
   collectSelectedReviewChangeIds,
+  currentBrowserTextSelection,
   findChangeIdFromElement,
+  syncBrowserTextSelection,
 } from "./review-selection";
 import {
   cleanRevisionNode,
@@ -94,6 +97,7 @@ import {
   hydrateReviewedChanges,
   mapRemoteReviewedChanges,
   reviewedChanges,
+  serializedReviewedChanges,
 } from "./revision-history";
 import {
   createReviewIdentityPlugin,
@@ -111,7 +115,10 @@ import {
   resolvePrivateCommentAnchor,
 } from "./revision-private-anchors";
 import { publicRevisionNode } from "./revision-private-comments";
-import { suggestionPositions } from "./revision-projection";
+import {
+  projectAcceptedDocument,
+  suggestionPositions,
+} from "./revision-projection";
 import {
   documentProposalIdentities,
   literalFrontmatterReviewIds,
@@ -119,6 +126,7 @@ import {
 import type { ReferenceChange } from "./revision-reference";
 import { rebaseRemoteMetadata } from "./revision-remote-metadata";
 import {
+  omittedTypingSpaces,
   parseRemoteRevision,
   replaceRevisionContent,
 } from "./revision-remote-source";
@@ -151,7 +159,9 @@ import {
 import type { Page, StorageBackend } from "./storage";
 import {
   graphemeBoundary,
+  sameAcceptedDocument,
   type SuggestionCommentParents,
+  structuralSuggestion,
   structuralSuggestionsKey,
   structuralSuggestionsPlugin,
 } from "./structural-suggestions";
@@ -327,34 +337,10 @@ function areCommentIdListsEqual(
   return current.every((commentId, index) => commentId === next[index]);
 }
 
-function highlightTransaction(editor: Editor) {
-  const { view } = editor;
+function selectionTransaction(editor: Editor) {
   const transaction = editor.state.tr;
-  const selection = view.dom.ownerDocument.getSelection();
-  if (
-    view.composing ||
-    !view.hasFocus() ||
-    !selection?.anchorNode ||
-    !selection.focusNode ||
-    !view.dom.contains(selection.anchorNode) ||
-    !view.dom.contains(selection.focusNode) ||
-    (selection.anchorNode.nodeType !== Node.TEXT_NODE &&
-      selection.focusNode.nodeType !== Node.TEXT_NODE)
-  )
-    return transaction;
-
-  // A click can update the browser caret before ProseMirror receives its
-  // selectionchange event. Redrawing highlights must retain that newer text
-  // selection, rather than restore the previous editor-state selection.
-  const nativeSelection = TextSelection.between(
-    transaction.doc.resolve(
-      view.posAtDOM(selection.anchorNode, selection.anchorOffset),
-    ),
-    transaction.doc.resolve(
-      view.posAtDOM(selection.focusNode, selection.focusOffset),
-    ),
-  );
-  if (!nativeSelection.eq(transaction.selection))
+  const nativeSelection = currentBrowserTextSelection(editor);
+  if (nativeSelection && !nativeSelection.eq(transaction.selection))
     transaction.setSelection(nativeSelection);
   return transaction;
 }
@@ -440,53 +426,6 @@ function getPreferredCriticChangeId(
   }
 
   return changeIds[0] ?? null;
-}
-
-function findCommentRange(editor: Editor | null, commentId: string) {
-  if (!editor) return null;
-
-  const commentMarkType = editor.state.schema.marks.commentRef;
-  if (!commentMarkType) return null;
-
-  let from: number | null = null;
-  let to: number | null = null;
-  let closed = false;
-
-  editor.state.doc.descendants((node, pos) => {
-    if (closed) return false;
-    if (!node.isText) return;
-
-    const hasCommentId = node.marks.some(
-      (mark) =>
-        mark.type === commentMarkType &&
-        Array.isArray(mark.attrs.commentIds) &&
-        mark.attrs.commentIds.includes(commentId),
-    );
-
-    if (!hasCommentId) {
-      if (from != null && to != null && pos >= to) {
-        closed = true;
-      }
-      return;
-    }
-
-    if (from == null || to == null) {
-      from = pos;
-      to = pos + node.nodeSize;
-      return;
-    }
-
-    if (pos <= to) {
-      to = pos + node.nodeSize;
-      return;
-    }
-
-    closed = true;
-  });
-
-  if (from == null || to == null) return null;
-
-  return { from, to };
 }
 
 function replacementCommentMark(
@@ -1255,6 +1194,19 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     [backend, isEditableReview, resolveFileUrl, resolveLinkUrl],
   );
 
+  const mergeSuggestionCommentParents = useCallback(
+    (ids: string[], changeId: string): SuggestionCommentParents => {
+      const merged = new Set(ids.filter((id) => id !== changeId));
+      const moves: SuggestionCommentParents = {};
+      for (const [id, comment] of commentsRef.current) {
+        if (comment.parentCommentId && merged.has(comment.parentCommentId))
+          moves[id] = { from: comment.parentCommentId, to: changeId };
+      }
+      return moves;
+    },
+    [],
+  );
+
   useEffect(() => {
     return () => {
       if (criticChangeFrameRef.current !== null) {
@@ -1308,6 +1260,25 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       shouldRerenderOnTransaction: false,
       editorProps: {
         handleDOMEvents: {
+          mousedown: (view, event) => {
+            if (view.editable && !view.hasFocus() && event.button === 0) {
+              const current = editorRef.current;
+              // Let the native click place the caret. ProseMirror's delayed
+              // focus check can otherwise restore the old selection before
+              // the browser delivers selectionchange on a busy page.
+              setTimeout(() => syncBrowserTextSelection(current), 0);
+            }
+            return false;
+          },
+          mouseup: (view, event) => {
+            if (view.editable && event.button === 0)
+              syncBrowserTextSelection(editorRef.current);
+            return false;
+          },
+          paste: () => {
+            syncBrowserTextSelection(editorRef.current);
+            return false;
+          },
           compositionstart: (view) => {
             const previous = compositionSessionRef.current;
             if (previous && view.composing) return false;
@@ -1340,6 +1311,8 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           void insertFiles(files);
           return true;
         },
+        transformPasted: (slice, view) =>
+          view.dragging?.move ? slice : withoutClipboardReview(slice),
         handlePaste: (view, event, slice) => {
           const files = Array.from(event.clipboardData?.files ?? []);
           if (files.length > 0) {
@@ -1356,25 +1329,97 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           );
           if (proposalMark && slice.size) {
             const tr = view.state.tr.replaceSelection(slice);
-            tr.addMark(
-              tr.mapping.map(proposalSelection.from, -1),
-              tr.selection.to,
-              proposalMark,
-            );
+            const insertedFrom = tr.mapping.map(proposalSelection.from, -1);
+            const insertedTo = tr.selection.to;
             const comment = replacementCommentMark(
               view.state.doc,
               proposalSelection.from,
               proposalSelection.to,
             );
-            if (comment)
-              tr.addMark(
-                tr.mapping.map(proposalSelection.from, -1),
-                tr.selection.to,
-                comment,
+            const structuralPaste =
+              tr.doc.childCount !== view.state.doc.childCount ||
+              slice.content.childCount > 1 ||
+              !tr.doc
+                .resolve(insertedFrom)
+                .sameParent(tr.doc.resolve(insertedTo)) ||
+              (slice.content.firstChild?.isBlock &&
+                slice.openStart === 0 &&
+                slice.openEnd === 0);
+
+            if (!structuralPaste) {
+              tr.addMark(insertedFrom, insertedTo, proposalMark);
+              if (comment) tr.addMark(insertedFrom, insertedTo, comment);
+              event.preventDefault();
+              view.dispatch(tr.setMeta("uiEvent", "paste").scrollIntoView());
+              return true;
+            }
+
+            try {
+              if (comment) tr.addMark(insertedFrom, insertedTo, comment);
+              const afterState = view.state.apply(tr);
+              const structural = structuralSuggestion(view.state, afterState);
+              if (
+                !sameAcceptedDocument(
+                  projectAcceptedDocument(view.state.doc).doc,
+                  projectAcceptedDocument(structural.transaction.doc).doc,
+                )
+              ) {
+                throw new Error(
+                  "The pasted structural proposal changed the accepted document",
+                );
+              }
+              for (const step of structural.transaction.steps) tr.step(step);
+              tr.setSelection(
+                TextSelection.between(
+                  tr.doc.resolve(structural.transaction.selection.anchor),
+                  tr.doc.resolve(structural.transaction.selection.head),
+                ),
               );
-            event.preventDefault();
-            view.dispatch(tr.setMeta("uiEvent", "paste").scrollIntoView());
-            return true;
+              const moves = mergeSuggestionCommentParents(
+                structural.mergedIds,
+                structural.changeId,
+              );
+              if (Object.keys(moves).length) {
+                const parents: SuggestionCommentParents = {
+                  ...reviewState(tr.doc).suggestionCommentParents,
+                };
+                for (const [id, move] of Object.entries(moves))
+                  parents[id] = {
+                    from: parents[id]?.from ?? move.from,
+                    to: move.to,
+                  };
+                setReviewState(tr, "suggestionCommentParents", parents);
+              }
+              console.info(
+                JSON.stringify({
+                  severity: "info",
+                  component: "paste",
+                  event: "structural-proposal-paste",
+                  changeId: structural.changeId,
+                  mergedCount: structural.mergedIds.length,
+                }),
+              );
+              event.preventDefault();
+              view.dispatch(
+                tr
+                  .setMeta(explicitReviewEdit, true)
+                  .setMeta("uiEvent", "paste")
+                  .scrollIntoView(),
+              );
+              return true;
+            } catch (error) {
+              console.error(
+                JSON.stringify({
+                  severity: "error",
+                  component: "paste",
+                  event: "structural-proposal-paste-failed",
+                  error: error instanceof Error ? error.message : String(error),
+                }),
+              );
+              editableReviewRef.current?.onBlockedSuggestionEdit();
+              event.preventDefault();
+              return true;
+            }
           }
 
           if (interactionModeRef.current !== "suggesting") {
@@ -2236,6 +2281,10 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             active.dataset.composing === "true"))
       )
         return blocked("composing-identity");
+      // A click can move the DOM caret before selectionchange reaches
+      // ProseMirror. Rebase from that visible position so a peer edit above
+      // it maps subsequent typing back into the same passage.
+      if (!compositionSessionRef.current) syncBrowserTextSelection(editor);
       const previous = editor.state;
       const previousMarkdown = currentMarkdownRef.current;
       // Source spelling belongs to the last serialized snapshot. The live
@@ -2277,10 +2326,13 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
         if (rebased !== draft.markdown)
           draft = { ...draft, markdown: rebased, cleanMarkdown: undefined };
       }
-      let baseDoc = options?.localBase
-        ? (sourceDocSnapshots.current.get(options.localBase.markdown) ??
-          parseRemoteRevision(options.localBase.markdown, previous).doc)
-        : previousSourceDoc;
+      // Both sides of the incoming patch must use Markdown coordinates. A
+      // serialized native snapshot can still contain a space after the last
+      // word that Markdown omits. It remains local typing until the next word.
+      let baseDoc = parseRemoteRevision(
+        options?.localBase?.markdown ?? previousMarkdown,
+        previous,
+      ).doc;
       if (options?.idRemap)
         for (const target of Object.values(options.idRemap)) {
           const existing = rangesOfId(previous.doc, target);
@@ -2345,9 +2397,13 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           ...documentProposalIdentities(baseDoc).map((item) => item.changeId),
           // A parsed Markdown base has no sidecar History attributes. Its
           // known inverse IDs still belong to the same original proposals.
-          ...[...reviewHistoryProposalIds(options?.localBase?.reviewed)].map(
-            (id) => options?.idRemap?.[id] ?? id,
-          ),
+          ...[
+            ...reviewHistoryProposalIds(
+              options?.localBase
+                ? options.localBase.reviewed
+                : reviewedChanges(previousSourceDoc),
+            ),
+          ].map((id) => options?.idRemap?.[id] ?? id),
         ]);
         const liveIds = new Set(
           documentProposalIdentities(identityState.doc).map(
@@ -2432,12 +2488,35 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             transaction,
           ).map((change) => [change.id, change]),
         );
+        const sourceHistory = new Map(
+          (options?.localBase?.reviewed ?? []).map((entry) => [
+            entry.id,
+            entry,
+          ]),
+        );
+        const proseChanged =
+          options?.localBase && options.localBase.markdown !== draft.markdown;
         const history = hydrateReviewedChanges(
           parsed.doc,
           draft.reviewed ?? [],
         ).map((change) => {
           const local = localHistory.get(change.id);
-          if (local && local.decision === change.decision) return local;
+          if (local?.decision === change.decision) {
+            const prior = sourceHistory.get(change.id);
+            // A new decision made while a save was in flight uses this
+            // editor's positions. A prose-only update can also carry an
+            // existing entry verbatim, still in its old coordinates.
+            const madeDuringSave =
+              newerLocal && options?.localBase && !prior && !change.stale;
+            const carriedWithProse =
+              proseChanged && sameHistoryEntry(prior, change);
+            if (
+              madeDuringSave ||
+              carriedWithProse ||
+              change.staleReason === "needs-remap"
+            )
+              return local;
+          }
           const origin = change.originSignature
             ? options?.originDrafts?.[change.originSignature]
             : undefined;
@@ -2479,12 +2558,13 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
             );
         // History, private anchors and the final typing paragraph can differ
         // from the serialized base without adding public review content.
+        const publicNext = publicRevisionNode(transaction.doc, nextPrivateIds);
+        const sourceProjection = newerLocal
+          ? omittedTypingSpaces(publicNext, () => parsed.doc)
+          : null;
         const newerPublicContent =
           newerLocal &&
-          !sameSourceContent(
-            publicRevisionNode(transaction.doc, nextPrivateIds),
-            parsed.doc,
-          );
+          !sameSourceContent(sourceProjection?.doc ?? publicNext, parsed.doc);
         const nextMarkdown = newerPublicContent
           ? (createSourceSpellingPreserver(
               previousMarkdown,
@@ -2587,8 +2667,9 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
                   .materializedReferences,
               }
             : {}),
-          reviewed: reviewedChanges(
+          reviewed: serializedReviewedChanges(
             publicRevisionNode(transaction.doc, nextPrivateIds),
+            nextMarkdown,
           ),
         };
       } finally {
@@ -2637,15 +2718,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           (!compositionSessionRef.current ||
             compositionSessionRef.current.finishing) &&
           !resolvingSuggestionRef.current,
-        onMerged: (ids, changeId) => {
-          const merged = new Set(ids.filter((id) => id !== changeId));
-          const moves: SuggestionCommentParents = {};
-          for (const [id, comment] of commentsRef.current) {
-            if (comment.parentCommentId && merged.has(comment.parentCommentId))
-              moves[id] = { from: comment.parentCommentId, to: changeId };
-          }
-          return moves;
-        },
+        onMerged: mergeSuggestionCommentParents,
         onBlocked: () => editableReviewRef.current?.onBlockedSuggestionEdit(),
       }),
     );
@@ -2690,7 +2763,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       editor.off("transaction", reconcileParents);
       editor.unregisterPlugin(structuralSuggestionsKey);
     };
-  }, [editor, isControlled]);
+  }, [editor, isControlled, mergeSuggestionCommentParents]);
 
   useEffect(() => {
     if (editableReview?.suggestions) refreshCriticChanges();
@@ -2784,7 +2857,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
   useEffect(() => {
     if (!editor || !isControlled) return;
     editor.view.dispatch(
-      highlightTransaction(editor).setMeta(controlledReviewHighlightKey, {
+      selectionTransaction(editor).setMeta(controlledReviewHighlightKey, {
         blockHighlights: controlledReview?.blockHighlights,
         suggestions: controlledReview?.suggestions,
         comments: controlledReview?.comments,
@@ -3010,7 +3083,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       : null;
 
     editor.view.dispatch(
-      highlightTransaction(editor).setMeta(commentHighlightPluginKey, {
+      selectionTransaction(editor).setMeta(commentHighlightPluginKey, {
         selectedCommentId,
         hoveredCommentId: effectiveHoveredCommentId,
       }),
@@ -3023,7 +3096,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     const effectiveHoveredChangeId = selectedChangeId ? hoveredChangeId : null;
 
     editor.view.dispatch(
-      highlightTransaction(editor).setMeta(criticChangeHighlightPluginKey, {
+      selectionTransaction(editor).setMeta(criticChangeHighlightPluginKey, {
         selectedChangeId,
         hoveredChangeId: effectiveHoveredChangeId,
       }),
@@ -3723,40 +3796,22 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     editableReviewRef.current?.onActiveChangeIdChange?.(changeId);
   }, []);
 
-  const focusComment = useCallback(
-    (commentId: string, moveSelection = false) => {
-      const currentEditor = editorRef.current;
-      if (!currentEditor) return;
+  const focusComment = useCallback((commentId: string) => {
+    const currentEditor = editorRef.current;
+    if (!currentEditor) return;
 
-      setSelectedCommentId(commentId);
-      const attached = selectedChangeIdRef.current
-        ? reviewSuggestionsRef.current
-            .find((item) => item.changeId === selectedChangeIdRef.current)
-            ?.commentIds.includes(commentId)
-        : false;
-      if (!attached) setSelectedChangeId(null);
+    setSelectedCommentId(commentId);
+    const attached = selectedChangeIdRef.current
+      ? reviewSuggestionsRef.current
+          .find((item) => item.changeId === selectedChangeIdRef.current)
+          ?.commentIds.includes(commentId)
+      : false;
+    if (!attached) setSelectedChangeId(null);
 
-      // Keyboard navigation moves the caret with the thread. Pointer selection
-      // must leave the existing editor selection and private drafts alone.
-      const range = moveSelection
-        ? findCommentRange(currentEditor, commentId)
-        : null;
-      if (range) {
-        currentEditor.commands.focus(undefined, { scrollIntoView: false });
-        currentEditor.view.dispatch(
-          currentEditor.state.tr.setSelection(
-            TextSelection.create(currentEditor.state.doc, range.from, range.to),
-          ),
-        );
-        return;
-      }
+    if (!findCommentAnchorElement(currentEditor, commentId)) return;
 
-      if (!findCommentAnchorElement(currentEditor, commentId)) return;
-
-      currentEditor.commands.focus(undefined, { scrollIntoView: false });
-    },
-    [],
-  );
+    currentEditor.commands.focus(undefined, { scrollIntoView: false });
+  }, []);
 
   const focusSuggestion = useCallback((changeId: string) => {
     const currentEditor = editorRef.current;
@@ -4011,6 +4066,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
                 editor={isControlled ? null : editor}
                 backend={backend}
                 resolveLinkUrl={resolveLinkUrl}
+                pasteEnabled={canDecideFromMenu}
                 pendingChangeIds={pendingChangeIds}
                 getSelectedChangeIds={getSelectedChangeIds}
                 onAcceptChanges={
@@ -4119,7 +4175,9 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           onReplySuggestion={replyToSuggestion}
           onExitComment={() => {
             setSelectedCommentId(null);
-            editor?.commands.focus();
+            if (editor?.isEditable) editor.view.focus();
+            else editor?.view.dom.focus();
+            editor?.commands.scrollIntoView();
           }}
           onSelectSuggestion={selectSuggestion}
           onFocusSuggestion={focusSuggestion}
@@ -4139,6 +4197,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           }}
           onApplyDraftSuggestion={applyDraftSuggestion}
           onCancelDraftSuggestion={() => setDraftSuggestion(null)}
+          referenceChanges={editableReview?.referenceChanges}
           editor={editor}
         />
       </div>
