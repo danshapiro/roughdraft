@@ -6,12 +6,15 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 
 from coordinator import Incomplete
 from glowfer import ship
 from hosts import APP, run
+from images import wait_for_yente
 from operations import Operations, lock
 
 
@@ -21,6 +24,30 @@ class Boundaries(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=APP / "test-results")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def test_yente_startup_retries_empty_reply_before_status_is_ready(self):
+        requests = []
+
+        class StartingEditor(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                if len(requests) == 1:
+                    # The forwarded port accepts connections before the app is ready.
+                    self.close_connection = True
+                    return
+                self.send_response_only(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        with HTTPServer(("127.0.0.1", 0), StartingEditor) as server:
+            thread = Thread(target=server.serve_forever, args=(0.05,))
+            thread.start()
+            try:
+                wait_for_yente(f"http://127.0.0.1:{server.server_port}")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(requests, ["/api/status", "/api/status"])
 
     def test_stale_local_main_and_uncommitted_work(self):
         remote = self.root / "remote"

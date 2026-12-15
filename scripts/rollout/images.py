@@ -13,6 +13,16 @@ PACKAGE = "/usr/local/lib/node_modules/roughdraft"
 SERVICE = "roughdraft-source.service"
 
 
+def wait_for_yente(url):
+    # The rootless port forwarder can accept and close before Node listens.
+    run(
+        "curl", "-fsS", "--noproxy", "127.0.0.1",
+        "--retry", "8", "--retry-all-errors", "--retry-max-time", "30",
+        "--max-time", "5", url + "/api/status",
+        timeout=40,
+    )
+
+
 def qualify_yente(repo):
     src = repo / "srv/roughdraft"
     run("bash", src / "prepare-document-roots.sh", "--check", cwd=repo)
@@ -37,7 +47,7 @@ def qualify_yente(repo):
         )
         port = run(*DOCKER, "port", name, "8080/tcp").split(":")[-1]
         url = "http://127.0.0.1:" + str(int(port))
-        run("curl", "-fsS", "--retry", "8", "--retry-connrefused", url + "/api/status")
+        wait_for_yente(url)
         before = "# Rules\n\nUse red markers.\n\nKeep the door open.\n"
         after = before.replace("red", "blue")
         files = {
