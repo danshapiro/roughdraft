@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Editor } from "@tiptap/core";
+import { getSchema, Editor } from "@tiptap/core";
+import { EditorState } from "@tiptap/pm/state";
 import { describe, expect, it } from "vitest";
 import {
   createCriticChange,
@@ -13,6 +14,7 @@ import {
   getCommentDescendantIds,
 } from "../src/critic-markup";
 import { createEditorExtensions } from "../src/editor-extensions";
+import { applySuggestionDecisions } from "../src/review-decisions";
 
 function readMarkdownFixture(name: string): string {
   return `${fs
@@ -1175,5 +1177,45 @@ describe("Markdown rich-text round-trip regressions", () => {
     ].join("\n");
 
     expect(richTextRoundTrip(input)).toBe(input);
+  });
+
+  it("preserves surrounding spaces when inline suggestions end or start with spaces", () => {
+    const trailingSpace =
+      '{~~ABC~>foo ~~}{id="s1" by="user" at="2026-04-23T18:00:00.000Z"} xyz\n';
+    expect(richTextRoundTrip(trailingSpace)).toBe(trailingSpace);
+
+    const schema = getSchema(createEditorExtensions(""));
+    const parsed = criticMarkdownToEditorState(trailingSpace);
+    const rejectTr = EditorState.create({ doc: schema.nodeFromJSON(parsed.doc) }).tr;
+    expect(applySuggestionDecisions(rejectTr, ["s1"], "reject")).toBe(true);
+    expect(editorStateToCriticMarkdown(rejectTr.doc.toJSON(), parsed.comments)).toBe(
+      "ABC xyz\n",
+    );
+    const acceptTr = EditorState.create({ doc: schema.nodeFromJSON(parsed.doc) }).tr;
+    expect(applySuggestionDecisions(acceptTr, ["s1"], "accept")).toBe(true);
+    expect(acceptTr.doc.textContent).toBe("foo  xyz");
+    expect(editorStateToCriticMarkdown(acceptTr.doc.toJSON(), parsed.comments)).toBe(
+      "foo xyz\n",
+    );
+
+    const leadingSpace =
+      'abc {~~XYZ~> bar~~}{id="s1" by="user" at="2026-04-23T18:00:00.000Z"}\n';
+    expect(richTextRoundTrip(leadingSpace)).toBe(leadingSpace);
+
+    const commentedAddition =
+      'start {++foo ++}{id="s1" by="user" at="2026-04-23T18:00:00.000Z"}{>>note<<}{id="c1" by="user" at="2026-04-23T18:01:00.000Z"} bar\n';
+    expect(richTextRoundTrip(commentedAddition)).toBe(commentedAddition);
+
+    const commentedSubstitution =
+      '{~~ABC~>foo ~~}{id="s1" by="user" at="2026-04-23T18:00:00.000Z"}{>>note<<}{id="c1" by="user" at="2026-04-23T18:01:00.000Z"} xyz\n';
+    expect(richTextRoundTrip(commentedSubstitution)).toBe(commentedSubstitution);
+
+    const spaceOnlyAdd =
+      'a{++ ++}{id="s1" by="user" at="2026-04-23T18:00:00.000Z"}b\n';
+    expect(richTextRoundTrip(spaceOnlyAdd)).toBe(spaceOnlyAdd);
+
+    const spaceOnlyDel =
+      'a{-- --}{id="s1" by="user" at="2026-04-23T18:00:00.000Z"}b\n';
+    expect(richTextRoundTrip(spaceOnlyDel)).toBe(spaceOnlyDel);
   });
 });

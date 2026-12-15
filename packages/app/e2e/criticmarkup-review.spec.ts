@@ -12,6 +12,7 @@ import {
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
+  setRevisionMode,
   writeProjectFile,
 } from "./helpers";
 
@@ -479,6 +480,25 @@ test.describe("CriticMarkup review flows", () => {
       commentId: "c1",
       changeId: "s24",
     });
+  });
+
+  test("reverting a suggested replacement with a trailing space preserves the original space", async ({
+    page,
+  }) => {
+    const filePath = writeProjectFile(projectDir, "space-boundary.md", "ABC xyz\n");
+    await openMarkdownFile(page, filePath);
+    await setRevisionMode(page, "Suggest");
+    await selectRichText(page, "ABC");
+    await page.keyboard.type("foo ");
+    await expect
+      .poll(async () => (await readCurrentReview(page)).draft?.markdown)
+      .toContain("{~~ABC~>foo ~~}");
+    await page.reload();
+    await page.getByTestId(/^comment-rail-.*-action-reject$/).click();
+    await expect
+      .poll(() => readProjectFile(projectDir, "space-boundary.md"))
+      .toBe("ABC xyz\n");
+    await expect(richTextEditor(page)).toContainText("ABC xyz");
   });
 });
 
