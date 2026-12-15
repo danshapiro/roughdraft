@@ -342,6 +342,9 @@ def activate(pin, scope, approved, explicit=False):
                 task,
                 *(["--workers=6"] if task == "test:smoke" else []),
                 timeout=3600,
+                # The atomic-write fixtures create group-readable originals (0640).
+                # Keep the parent and all rollout data under the private mask.
+                umask=0o027 if task == "check" else -1,
             )
         event("test", task="release")
         run("python3", "-B", "-m", "unittest", "discover", "-s", "scripts/rollout")

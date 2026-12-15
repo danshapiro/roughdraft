@@ -1,5 +1,7 @@
 import json
 import os
+import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -46,15 +48,27 @@ class Boundaries(unittest.TestCase):
         first = commit()
         git("clone", remote, local)
         second = commit()
-        git(
+        dirty = local / "work"
+        dirty.write_text("unsaved")
+        run(
+            APP / "scripts/fresh-branch",
+            "topic",
+            cwd=local,
+            env=self.fork_environment(local, remote),
+        )
+        self.assertEqual(git("rev-parse", "topic", cwd=local), second)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=local), first)
+        self.assertEqual(dirty.read_text(), "unsaved")
+
+    def fork_environment(self, local, remote):
+        run(
+            "git",
             "remote",
             "set-url",
             "origin",
             "https://github.com/danshapiro/roughdraft.git",
             cwd=local,
         )
-        dirty = local / "work"
-        dirty.write_text("unsaved")
         # Route fetch through a local mirror, after the fork name check.
         mirror = self.root / "bin"
         mirror.mkdir()
@@ -65,15 +79,51 @@ class Boundaries(unittest.TestCase):
             + '".insteadOf=https://github.com/danshapiro/roughdraft.git "$@"; fi\nexec /usr/bin/git "$@"\n'
         )
         binary.chmod(0o700)
+        return {**os.environ, "PATH": str(mirror) + ":" + os.environ["PATH"]}
+
+    def test_release_checks_preserve_group_read_for_atomic_write_fixtures(self):
+        remote = self.root / "remote"
+        local = self.root / "local"
+        run("git", "init", "-b", "main", remote)
+        shutil.copytree(APP / "scripts/rollout", remote / "scripts/rollout")
+        shutil.copy2(APP / "scripts/release", remote / "scripts/release")
+        run("git", "add", "scripts", cwd=remote)
         run(
-            APP / "scripts/fresh-branch",
-            "topic",
-            cwd=local,
-            env={**os.environ, "PATH": str(mirror) + ":" + os.environ["PATH"]},
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "release fixture",
+            cwd=remote,
         )
-        self.assertEqual(git("rev-parse", "topic", cwd=local), second)
-        self.assertEqual(git("rev-parse", "HEAD", cwd=local), first)
-        self.assertEqual(dirty.read_text(), "unsaved")
+        run("git", "clone", remote, local)
+        env = self.fork_environment(local, remote)
+        # Inherited default ACLs override the umask on Linux.
+        if hasattr(os, "listxattr") and "system.posix_acl_default" in os.listxattr(self.root):
+            os.removexattr(self.root, "system.posix_acl_default")
+        pnpm = self.root / "bin/pnpm"
+        pnpm.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import sys
+if sys.argv[1:] == ["check"]:
+    Path("../original").touch(mode=0o640)
+sys.exit(42)
+""")
+        pnpm.chmod(0o700)
+        result = subprocess.run(
+            [local / "scripts/release"],
+            cwd=local,
+            env=env,
+            umask=0o022,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("pnpm failed (42)", result.stdout)
+        self.assertEqual(stat.S_IMODE((self.root / "original").stat().st_mode), 0o640)
 
     def test_compatible_and_incompatible_switches(self):
         (self.root / "scripts").mkdir()
