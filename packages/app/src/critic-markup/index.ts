@@ -1645,8 +1645,8 @@ function serializeInlineChangeInner(
   element: HTMLElement,
   block: boolean,
 ): string {
+  if (block) return service.turndown(element).trim();
   const inner = service.turndown(element.innerHTML).trim();
-  if (block) return inner;
   const text = element.textContent ?? "";
   return inner
     ? `${/^\s*/.exec(text)?.[0] ?? ""}${inner}${/\s*$/.exec(text)?.[0] ?? ""}`
