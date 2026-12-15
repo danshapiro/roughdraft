@@ -495,6 +495,7 @@ export function DocumentReviewRail({
   const { railRef, range } = useReviewRailWindow(windowed);
 
   useLayoutEffect(() => {
+    if (hasDraftOnly) return;
     const rail = railRef.current;
     if (!rail) return;
     const syncWidth = () => {

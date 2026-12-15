@@ -1186,17 +1186,21 @@ describe("Markdown rich-text round-trip regressions", () => {
 
     const schema = getSchema(createEditorExtensions(""));
     const parsed = criticMarkdownToEditorState(trailingSpace);
-    const rejectTr = EditorState.create({ doc: schema.nodeFromJSON(parsed.doc) }).tr;
+    const rejectTr = EditorState.create({
+      doc: schema.nodeFromJSON(parsed.doc),
+    }).tr;
     expect(applySuggestionDecisions(rejectTr, ["s1"], "reject")).toBe(true);
-    expect(editorStateToCriticMarkdown(rejectTr.doc.toJSON(), parsed.comments)).toBe(
-      "ABC xyz\n",
-    );
-    const acceptTr = EditorState.create({ doc: schema.nodeFromJSON(parsed.doc) }).tr;
+    expect(
+      editorStateToCriticMarkdown(rejectTr.doc.toJSON(), parsed.comments),
+    ).toBe("ABC xyz\n");
+    const acceptTr = EditorState.create({
+      doc: schema.nodeFromJSON(parsed.doc),
+    }).tr;
     expect(applySuggestionDecisions(acceptTr, ["s1"], "accept")).toBe(true);
     expect(acceptTr.doc.textContent).toBe("foo  xyz");
-    expect(editorStateToCriticMarkdown(acceptTr.doc.toJSON(), parsed.comments)).toBe(
-      "foo xyz\n",
-    );
+    expect(
+      editorStateToCriticMarkdown(acceptTr.doc.toJSON(), parsed.comments),
+    ).toBe("foo xyz\n");
 
     const leadingSpace =
       'abc {~~XYZ~> bar~~}{id="s1" by="user" at="2026-04-23T18:00:00.000Z"}\n';
@@ -1208,7 +1212,9 @@ describe("Markdown rich-text round-trip regressions", () => {
 
     const commentedSubstitution =
       '{~~ABC~>foo ~~}{id="s1" by="user" at="2026-04-23T18:00:00.000Z"}{>>note<<}{id="c1" by="user" at="2026-04-23T18:01:00.000Z"} xyz\n';
-    expect(richTextRoundTrip(commentedSubstitution)).toBe(commentedSubstitution);
+    expect(richTextRoundTrip(commentedSubstitution)).toBe(
+      commentedSubstitution,
+    );
 
     const spaceOnlyAdd =
       'a{++ ++}{id="s1" by="user" at="2026-04-23T18:00:00.000Z"}b\n';

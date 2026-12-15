@@ -1342,8 +1342,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
               !tr.doc
                 .resolve(insertedFrom)
                 .sameParent(tr.doc.resolve(insertedTo)) ||
-              (slice.content.firstChild !== null &&
-                slice.content.firstChild.isBlock &&
+              (slice.content.firstChild?.isBlock &&
                 slice.openStart === 0 &&
                 slice.openEnd === 0);
 
@@ -1414,8 +1413,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
                   severity: "error",
                   component: "paste",
                   event: "structural-proposal-paste-failed",
-                  error:
-                    error instanceof Error ? error.message : String(error),
+                  error: error instanceof Error ? error.message : String(error),
                 }),
               );
               editableReviewRef.current?.onBlockedSuggestionEdit();
@@ -2765,7 +2763,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
       editor.off("transaction", reconcileParents);
       editor.unregisterPlugin(structuralSuggestionsKey);
     };
-  }, [editor, isControlled]);
+  }, [editor, isControlled, mergeSuggestionCommentParents]);
 
   useEffect(() => {
     if (editableReview?.suggestions) refreshCriticChanges();

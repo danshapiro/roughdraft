@@ -410,13 +410,14 @@ describe("direct edits near pending comparison passages", () => {
         if (!oldIds.has(id) && !revised.has(id)) autoKept.add(id);
       }
     }
-    const editedWithKept = EditorState.create({ doc: edited }).tr.setDocAttribute(
-      "kept",
-      [...autoKept],
-    ).doc;
-    const reopened = createReferenceComparison(fixed, base, proposed)(
-      editedWithKept,
-    );
+    const editedWithKept = EditorState.create({
+      doc: edited,
+    }).tr.setDocAttribute("kept", [...autoKept]).doc;
+    const reopened = createReferenceComparison(
+      fixed,
+      base,
+      proposed,
+    )(editedWithKept);
     const pending = reopened.filter(
       (change) => !autoKept.has(change.item.changeId),
     );
@@ -426,9 +427,11 @@ describe("direct edits near pending comparison passages", () => {
       pending[0],
     );
     const afterRevert = reverted
-      ? createReferenceComparison(fixed, base, proposed)(reverted.doc).filter(
-          (change) => !autoKept.has(change.item.changeId),
-        )
+      ? createReferenceComparison(
+          fixed,
+          base,
+          proposed,
+        )(reverted.doc).filter((change) => !autoKept.has(change.item.changeId))
       : undefined;
     return { pending, autoKept, reverted, afterRevert };
   }
@@ -530,7 +533,9 @@ describe("direct edits near pending comparison passages", () => {
       "Start.\n\nProposed paragraph.\n\nEnd.",
       "Start.\n\nProposed paragraph.\n\n# End.",
     );
-    expect(reverted?.doc.content.eq(doc("Start.\n\n# End.").content)).toBe(true);
+    expect(reverted?.doc.content.eq(doc("Start.\n\n# End.").content)).toBe(
+      true,
+    );
     expect(afterRevert).toEqual([]);
   });
 
@@ -586,9 +591,11 @@ describe("direct edits near pending comparison passages", () => {
     const reopened = EditorState.create({
       doc: step2Doc,
     }).tr.setDocAttribute("kept", [...kept2]).doc;
-    const reopenedChanges = createReferenceComparison(fixed, "new", proposed)(
-      reopened,
-    );
+    const reopenedChanges = createReferenceComparison(
+      fixed,
+      "new",
+      proposed,
+    )(reopened);
     const pending = reopenedChanges.filter(
       (change) => !kept2.has(change.item.changeId),
     );
@@ -600,9 +607,11 @@ describe("direct edits near pending comparison passages", () => {
     );
     expect(reverted?.doc.textContent).toBe("Start finish.");
     const afterRevert = reverted
-      ? createReferenceComparison(fixed, "new", proposed)(reverted.doc).filter(
-          (change) => !kept2.has(change.item.changeId),
-        )
+      ? createReferenceComparison(
+          fixed,
+          "new",
+          proposed,
+        )(reverted.doc).filter((change) => !kept2.has(change.item.changeId))
       : undefined;
     expect(afterRevert).toEqual([]);
   });
@@ -635,9 +644,11 @@ describe("direct edits near pending comparison passages", () => {
     const reopened = EditorState.create({
       doc: step2Doc,
     }).tr.setDocAttribute("kept", [...kept2]).doc;
-    const reopenedChanges = createReferenceComparison(fixed, "new", proposed)(
-      reopened,
-    );
+    const reopenedChanges = createReferenceComparison(
+      fixed,
+      "new",
+      proposed,
+    )(reopened);
     const pending = reopenedChanges.filter(
       (change) => !kept2.has(change.item.changeId),
     );
@@ -649,9 +660,11 @@ describe("direct edits near pending comparison passages", () => {
     );
     expect(reverted?.doc.textContent).toBe("Begin end.");
     const afterRevert = reverted
-      ? createReferenceComparison(fixed, "new", proposed)(reverted.doc).filter(
-          (change) => !kept2.has(change.item.changeId),
-        )
+      ? createReferenceComparison(
+          fixed,
+          "new",
+          proposed,
+        )(reverted.doc).filter((change) => !kept2.has(change.item.changeId))
       : undefined;
     expect(afterRevert).toEqual([]);
   });

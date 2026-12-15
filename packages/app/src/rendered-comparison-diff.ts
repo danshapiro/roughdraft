@@ -1265,7 +1265,11 @@ function compareRendered(
   after: JSONContent[],
   change: CriticChangeAttrs | null,
   onDifference: DifferenceObserver | undefined,
-  { mergeScore, blockRewriteScore, semanticKey }: ReturnType<typeof createMatcher>,
+  {
+    mergeScore,
+    blockRewriteScore,
+    semanticKey,
+  }: ReturnType<typeof createMatcher>,
   subtrees?: SubtreeCache,
   runs?: RunCache,
   alignRoot?: (
@@ -1695,8 +1699,10 @@ function compareRendered(
                 sameOriginalBlock(oldBlockOffset + left, newBlockOffset + right)
             : nestedLookup && (oldNodes.length > 1 || newNodes.length > 1)
               ? (left: number, right: number) =>
-                  nestedLookup(oldBlockOffset + left, newBlockOffset + right) !==
-                  undefined
+                  nestedLookup(
+                    oldBlockOffset + left,
+                    newBlockOffset + right,
+                  ) !== undefined
               : undefined;
         for (const [oldIndex, newIndex] of alignChangedNodes(
           oldNodes,

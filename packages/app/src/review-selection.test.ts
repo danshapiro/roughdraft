@@ -312,7 +312,8 @@ describe("review-selection", () => {
       widget.remove();
 
       // Preserve existing NodeSelection (e.g. clicking an image or horizontalRule).
-      const hrPos = view.state.doc.child(0).nodeSize + view.state.doc.child(1).nodeSize;
+      const hrPos =
+        view.state.doc.child(0).nodeSize + view.state.doc.child(1).nodeSize;
       view.dispatch(
         view.state.tr.setSelection(NodeSelection.create(view.state.doc, hrPos)),
       );
@@ -329,8 +330,10 @@ describe("review-selection", () => {
           TextSelection.create(view.state.doc, firstRange.from, firstRange.to),
         ),
       );
-      const hrDom = [...view.dom.children].find((node) => node.tagName === "HR");
-      if (!hrDom || !hrDom.parentElement) throw new Error("Expected hr element");
+      const hrDom = [...view.dom.children].find(
+        (node) => node.tagName === "HR",
+      );
+      if (!hrDom?.parentElement) throw new Error("Expected hr element");
       const hrIndex = [...hrDom.parentElement.childNodes].indexOf(hrDom);
       const atomRange = document.createRange();
       atomRange.setStart(hrDom.parentElement, hrIndex);

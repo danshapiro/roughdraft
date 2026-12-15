@@ -101,7 +101,10 @@ const domSerializer = DOMSerializer.fromSchema(schema);
 const INLINE_CRITIC_EXCLUDE =
   "pre, code, [data-yaml-frontmatter], [data-critic-block]";
 
-function stripTextMarker(node: JSONContent, marker: string): JSONContent | null {
+function stripTextMarker(
+  node: JSONContent,
+  marker: string,
+): JSONContent | null {
   if (node.type === "text") {
     const text = (node.text ?? "").replaceAll(marker, "");
     return text ? { ...node, text } : null;
@@ -143,6 +146,12 @@ function protectHtmlWhitespaceAroundCriticChanges(
   for (let current = walker.nextNode(); current; current = walker.nextNode()) {
     textNodes.push(current as Text);
   }
+  const isHtmlWhitespace = (char: string | undefined) =>
+    char === " " ||
+    char === "\t" ||
+    char === "\n" ||
+    char === "\r" ||
+    char === "\f";
   for (const textNode of textNodes) {
     const parent = textNode.parentElement;
     if (!parent || parent.closest(INLINE_CRITIC_EXCLUDE)) continue;
@@ -157,12 +166,12 @@ function protectHtmlWhitespaceAroundCriticChanges(
       insideCritic || hasInlineCriticChange(textNode.nextSibling);
     if (
       afterCritic &&
-      /^[ \t\r\n\u000c]/.test(value) &&
+      isHtmlWhitespace(value[0]) &&
       (insideCritic || Boolean(value.trim()) || Boolean(textNode.nextSibling))
     ) {
       value = `${marker}${value}`;
     }
-    if (beforeCritic && /[ \t\r\n\u000c]$/.test(value)) {
+    if (beforeCritic && isHtmlWhitespace(value[value.length - 1])) {
       value = `${value}${marker}`;
     }
     textNode.data = value;

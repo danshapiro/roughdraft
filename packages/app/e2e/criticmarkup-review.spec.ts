@@ -485,7 +485,11 @@ test.describe("CriticMarkup review flows", () => {
   test("reverting a suggested replacement with a trailing space preserves the original space", async ({
     page,
   }) => {
-    const filePath = writeProjectFile(projectDir, "space-boundary.md", "ABC xyz\n");
+    const filePath = writeProjectFile(
+      projectDir,
+      "space-boundary.md",
+      "ABC xyz\n",
+    );
     await openMarkdownFile(page, filePath);
     await setRevisionMode(page, "Suggest");
     await selectRichText(page, "ABC");
