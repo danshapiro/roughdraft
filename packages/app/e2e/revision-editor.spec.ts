@@ -1001,6 +1001,74 @@ test.describe("the single revision editor", () => {
     });
   }
 
+  for (const scenario of [
+    {
+      name: "does not duplicate an adjacent bolded word when reverting a proposed insertion",
+      original: "We have enough.\n",
+      proposed: "We almost have enough.\n",
+      applyEdit: async (page: Page) => {
+        await selectRichText(page, "have");
+        await page.getByTestId("selection-menu-action-bold").click();
+      },
+      editedDisk: "We almost **have** enough.\n",
+      revertedDisk: "We **have** enough.\n",
+      revertedText: "We have enough.",
+    },
+    {
+      name: "does not duplicate an adjacent replaced word when reverting a proposed insertion",
+      original: "We have enough.\n",
+      proposed: "We almost have enough.\n",
+      applyEdit: async (page: Page) => {
+        await selectRichText(page, "have");
+        await page.keyboard.insertText("had");
+      },
+      editedDisk: "We almost had enough.\n",
+      revertedDisk: "We had enough.\n",
+      revertedText: "We had enough.",
+    },
+    {
+      name: "preserves independent heading formatting on a neighboring paragraph when reverting a proposed paragraph",
+      original: "Start.\n\nEnd.\n",
+      proposed: "Start.\n\nProposed paragraph.\n\nEnd.\n",
+      applyEdit: async (page: Page) => {
+        await selectRichText(page, "End.");
+        await page.keyboard.press("Control+Alt+1");
+      },
+      editedDisk: "Start.\n\nProposed paragraph.\n# End.\n",
+      revertedDisk: "Start.\n# End.\n",
+      revertedText: "End.",
+    },
+  ]) {
+    test(scenario.name, async ({ page, request }) => {
+      const beforePath = writeProjectFile(
+        project,
+        "before.md",
+        scenario.original,
+      );
+      const afterPath = writeProjectFile(
+        project,
+        "after.md",
+        scenario.proposed,
+      );
+      await openReview(
+        page,
+        request,
+        { beforePath, afterPath },
+        { autosave: afterPath },
+      );
+      await expect(page.getByTestId("revision-pending")).toHaveText("1");
+      await selectMode(page, "edit");
+      await scenario.applyEdit(page);
+      await expect.poll(() => contents(afterPath)).toBe(scenario.editedDisk);
+      await page.reload();
+      await expect(page.getByTestId(revert)).toHaveCount(1);
+      await page.getByTestId(revert).click();
+      await expect.poll(() => contents(afterPath)).toBe(scenario.revertedDisk);
+      await expect(richTextEditor(page)).toContainText(scenario.revertedText);
+      await expect(page.getByTestId("revision-pending")).toBeEmpty();
+    });
+  }
+
   test("Send feedback does not initiate a pending autosave", async ({
     page,
     request,

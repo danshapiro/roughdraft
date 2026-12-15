@@ -82,12 +82,14 @@ export function revisedPendingIds(
         i++
       ) {
         const range = pending[i];
-        // An unchanged insertion already owns its point. A replacement
-        // starting or ending beside it belongs to the user's independent edit.
+        // An unchanged change already owns its exact slot. A neighboring
+        // replacement or point insertion belongs to the user's independent edit.
         if (
-          range.referenceFrom === range.referenceTo &&
           currentIds.has(range.item.changeId) &&
-          range.item.changeId !== change.item.changeId
+          range.item.changeId !== change.item.changeId &&
+          (range.referenceFrom === range.referenceTo ||
+            (from === to &&
+              (from === range.referenceFrom || from === range.referenceTo)))
         )
           continue;
         if (

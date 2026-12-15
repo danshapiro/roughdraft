@@ -6,6 +6,7 @@ import { criticMarkdownToEditorState } from "./critic-markup";
 import { createEditorExtensions } from "./editor-extensions";
 import {
   createReferenceComparison,
+  referenceChangeIds,
   referenceChanges,
   referenceDecorations,
   revertReferenceChange,
@@ -387,5 +388,173 @@ describe("direct edits near pending comparison passages", () => {
     expect(pendingAfter(paint, current.tr.insertText("sea", 15, 18))).toEqual([
       ["red", "sky"],
     ]);
+  });
+
+  function simulateEditAndRevert(
+    fixedMarkdown: string,
+    proposedMarkdown: string,
+    editedMarkdown: string,
+    base: "new" | "old" = "new",
+  ) {
+    const fixed = doc(fixedMarkdown);
+    const proposed = doc(proposedMarkdown);
+    const edited = doc(editedMarkdown);
+    const compare = createReferenceComparison(fixed, base, proposed);
+    const oldChanges = compare(proposed);
+    const oldIds = new Set(oldChanges.flatMap(referenceChangeIds));
+    const afterChanges = compare(edited);
+    const revised = revisedPendingIds(oldChanges, afterChanges, []);
+    const autoKept = new Set<string>();
+    for (const change of afterChanges) {
+      for (const id of referenceChangeIds(change)) {
+        if (!oldIds.has(id) && !revised.has(id)) autoKept.add(id);
+      }
+    }
+    const editedWithKept = EditorState.create({ doc: edited }).tr.setDocAttribute(
+      "kept",
+      [...autoKept],
+    ).doc;
+    const reopened = createReferenceComparison(fixed, base, proposed)(
+      editedWithKept,
+    );
+    const pending = reopened.filter(
+      (change) => !autoKept.has(change.item.changeId),
+    );
+    expect(pending).toHaveLength(1);
+    const reverted = revertReferenceChange(
+      EditorState.create({ doc: editedWithKept }),
+      pending[0],
+    );
+    const afterRevert = reverted
+      ? createReferenceComparison(fixed, base, proposed)(reverted.doc).filter(
+          (change) => !autoKept.has(change.item.changeId),
+        )
+      : undefined;
+    return { pending, autoKept, reverted, afterRevert };
+  }
+
+  it.each([
+    "new",
+    "old",
+  ] as const)("does not duplicate an adjacent bolded word when reverting an insertion on the %s side", (base) => {
+    const { pending, reverted, afterRevert } = simulateEditAndRevert(
+      "We have enough.",
+      "We almost have enough.",
+      "We almost **have** enough.",
+      base,
+    );
+    expect(pending[0].item[base === "new" ? "newText" : "oldText"]).toBe(
+      "almost",
+    );
+    expect(reverted?.doc.content.eq(doc("We **have** enough.").content)).toBe(
+      true,
+    );
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("does not duplicate an adjacent replaced word when reverting an insertion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We have enough.",
+      "We almost have enough.",
+      "We almost had enough.",
+    );
+    expect(reverted?.doc.textContent).toBe("We had enough.");
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("does not duplicate a preceding edited word when reverting an insertion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We have enough.",
+      "We almost have enough.",
+      "They almost have enough.",
+    );
+    expect(reverted?.doc.textContent).toBe("They have enough.");
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps bolding adjacent to a deletion independent when reverting the deletion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We almost have enough.",
+      "We have enough.",
+      "We **have** enough.",
+    );
+    expect(
+      reverted?.doc.content.eq(doc("We almost **have** enough.").content),
+    ).toBe(true);
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps bolding before a deletion independent when reverting the deletion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We have almost.",
+      "We have.",
+      "We **have**.",
+    );
+    expect(reverted?.doc.content.eq(doc("We **have** almost.").content)).toBe(
+      true,
+    );
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps independent edits on both sides of a deletion separate when reverting the deletion", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "We almost have enough.",
+      "We have enough.",
+      "They **have** enough.",
+    );
+    expect(
+      reverted?.doc.content.eq(doc("They almost **have** enough.").content),
+    ).toBe(true);
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps edits to the proposed word itself pending instead of auto-keeping", () => {
+    const fixed = doc("We have enough.");
+    const proposed = doc("We almost have enough.");
+    const edited = doc("We nearly have enough.");
+    const compare = createReferenceComparison(fixed, "new", proposed);
+    const oldChanges = compare(proposed);
+    const afterChanges = compare(edited);
+    const revised = revisedPendingIds(oldChanges, afterChanges, []);
+    expect(revised.has(afterChanges[0].item.changeId)).toBe(true);
+    const reverted = revertReferenceChange(
+      EditorState.create({ doc: edited }),
+      afterChanges[0],
+    );
+    expect(reverted?.doc.textContent).toBe("We have enough.");
+  });
+
+  it("preserves independent block formatting on a neighboring paragraph when reverting a proposed paragraph", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "Start.\n\nEnd.",
+      "Start.\n\nProposed paragraph.\n\nEnd.",
+      "Start.\n\nProposed paragraph.\n\n# End.",
+    );
+    expect(reverted?.doc.content.eq(doc("Start.\n\n# End.").content)).toBe(true);
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("preserves independent block formatting even when another sibling paragraph is added", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "Start.\n\nEnd.",
+      "Start.\n\nProposed paragraph.\n\nEnd.",
+      "Start.\n\nProposed paragraph.\n\n# End.\n\nExtra.",
+    );
+    expect(
+      reverted?.doc.content.eq(doc("Start.\n\n# End.\n\nExtra.").content),
+    ).toBe(true);
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("preserves a heading-level reformat even when another sibling paragraph is added", () => {
+    const { reverted, afterRevert } = simulateEditAndRevert(
+      "Start.\n\n## End.",
+      "Start.\n\nProposed paragraph.\n\n## End.",
+      "Start.\n\nProposed paragraph.\n\n# End.\n\nExtra.",
+    );
+    expect(
+      reverted?.doc.content.eq(doc("Start.\n\n# End.\n\nExtra.").content),
+    ).toBe(true);
+    expect(afterRevert).toEqual([]);
   });
 });
