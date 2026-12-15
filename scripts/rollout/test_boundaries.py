@@ -206,7 +206,7 @@ sys.exit(42)
             json.loads(result.stdout.splitlines()[-1])["event"], "incomplete"
         )
 
-    def test_preservation_detects_external_original_change_without_restoring(self):
+    def garage_preservation_fixture(self):
         runtime = self.root / "services/roughdraft"
         for path in ["documents", "comparisons", "state", "source-service/current"]:
             (runtime / path).mkdir(parents=True)
@@ -248,6 +248,27 @@ echo '[{"Image":"old","Config":{"Image":"tag"}}]'
                 },
             )
 
+        return runtime, original, snapshot
+
+    def test_preservation_checks_array_sidecars_alongside_review_records(self):
+        runtime, original, snapshot = self.garage_preservation_fixture()
+        sidecar = runtime / "comparisons/recovery-record.json"
+        record = runtime / "comparisons/record.json"
+        sidecar.write_text('[{"id":"checkpoint"}]')
+        snapshot("capture")
+        snapshot("verify")
+        for path, change in [(sidecar, "[]"), (record, "{}"), (original, "edited")]:
+            with self.subTest(changed=path.name):
+                before = path.read_bytes()
+                path.write_text(change)
+                with self.assertRaises(Incomplete):
+                    snapshot("verify")
+                self.assertEqual(path.read_text(), change)
+                path.write_bytes(before)
+                snapshot("verify")
+
+    def test_preservation_detects_external_original_change_without_restoring(self):
+        runtime, original, snapshot = self.garage_preservation_fixture()
         snapshot("capture")
         snapshot("verify")
         original.write_text("concurrent edit")
