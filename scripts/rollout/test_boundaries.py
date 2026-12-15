@@ -1,15 +1,20 @@
 import json
 import os
+import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 
 from coordinator import Incomplete
 from glowfer import ship
 from hosts import APP, run
+from images import wait_for_yente
 from operations import Operations, lock
 
 
@@ -19,6 +24,30 @@ class Boundaries(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=APP / "test-results")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def test_yente_startup_retries_empty_reply_before_status_is_ready(self):
+        requests = []
+
+        class StartingEditor(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                if len(requests) == 1:
+                    # The forwarded port accepts connections before the app is ready.
+                    self.close_connection = True
+                    return
+                self.send_response_only(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        with HTTPServer(("127.0.0.1", 0), StartingEditor) as server:
+            thread = Thread(target=server.serve_forever, args=(0.05,))
+            thread.start()
+            try:
+                wait_for_yente(f"http://127.0.0.1:{server.server_port}")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(requests, ["/api/status", "/api/status"])
 
     def test_stale_local_main_and_uncommitted_work(self):
         remote = self.root / "remote"
@@ -46,15 +75,27 @@ class Boundaries(unittest.TestCase):
         first = commit()
         git("clone", remote, local)
         second = commit()
-        git(
+        dirty = local / "work"
+        dirty.write_text("unsaved")
+        run(
+            APP / "scripts/fresh-branch",
+            "topic",
+            cwd=local,
+            env=self.fork_environment(local, remote),
+        )
+        self.assertEqual(git("rev-parse", "topic", cwd=local), second)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=local), first)
+        self.assertEqual(dirty.read_text(), "unsaved")
+
+    def fork_environment(self, local, remote):
+        run(
+            "git",
             "remote",
             "set-url",
             "origin",
             "https://github.com/danshapiro/roughdraft.git",
             cwd=local,
         )
-        dirty = local / "work"
-        dirty.write_text("unsaved")
         # Route fetch through a local mirror, after the fork name check.
         mirror = self.root / "bin"
         mirror.mkdir()
@@ -65,15 +106,80 @@ class Boundaries(unittest.TestCase):
             + '".insteadOf=https://github.com/danshapiro/roughdraft.git "$@"; fi\nexec /usr/bin/git "$@"\n'
         )
         binary.chmod(0o700)
+        return {**os.environ, "PATH": str(mirror) + ":" + os.environ["PATH"]}
+
+    def release_fixture(self):
+        remote = self.root / "remote"
+        local = self.root / "local"
+        run("git", "init", "-b", "main", remote)
+        shutil.copytree(APP / "scripts/rollout", remote / "scripts/rollout")
+        shutil.copy2(APP / "scripts/release", remote / "scripts/release")
+        run("git", "add", "scripts", cwd=remote)
         run(
-            APP / "scripts/fresh-branch",
-            "topic",
-            cwd=local,
-            env={**os.environ, "PATH": str(mirror) + ":" + os.environ["PATH"]},
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "release fixture",
+            cwd=remote,
         )
-        self.assertEqual(git("rev-parse", "topic", cwd=local), second)
-        self.assertEqual(git("rev-parse", "HEAD", cwd=local), first)
-        self.assertEqual(dirty.read_text(), "unsaved")
+        run("git", "clone", remote, local)
+        env = self.fork_environment(local, remote)
+        return local, env
+
+    def test_release_checks_preserve_group_read_for_atomic_write_fixtures(self):
+        local, env = self.release_fixture()
+        # Inherited default ACLs override the umask on Linux.
+        if hasattr(os, "listxattr") and "system.posix_acl_default" in os.listxattr(self.root):
+            os.removexattr(self.root, "system.posix_acl_default")
+        pnpm = self.root / "bin/pnpm"
+        pnpm.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import sys
+if sys.argv[1:] == ["check"]:
+    Path("../original").touch(mode=0o640)
+sys.exit(42)
+""")
+        pnpm.chmod(0o700)
+        result = subprocess.run(
+            [local / "scripts/release"],
+            cwd=local,
+            env=env,
+            umask=0o022,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("pnpm failed (42)", result.stdout)
+        self.assertEqual(stat.S_IMODE((self.root / "original").stat().st_mode), 0o640)
+
+    def test_retry_checks_original_worktree_with_repaired_tooling(self):
+        local, env = self.release_fixture()
+        pin = run("git", "rev-parse", "HEAD", cwd=local)
+        original = self.root / "source"
+        run("git", "worktree", "add", "--detach", original, pin, cwd=local)
+        run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "commit", "--allow-empty", "-m", "updated tooling", cwd=local)
+        pnpm = self.root / "bin/pnpm"
+        pnpm.write_text('#!/bin/sh\npwd > ../checked\nexit 42\n')
+        pnpm.chmod(0o700)
+        for source, revision, reason in [
+            (self.root / "remote", pin, "worktree from this fork"),
+            (original, "b" * 40, "requested revision"),
+            (original, pin, "pnpm failed (42)"),
+        ]:
+            with self.subTest(source=source, revision=revision):
+                result = subprocess.run(
+                    [local / "scripts/release", "--revision", revision,
+                     "--source-checkout", source],
+                    cwd=local, env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stdout)
+        self.assertEqual((self.root / "checked").read_text().strip(), str(original))
 
     def test_compatible_and_incompatible_switches(self):
         (self.root / "scripts").mkdir()
@@ -129,7 +235,7 @@ class Boundaries(unittest.TestCase):
             json.loads(result.stdout.splitlines()[-1])["event"], "incomplete"
         )
 
-    def test_preservation_detects_external_original_change_without_restoring(self):
+    def garage_preservation_fixture(self):
         runtime = self.root / "services/roughdraft"
         for path in ["documents", "comparisons", "state", "source-service/current"]:
             (runtime / path).mkdir(parents=True)
@@ -171,6 +277,27 @@ echo '[{"Image":"old","Config":{"Image":"tag"}}]'
                 },
             )
 
+        return runtime, original, snapshot
+
+    def test_preservation_checks_array_sidecars_alongside_review_records(self):
+        runtime, original, snapshot = self.garage_preservation_fixture()
+        sidecar = runtime / "comparisons/recovery-record.json"
+        record = runtime / "comparisons/record.json"
+        sidecar.write_text('[{"id":"checkpoint"}]')
+        snapshot("capture")
+        snapshot("verify")
+        for path, change in [(sidecar, "[]"), (record, "{}"), (original, "edited")]:
+            with self.subTest(changed=path.name):
+                before = path.read_bytes()
+                path.write_text(change)
+                with self.assertRaises(Incomplete):
+                    snapshot("verify")
+                self.assertEqual(path.read_text(), change)
+                path.write_bytes(before)
+                snapshot("verify")
+
+    def test_preservation_detects_external_original_change_without_restoring(self):
+        runtime, original, snapshot = self.garage_preservation_fixture()
         snapshot("capture")
         snapshot("verify")
         original.write_text("concurrent edit")

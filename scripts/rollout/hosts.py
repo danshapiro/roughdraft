@@ -22,16 +22,17 @@ GCLOUD = [
 VM = ["gcloud", "compute", "ssh", "gf-claws-admin", *GCLOUD, "--command"]
 
 
-def run(*args, cwd=APP, data=None, timeout=300, env=None):
+def run(*args, cwd=None, data=None, timeout=300, env=None, umask=-1):
     # Child output can contain signed URLs, API bodies and environment values.
     result = subprocess.run(
         args,
-        cwd=cwd,
+        cwd=APP if cwd is None else cwd,
         input=data,
         capture_output=True,
         text=True,
         timeout=timeout,
         env=env,
+        umask=umask,
     )
     require(
         result.returncode == 0, f"{Path(args[0]).name} failed ({result.returncode})"

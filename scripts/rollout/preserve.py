@@ -47,10 +47,15 @@ if action == "capture":
     backup.mkdir(mode=0o700, parents=True)
     info = json.loads(subprocess.check_output(docker))[0]
     (backup / "image").write_text(info["Image"] + "\n" + info["Config"]["Image"])
-    paths = [identity, *records.glob("*.json")]
+    prior = list(records.glob("*.json"))
+    paths = [identity, *prior]
     if garage:
-        for record in records.glob("*.json"):
+        for record in prior:
             data = json.loads(record.read_text())
+            # Recovery checkpoint indexes are lists, already hashed in prior.
+            # Only review records contain top-level original paths.
+            if record.name.startswith("recovery-") and isinstance(data, list):
+                continue
             for field in ("targetPath", "destinationPath", "beforePath", "afterPath"):
                 name = data.get(field)
                 if name and Path(name).is_absolute() and Path(name).is_file():
