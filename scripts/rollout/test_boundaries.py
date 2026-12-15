@@ -108,7 +108,7 @@ class Boundaries(unittest.TestCase):
         binary.chmod(0o700)
         return {**os.environ, "PATH": str(mirror) + ":" + os.environ["PATH"]}
 
-    def test_release_checks_preserve_group_read_for_atomic_write_fixtures(self):
+    def release_fixture(self):
         remote = self.root / "remote"
         local = self.root / "local"
         run("git", "init", "-b", "main", remote)
@@ -128,6 +128,10 @@ class Boundaries(unittest.TestCase):
         )
         run("git", "clone", remote, local)
         env = self.fork_environment(local, remote)
+        return local, env
+
+    def test_release_checks_preserve_group_read_for_atomic_write_fixtures(self):
+        local, env = self.release_fixture()
         # Inherited default ACLs override the umask on Linux.
         if hasattr(os, "listxattr") and "system.posix_acl_default" in os.listxattr(self.root):
             os.removexattr(self.root, "system.posix_acl_default")
@@ -151,6 +155,31 @@ sys.exit(42)
         self.assertEqual(result.returncode, 1)
         self.assertIn("pnpm failed (42)", result.stdout)
         self.assertEqual(stat.S_IMODE((self.root / "original").stat().st_mode), 0o640)
+
+    def test_retry_checks_original_worktree_with_repaired_tooling(self):
+        local, env = self.release_fixture()
+        pin = run("git", "rev-parse", "HEAD", cwd=local)
+        original = self.root / "source"
+        run("git", "worktree", "add", "--detach", original, pin, cwd=local)
+        run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "commit", "--allow-empty", "-m", "updated tooling", cwd=local)
+        pnpm = self.root / "bin/pnpm"
+        pnpm.write_text('#!/bin/sh\npwd > ../checked\nexit 42\n')
+        pnpm.chmod(0o700)
+        for source, revision, reason in [
+            (self.root / "remote", pin, "worktree from this fork"),
+            (original, "b" * 40, "requested revision"),
+            (original, pin, "pnpm failed (42)"),
+        ]:
+            with self.subTest(source=source, revision=revision):
+                result = subprocess.run(
+                    [local / "scripts/release", "--revision", revision,
+                     "--source-checkout", source],
+                    cwd=local, env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stdout)
+        self.assertEqual((self.root / "checked").read_text().strip(), str(original))
 
     def test_compatible_and_incompatible_switches(self):
         (self.root / "scripts").mkdir()

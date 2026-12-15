@@ -6,7 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "rollout"))
 from coordinator import SCOPES, Incomplete, event, release, require
-from hosts import APP, git, inventory
+import hosts
+from hosts import git, inventory
 
 args = argparse.ArgumentParser(
     description="Release a tested fork commit to all Roughdraft installations"
@@ -15,12 +16,27 @@ args.add_argument("--only", choices=SCOPES)
 args.add_argument("--dry-run", action="store_true")
 args.add_argument("--approved-outage", action="store_true")
 args.add_argument("--revision", help="full commit on origin/main (default HEAD)")
+args.add_argument(
+    "--source-checkout", type=Path,
+    help="retry with newer tooling against a clean worktree at --revision",
+)
 options = args.parse_args()
 scope = (options.only,) if options.only else SCOPES
 try:
     os.umask(0o077)
     os.environ.pop("PYTHONOPTIMIZE", None)
-    pin = git(APP, "rev-parse", "HEAD")
+    if options.source_checkout:
+        require(options.revision, "--source-checkout requires --revision")
+        source = options.source_checkout.resolve(strict=True)
+        require(
+            git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            == git(hosts.APP, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            and Path(git(source, "rev-parse", "--show-toplevel")) == source,
+            "use a worktree from this fork",
+        )
+        # Select the source before importing the installation adapters.
+        hosts.APP = source
+    pin = git(hosts.APP, "rev-parse", "HEAD")
     require(
         not options.revision or options.revision == pin,
         "check out the requested revision first",

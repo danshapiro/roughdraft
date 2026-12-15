@@ -281,7 +281,7 @@ class Operations:
                 + "/",
             )
             require(value["url"].startswith(route), f"{target} wrong user route")
-            feature = HERE / "feature.mjs"
+            feature = APP / "scripts/rollout/feature.mjs"
             payload = dict(
                 **value,
                 assets=self.assets,
@@ -303,6 +303,10 @@ class Operations:
 def activate(pin, scope, approved, explicit=False):
     with ExitStack() as stack:
         lock(stack, common(APP) / "roughdraft-release.lock")
+        tools = HERE.parents[1]
+        tool_pin = git(tools, "rev-parse", "HEAD")
+        clean(tools, tool_pin)
+        event("tooling", revision=tool_pin)
         require(
             re.fullmatch(
                 r"https://(?:danshapiro@)?github.com/danshapiro/roughdraft(?:\.git)?",
@@ -347,8 +351,9 @@ def activate(pin, scope, approved, explicit=False):
                 umask=0o027 if task == "check" else -1,
             )
         event("test", task="release")
-        run("python3", "-B", "-m", "unittest", "discover", "-s", "scripts/rollout")
-        run("node", HERE / "browser_test.mjs")
+        run("python3", "-B", "-m", "unittest", "discover", "-s", "scripts/rollout", cwd=tools)
+        run("node", APP / "scripts/rollout/browser_test.mjs")
+        clean(tools, tool_pin)
         clean(APP, pin)
         if "garage" in scope:
             lock(stack, GARAGE / ".deploy.lock")

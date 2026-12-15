@@ -62,6 +62,11 @@ limited work. These runs can report `scope_verified` only.
    in the shared Git directory under `roughdraft-releases/FULL_SHA`, checks
    the registry again and runs browser proofs even for unchanged targets.
    A previously registered bot that disappeared requires reconciliation.
+   If a tooling fix is needed mid-release, keep the original clean app worktree.
+   From the clean, committed tooling checkout run `scripts/release --revision FULL_SHA --source-checkout /absolute/path/to/original-worktree` with the same approval and scope.
+   Both worktrees must share the fork. The command records both revisions, runs
+   the repaired rollout tests and uses the original app for package builds,
+   application tests, asset hashes and the release-specific browser proof.
 3. If service recovery is needed, follow the owning rollback runbook with the
    recorded release key. Local rollback inputs are in the runtime's releases
    directory. Yente backups are under /home/dan/roughdraft-deploy-rollbacks
