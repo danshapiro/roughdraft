@@ -285,3 +285,118 @@ test("Paste Markdown shortcut uses the moved browser caret immediately", async (
     removeMarkdownProject(project);
   }
 });
+
+test("multiline paste inside a pending inline proposal stays reversible on Revert", async ({
+  page,
+  context,
+}) => {
+  const project = createMarkdownProject("multiline-paste-in-proposal-revert");
+  try {
+    await openMarkdownFile(
+      page,
+      writeProjectFile(project, "draft.md", "Start here.\n"),
+    );
+    await setRevisionMode(page, "Suggest");
+    await selectRichText(page, "Start ");
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.type("new ");
+    await expect(page.getByTestId("suggestion-thread-s1")).toBeVisible();
+
+    await setRevisionMode(page, "Edit");
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.evaluate(() => navigator.clipboard.writeText("ONE\n\nTWO"));
+    await selectRichText(page, "new");
+    await page.keyboard.press("ControlOrMeta+v");
+
+    await expect
+      .poll(async () => {
+        const md = (await readCurrentReview(page)).draft.markdown;
+        return md.includes("ONE") && md.includes("TWO");
+      })
+      .toBe(true);
+
+    await page.reload();
+    await page.getByTestId(/^comment-rail-.*-action-reject$/).click();
+    await expect
+      .poll(() => readProjectFile(project, "draft.md"))
+      .toBe("Start here.\n");
+    await expect(page.getByTestId("revision-pending")).toBeEmpty();
+  } finally {
+    removeMarkdownProject(project);
+  }
+});
+
+test("multiline paste inside a pending inline proposal keeps the paragraph break on Accept", async ({
+  page,
+  context,
+}) => {
+  const project = createMarkdownProject("multiline-paste-in-proposal-accept");
+  try {
+    await openMarkdownFile(
+      page,
+      writeProjectFile(project, "draft.md", "Start here.\n"),
+    );
+    await setRevisionMode(page, "Suggest");
+    await selectRichText(page, "Start ");
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.type("new ");
+    await expect(page.getByTestId("suggestion-thread-s1")).toBeVisible();
+
+    await setRevisionMode(page, "Edit");
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.evaluate(() => navigator.clipboard.writeText("ONE\n\nTWO"));
+    await selectRichText(page, "new");
+    await page.keyboard.press("ControlOrMeta+v");
+
+    await expect
+      .poll(async () => {
+        const md = (await readCurrentReview(page)).draft.markdown;
+        return md.includes("ONE") && md.includes("TWO");
+      })
+      .toBe(true);
+
+    await page.reload();
+    await page.getByTestId(/^comment-rail-.*-action-accept$/).click();
+    await expect
+      .poll(() => readProjectFile(project, "draft.md"))
+      .toBe("Start ONE\n\nTWO here.\n");
+    await expect(page.getByTestId("revision-pending")).toBeEmpty();
+  } finally {
+    removeMarkdownProject(project);
+  }
+});
+
+test("single Control+z undoes a multiline paste inside a pending inline proposal", async ({
+  page,
+  context,
+}) => {
+  const project = createMarkdownProject("multiline-paste-in-proposal-undo");
+  try {
+    await openMarkdownFile(
+      page,
+      writeProjectFile(project, "draft.md", "Start here.\n"),
+    );
+    await setRevisionMode(page, "Suggest");
+    await selectRichText(page, "Start ");
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.type("new ");
+    await expect(page.getByTestId("suggestion-thread-s1")).toBeVisible();
+
+    await setRevisionMode(page, "Edit");
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.evaluate(() => navigator.clipboard.writeText("ONE\n\nTWO"));
+    await selectRichText(page, "new");
+    await page.keyboard.press("ControlOrMeta+v");
+    await expect(richTextEditor(page)).toContainText("ONE");
+    await expect(richTextEditor(page)).toContainText("TWO");
+
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(richTextEditor(page)).toContainText("Start new here.");
+    await expect(
+      richTextEditor(page).evaluate((el) => el.childElementCount),
+    ).resolves.toBe(1);
+    await expect(page.getByTestId("suggestion-thread-s1")).toBeVisible();
+  } finally {
+    removeMarkdownProject(project);
+  }
+});

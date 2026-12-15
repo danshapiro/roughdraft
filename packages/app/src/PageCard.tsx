@@ -115,7 +115,10 @@ import {
   resolvePrivateCommentAnchor,
 } from "./revision-private-anchors";
 import { publicRevisionNode } from "./revision-private-comments";
-import { suggestionPositions } from "./revision-projection";
+import {
+  projectAcceptedDocument,
+  suggestionPositions,
+} from "./revision-projection";
 import {
   documentProposalIdentities,
   literalFrontmatterReviewIds,
@@ -156,7 +159,9 @@ import {
 import type { Page, StorageBackend } from "./storage";
 import {
   graphemeBoundary,
+  sameAcceptedDocument,
   type SuggestionCommentParents,
+  structuralSuggestion,
   structuralSuggestionsKey,
   structuralSuggestionsPlugin,
 } from "./structural-suggestions";
@@ -1189,6 +1194,19 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
     [backend, isEditableReview, resolveFileUrl, resolveLinkUrl],
   );
 
+  const mergeSuggestionCommentParents = useCallback(
+    (ids: string[], changeId: string): SuggestionCommentParents => {
+      const merged = new Set(ids.filter((id) => id !== changeId));
+      const moves: SuggestionCommentParents = {};
+      for (const [id, comment] of commentsRef.current) {
+        if (comment.parentCommentId && merged.has(comment.parentCommentId))
+          moves[id] = { from: comment.parentCommentId, to: changeId };
+      }
+      return moves;
+    },
+    [],
+  );
+
   useEffect(() => {
     return () => {
       if (criticChangeFrameRef.current !== null) {
@@ -1311,25 +1329,99 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           );
           if (proposalMark && slice.size) {
             const tr = view.state.tr.replaceSelection(slice);
-            tr.addMark(
-              tr.mapping.map(proposalSelection.from, -1),
-              tr.selection.to,
-              proposalMark,
-            );
+            const insertedFrom = tr.mapping.map(proposalSelection.from, -1);
+            const insertedTo = tr.selection.to;
             const comment = replacementCommentMark(
               view.state.doc,
               proposalSelection.from,
               proposalSelection.to,
             );
-            if (comment)
-              tr.addMark(
-                tr.mapping.map(proposalSelection.from, -1),
-                tr.selection.to,
-                comment,
+            const structuralPaste =
+              tr.doc.childCount !== view.state.doc.childCount ||
+              slice.content.childCount > 1 ||
+              !tr.doc
+                .resolve(insertedFrom)
+                .sameParent(tr.doc.resolve(insertedTo)) ||
+              (slice.content.firstChild !== null &&
+                slice.content.firstChild.isBlock &&
+                slice.openStart === 0 &&
+                slice.openEnd === 0);
+
+            if (!structuralPaste) {
+              tr.addMark(insertedFrom, insertedTo, proposalMark);
+              if (comment) tr.addMark(insertedFrom, insertedTo, comment);
+              event.preventDefault();
+              view.dispatch(tr.setMeta("uiEvent", "paste").scrollIntoView());
+              return true;
+            }
+
+            try {
+              if (comment) tr.addMark(insertedFrom, insertedTo, comment);
+              const afterState = view.state.apply(tr);
+              const structural = structuralSuggestion(view.state, afterState);
+              if (
+                !sameAcceptedDocument(
+                  projectAcceptedDocument(view.state.doc).doc,
+                  projectAcceptedDocument(structural.transaction.doc).doc,
+                )
+              ) {
+                throw new Error(
+                  "The pasted structural proposal changed the accepted document",
+                );
+              }
+              for (const step of structural.transaction.steps) tr.step(step);
+              tr.setSelection(
+                TextSelection.between(
+                  tr.doc.resolve(structural.transaction.selection.anchor),
+                  tr.doc.resolve(structural.transaction.selection.head),
+                ),
               );
-            event.preventDefault();
-            view.dispatch(tr.setMeta("uiEvent", "paste").scrollIntoView());
-            return true;
+              const moves = mergeSuggestionCommentParents(
+                structural.mergedIds,
+                structural.changeId,
+              );
+              if (Object.keys(moves).length) {
+                const parents: SuggestionCommentParents = {
+                  ...reviewState(tr.doc).suggestionCommentParents,
+                };
+                for (const [id, move] of Object.entries(moves))
+                  parents[id] = {
+                    from: parents[id]?.from ?? move.from,
+                    to: move.to,
+                  };
+                setReviewState(tr, "suggestionCommentParents", parents);
+              }
+              console.info(
+                JSON.stringify({
+                  severity: "info",
+                  component: "paste",
+                  event: "structural-proposal-paste",
+                  changeId: structural.changeId,
+                  mergedCount: structural.mergedIds.length,
+                }),
+              );
+              event.preventDefault();
+              view.dispatch(
+                tr
+                  .setMeta(explicitReviewEdit, true)
+                  .setMeta("uiEvent", "paste")
+                  .scrollIntoView(),
+              );
+              return true;
+            } catch (error) {
+              console.error(
+                JSON.stringify({
+                  severity: "error",
+                  component: "paste",
+                  event: "structural-proposal-paste-failed",
+                  error:
+                    error instanceof Error ? error.message : String(error),
+                }),
+              );
+              editableReviewRef.current?.onBlockedSuggestionEdit();
+              event.preventDefault();
+              return true;
+            }
           }
 
           if (interactionModeRef.current !== "suggesting") {
@@ -2628,15 +2720,7 @@ export const RichTextEditorSurface = memo(function RichTextEditorSurface({
           (!compositionSessionRef.current ||
             compositionSessionRef.current.finishing) &&
           !resolvingSuggestionRef.current,
-        onMerged: (ids, changeId) => {
-          const merged = new Set(ids.filter((id) => id !== changeId));
-          const moves: SuggestionCommentParents = {};
-          for (const [id, comment] of commentsRef.current) {
-            if (comment.parentCommentId && merged.has(comment.parentCommentId))
-              moves[id] = { from: comment.parentCommentId, to: changeId };
-          }
-          return moves;
-        },
+        onMerged: mergeSuggestionCommentParents,
         onBlocked: () => editableReviewRef.current?.onBlockedSuggestionEdit(),
       }),
     );
