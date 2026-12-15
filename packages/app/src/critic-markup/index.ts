@@ -2569,7 +2569,9 @@ function encodeYamlProposalText(
   return ids;
 }
 
-function insertCriticWhitespaceBarriers(fragment: DocumentFragment) {
+function insertCriticWhitespaceBarriers(
+  fragment: HTMLElement | DocumentFragment,
+) {
   const document = fragment.ownerDocument;
   for (const span of fragment.querySelectorAll<HTMLElement>(
     "span[data-critic-change-kind]",

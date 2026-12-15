@@ -557,4 +557,102 @@ describe("direct edits near pending comparison passages", () => {
     ).toBe(true);
     expect(afterRevert).toEqual([]);
   });
+
+  it("keeps a revised insertion independent from a subsequent edit to the following word", () => {
+    const fixed = doc("Start end.");
+    const proposed = doc("Start ABC end.");
+    const compare = createReferenceComparison(fixed, "new", proposed);
+    const initial = compare(proposed);
+    const step1Doc = doc("Start AX end.");
+    const step1Changes = compare(step1Doc);
+    const kept1 = new Set<string>();
+    const revised1 = revisedPendingIds(initial, step1Changes, []);
+    const initialIds = new Set(initial.flatMap(referenceChangeIds));
+    for (const change of step1Changes) {
+      for (const id of referenceChangeIds(change)) {
+        if (!initialIds.has(id) && !revised1.has(id)) kept1.add(id);
+      }
+    }
+    const step2Doc = doc("Start AX finish.");
+    const step2Changes = compare(step2Doc);
+    const step1Ids = new Set(step1Changes.flatMap(referenceChangeIds));
+    const revised2 = revisedPendingIds(step1Changes, step2Changes, [...kept1]);
+    const kept2 = new Set(kept1);
+    for (const change of step2Changes) {
+      for (const id of referenceChangeIds(change)) {
+        if (!step1Ids.has(id) && !revised2.has(id)) kept2.add(id);
+      }
+    }
+    const reopened = EditorState.create({
+      doc: step2Doc,
+    }).tr.setDocAttribute("kept", [...kept2]).doc;
+    const reopenedChanges = createReferenceComparison(fixed, "new", proposed)(
+      reopened,
+    );
+    const pending = reopenedChanges.filter(
+      (change) => !kept2.has(change.item.changeId),
+    );
+    expect(pending).toHaveLength(1);
+    expect(pending[0].item.newText).toBe("AX");
+    const reverted = revertReferenceChange(
+      EditorState.create({ doc: reopened }),
+      pending[0],
+    );
+    expect(reverted?.doc.textContent).toBe("Start finish.");
+    const afterRevert = reverted
+      ? createReferenceComparison(fixed, "new", proposed)(reverted.doc).filter(
+          (change) => !kept2.has(change.item.changeId),
+        )
+      : undefined;
+    expect(afterRevert).toEqual([]);
+  });
+
+  it("keeps a revised insertion independent from a subsequent edit to the preceding word", () => {
+    const fixed = doc("Start end.");
+    const proposed = doc("Start ABC end.");
+    const compare = createReferenceComparison(fixed, "new", proposed);
+    const initial = compare(proposed);
+    const step1Doc = doc("Start AX end.");
+    const step1Changes = compare(step1Doc);
+    const kept1 = new Set<string>();
+    const revised1 = revisedPendingIds(initial, step1Changes, []);
+    const initialIds = new Set(initial.flatMap(referenceChangeIds));
+    for (const change of step1Changes) {
+      for (const id of referenceChangeIds(change)) {
+        if (!initialIds.has(id) && !revised1.has(id)) kept1.add(id);
+      }
+    }
+    const step2Doc = doc("Begin AX end.");
+    const step2Changes = compare(step2Doc);
+    const step1Ids = new Set(step1Changes.flatMap(referenceChangeIds));
+    const revised2 = revisedPendingIds(step1Changes, step2Changes, [...kept1]);
+    const kept2 = new Set(kept1);
+    for (const change of step2Changes) {
+      for (const id of referenceChangeIds(change)) {
+        if (!step1Ids.has(id) && !revised2.has(id)) kept2.add(id);
+      }
+    }
+    const reopened = EditorState.create({
+      doc: step2Doc,
+    }).tr.setDocAttribute("kept", [...kept2]).doc;
+    const reopenedChanges = createReferenceComparison(fixed, "new", proposed)(
+      reopened,
+    );
+    const pending = reopenedChanges.filter(
+      (change) => !kept2.has(change.item.changeId),
+    );
+    expect(pending).toHaveLength(1);
+    expect(pending[0].item.newText).toBe("AX");
+    const reverted = revertReferenceChange(
+      EditorState.create({ doc: reopened }),
+      pending[0],
+    );
+    expect(reverted?.doc.textContent).toBe("Begin end.");
+    const afterRevert = reverted
+      ? createReferenceComparison(fixed, "new", proposed)(reverted.doc).filter(
+          (change) => !kept2.has(change.item.changeId),
+        )
+      : undefined;
+    expect(afterRevert).toEqual([]);
+  });
 });

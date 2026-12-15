@@ -687,7 +687,7 @@ type SubtreeCache = WeakMap<
   WeakMap<JSONContent, RenderedSourceDifference[]>
 >;
 
-type AlignmentPart = ReturnType<typeof alignment>[number];
+type AlignmentPart = Omit<ReturnType<typeof alignment>[number], "value">;
 type SeparatedAlignmentPart = AlignmentPart & { separate?: boolean };
 
 function threeWayInlineAlignment(
@@ -779,37 +779,64 @@ function threeWayInlineAlignment(
   }
   const isWhitespaceToken = (node: JSONContent) =>
     node.type === "text" && !(node.text ?? "").trim();
-  const foInsertedOrig = new Array<boolean>(origTokens.length).fill(false);
-  for (const span of fo) {
-    if (span.changed && span.fStart === span.fEnd) {
-      for (let idx = span.oStart; idx < span.oEnd; idx++)
-        foInsertedOrig[idx] = true;
-    }
-  }
-  const touchesChangedFo = (oStart: number, oEnd: number) =>
-    fo.some(
-      (span) => span.changed && span.oEnd >= oStart && span.oStart <= oEnd,
-    );
-  // Myers can match a whitespace token inside an added original span or an
-  // untouched region between two edits. Coalesce such islands without
-  // bridging across an active fixed->original boundary.
-  const oe: OrigEditSpan[] = [];
+  const sameFoSpan = (oStart: number, oEnd: number) =>
+    fo.some((span) => span.oStart <= oStart && oEnd <= span.oEnd);
+  const isWhitespaceSpan = (span: OrigEditSpan) =>
+    span.oStart < span.oEnd &&
+    origTokens
+      .slice(span.oStart, span.oEnd)
+      .every((token) => isWhitespaceToken(token));
+  // Myers can align an unchanged whitespace token to an inserted copy on the
+  // left of an adjacent deletion (e.g., `-almost +**have** =' ' -have -' '`).
+  // Slide that whitespace to the end of the pure deletion before coalescing so
+  // the real equal space stays aligned with the unchanged passage.
+  const normalizedOe: OrigEditSpan[] = [];
   for (let idx = 0; idx < rawOe.length; idx++) {
     const span = rawOe[idx];
-    const previous = oe.at(-1);
+    const previous = normalizedOe.at(-1);
     const next = rawOe[idx + 1];
+    const w = span.oEnd - span.oStart;
     if (
       previous?.changed &&
       !span.changed &&
       next?.changed &&
-      span.oStart < span.oEnd &&
+      isWhitespaceSpan(span) &&
+      next.eStart === next.eEnd &&
+      next.oEnd - next.oStart >= w &&
       origTokens
         .slice(span.oStart, span.oEnd)
-        .every((token) => isWhitespaceToken(token)) &&
-      (origTokens
-        .slice(span.oStart, span.oEnd)
-        .every((_, offset) => foInsertedOrig[span.oStart + offset]) ||
-        !touchesChangedFo(span.oStart, span.oEnd))
+        .every(
+          (token, offset) =>
+            key(token) === key(origTokens[next.oEnd - w + offset]),
+        )
+    ) {
+      previous.oEnd = next.oEnd - w;
+      normalizedOe.push({
+        oStart: next.oEnd - w,
+        oEnd: next.oEnd,
+        eStart: span.eStart,
+        eEnd: span.eEnd,
+        changed: false,
+      });
+      idx++;
+      continue;
+    }
+    normalizedOe.push({ ...span });
+  }
+  // Myers can match a whitespace token between two edits on the same side of
+  // every fixed->original boundary (for example, bolding `'**have**'` beside
+  // `'almost'`). Never bridge across an external fixed->original boundary.
+  const oe: OrigEditSpan[] = [];
+  for (let idx = 0; idx < normalizedOe.length; idx++) {
+    const span = normalizedOe[idx];
+    const previous = oe.at(-1);
+    const next = normalizedOe[idx + 1];
+    if (
+      previous?.changed &&
+      !span.changed &&
+      next?.changed &&
+      isWhitespaceSpan(span) &&
+      sameFoSpan(previous.oStart, next.oEnd)
     ) {
       previous.oEnd = next.oEnd;
       previous.eEnd = next.eEnd;
