@@ -1,7 +1,8 @@
 import fs from "node:fs";
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import {
   createMarkdownProject,
+  logE2eEvent,
   removeMarkdownProject,
   richTextEditor,
   selectRichText,
@@ -10,6 +11,30 @@ import {
 } from "./helpers";
 
 const api = `http://127.0.0.1:${process.env.API_PORT ?? 4317}/api/comparisons`;
+
+// Both fixtures append to a single-line paragraph. Selecting the sentence first
+// can leave the editor with a replacement range while Chromium moves the caret.
+async function placeAppendCaret(page: Page, text: string) {
+  const editor = richTextEditor(page);
+  const paragraph = editor.getByText(text, { exact: true });
+  await paragraph.click();
+  await page.keyboard.press("End");
+  await expect(editor).toBeFocused();
+  await expect
+    .poll(() =>
+      paragraph.evaluate((node) => {
+        const selection = window.getSelection();
+        return Boolean(
+          selection?.isCollapsed &&
+            node.contains(selection.anchorNode) &&
+            selection.anchorOffset === node.textContent?.length,
+        );
+      }),
+    )
+    .toBe(true);
+  logE2eEvent("typing-dom-stability.append-caret", { collapsed: true });
+  return paragraph;
+}
 
 test("typing in an old-file proposal preserves untouched text and image elements @smoke", async ({
   page,
@@ -61,8 +86,7 @@ test("typing in an old-file proposal preserves untouched text and image elements
     await expect
       .poll(() => image.evaluate((node: HTMLImageElement) => node.naturalWidth))
       .toBe(1);
-    await selectRichText(page, "Edit this sentence.");
-    await page.keyboard.press("ArrowRight");
+    await placeAppendCaret(page, "Edit this sentence.");
     const untouched = await editor
       .getByText("Untouched reference paragraph.", { exact: true })
       .elementHandle();
@@ -192,22 +216,23 @@ test("an image failure keeps its loading space and typed text stable @smoke", as
       '[data-markdown-image-preview="true"]',
     );
     await expect(frame).toHaveAttribute("data-image-state", "loading");
-    await selectRichText(page, "Type beside the image.");
-    await page.keyboard.press("ArrowRight");
-    const paragraph = await richTextEditor(page)
-      .getByText("Type beside the image.", { exact: true })
-      .elementHandle();
+    const editor = richTextEditor(page);
+    const line = await placeAppendCaret(page, "Type beside the image.");
+    const paragraph = await line.elementHandle();
     if (!paragraph) throw new Error("Missing typing paragraph");
     const before = await paragraph.boundingBox();
     await page.keyboard.type(" Steady typing.");
+    const expected = "Type beside the image. Steady typing.";
+    await expect(editor).toContainText(expected);
+    await expect(frame).toHaveAttribute("data-image-state", "loading");
+    logE2eEvent("image-failure.typing-verified", { imageState: "loading" });
     releaseImage?.();
     await expect(frame).toHaveAttribute("data-image-state", "error");
     const after = await paragraph.boundingBox();
     expect(await paragraph.evaluate((node) => node.isConnected)).toBe(true);
     expect(after?.y).toBe(before?.y);
-    await expect(richTextEditor(page)).toContainText(
-      "Type beside the image. Steady typing.",
-    );
+    await expect(editor).toContainText(expected);
+    logE2eEvent("image-failure.typing-verified", { imageState: "error" });
   } finally {
     releaseImage?.();
     await page.unroute("**/api/files?**");

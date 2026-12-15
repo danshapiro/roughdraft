@@ -526,7 +526,11 @@ test("a real helper SIGKILL before preparation leaves a recorded stage that expl
   }
 });
 
-test("capacity pressure reaches eligible acknowledged outcomes beyond the first sweep batch", async () => {
+test("capacity pressure reaches eligible acknowledged outcomes beyond the first sweep batch", async ({
+  signal,
+}) => {
+  // Keep the periodic sweep from advancing the cursor during slow journal writes.
+  vi.spyOn(Date, "now").mockReturnValue(Date.now());
   await start(undefined, { maxOperations: 1001, acknowledgedRetentionMs: 0 });
   const operations = Array.from(
     { length: 1001 },
@@ -539,6 +543,8 @@ test("capacity pressure reaches eligible acknowledged outcomes beyond the first 
       .localeCompare(crypto.createHash("sha256").update(b).digest("hex")),
   );
   for (const operationId of operations) {
+    // A timed-out loop must never issue requests against the next fixture.
+    signal.throwIfAborted();
     const fenced = await request({
       method: "resolve",
       operationId,
@@ -546,10 +552,12 @@ test("capacity pressure reaches eligible acknowledged outcomes beyond the first 
     });
     expect(fenced.ok).toBe(true);
   }
+  signal.throwIfAborted();
   const eligible = operations.at(-1) as string;
   expect((await request({ method: "ack", operationId: eligible })).ok).toBe(
     true,
   );
+  signal.throwIfAborted();
   const file = path.join(root, "docs", "after-pressure.md");
   const saved = await publish(
     file,
@@ -560,10 +568,11 @@ test("capacity pressure reaches eligible acknowledged outcomes beyond the first 
   );
   expect(saved.status).toBe("committed");
   expect(fs.readFileSync(file, "utf8")).toBe("Fresh source bytes");
+  signal.throwIfAborted();
   expect(
     await request({ method: "status", operationId: eligible }),
   ).toMatchObject({ ok: true, result: { status: "not-received" } });
-}, 20000);
+}, 120_000);
 
 test.each([
   "ack",

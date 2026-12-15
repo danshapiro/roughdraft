@@ -6,7 +6,7 @@
   "scripts": {
     "build": "pnpm --filter @roughdraft/rfm build && tsc",
     "dev": "tsx watch src/dev.ts",
-    "test": "vitest run"
+    "test": "pnpm --filter @roughdraft/app... build && vitest run"
   },
   "dependencies": {
     "@roughdraft/rfm": "workspace:*",

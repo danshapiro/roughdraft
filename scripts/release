@@ -1,0 +1,48 @@
+#!/usr/bin/env -S python3 -B
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "rollout"))
+from coordinator import SCOPES, Incomplete, event, release, require
+from hosts import APP, git, inventory
+
+args = argparse.ArgumentParser(
+    description="Release a tested fork commit to all Roughdraft installations"
+)
+args.add_argument("--only", choices=SCOPES)
+args.add_argument("--dry-run", action="store_true")
+args.add_argument("--approved-outage", action="store_true")
+args.add_argument("--revision", help="full commit on origin/main (default HEAD)")
+options = args.parse_args()
+scope = (options.only,) if options.only else SCOPES
+try:
+    os.umask(0o077)
+    os.environ.pop("PYTHONOPTIMIZE", None)
+    pin = git(APP, "rev-parse", "HEAD")
+    require(
+        not options.revision or options.revision == pin,
+        "check out the requested revision first",
+    )
+    event("start", revision=pin, scope=scope, dryRun=options.dry_run)
+    if options.dry_run:
+
+        class Inspect:
+            inventory = staticmethod(inventory)
+
+        release(Inspect(), pin, scope, dry=True)
+        event("plan_only", verified=False)
+    else:
+        from operations import activate
+
+        activate(pin, scope, options.approved_outage, bool(options.revision))
+        event(
+            "scope_verified" if options.only else "complete", revision=pin, scope=scope
+        )
+except (Exception, KeyboardInterrupt) as error:
+    event(
+        "incomplete",
+        reason=str(error) if isinstance(error, Incomplete) else type(error).__name__,
+    )
+    sys.exit(1)
