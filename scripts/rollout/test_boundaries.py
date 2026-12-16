@@ -12,6 +12,7 @@ from threading import Thread
 from unittest.mock import patch
 
 from coordinator import Incomplete
+from fleet import inspect_container
 from glowfer import ship
 from hosts import APP, run
 from images import wait_for_yente
@@ -314,3 +315,50 @@ echo '[{"Image":"old","Config":{"Image":"tag"}}]'
             with self.assertRaisesRegex(Incomplete, "approval"):
                 Operations("a" * 40, False, None).prepare(["garage", "yente"])
             owner.assert_not_called()
+
+    def test_fleet_probe_waits_for_starting_healthcheck_to_settle(self):
+        def make_state(running, status):
+            return json.dumps([{"State": {"Running": running, "Health": {"Status": status}}}])
+
+        def run_probe(responses, timeout=45.0, poll=2.0):
+            calls = []
+            sleeps = []
+            now = [100.0]
+
+            def docker(*args):
+                calls.append(args)
+                index = min(len(calls) - 1, len(responses) - 1)
+                return make_state(*responses[index])
+
+            def fake_sleep(seconds):
+                sleeps.append(seconds)
+                now[0] += seconds
+
+            result = inspect_container(
+                docker,
+                "glowfer-roughdraft",
+                timeout=timeout,
+                poll=poll,
+                sleep=fake_sleep,
+                clock=lambda: now[0],
+            )
+            return result["State"]["Health"]["Status"], calls, sleeps
+
+        status, calls, sleeps = run_probe(
+            [(True, "starting"), (True, "starting"), (True, "healthy")]
+        )
+        self.assertEqual(status, "healthy")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [2.0, 2.0])
+
+        status, calls, sleeps = run_probe([(True, "starting")], timeout=5.0, poll=2.0)
+        self.assertEqual(status, "starting")
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(sleeps, [2.0, 2.0, 1.0])
+
+        for running, terminal in [(True, "unhealthy"), (False, "starting")]:
+            with self.subTest(running=running, status=terminal):
+                status, calls, sleeps = run_probe([(running, terminal)])
+                self.assertEqual(status, terminal)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(sleeps, [])
