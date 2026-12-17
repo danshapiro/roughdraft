@@ -10,6 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { createApp } from "../../packages/server/dist/index.js";
 
@@ -22,10 +23,24 @@ const { app, dispose } = createApp({
   comparisonsDir: join(homeDir, "comparisons"),
   processStateDir: join(homeDir, "state"),
 });
-const server = app.listen(0, "127.0.0.1");
+let base = "";
+let enforceBrowserOrigin = false;
+const server = createServer((req, res) => {
+  if (
+    enforceBrowserOrigin &&
+    !["GET", "HEAD", "OPTIONS"].includes(req.method ?? "GET") &&
+    req.headers.origin !== base
+  ) {
+    res.writeHead(403, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "origin_rejected" }));
+    return;
+  }
+  app(req, res);
+});
+server.listen(0, "127.0.0.1");
 try {
   await once(server, "listening");
-  const base = `http://127.0.0.1:${server.address().port}`;
+  base = `http://127.0.0.1:${server.address().port}`;
   const beforePath = join(homeDir, "Before.md"),
     targetPath = join(homeDir, "Draft.md");
   writeFileSync(beforePath, "# Release proof\n\nStart end.\n");
@@ -43,6 +58,7 @@ try {
     }),
   });
   assert.equal(response.status, 201);
+  enforceBrowserOrigin = true;
   const url = `${base}/?comparison=${(await response.json()).id}`;
   const dir = "packages/app/dist/assets";
   const assets = Object.fromEntries(

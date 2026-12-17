@@ -65,24 +65,44 @@ export default async function verifyComparison({ page, current, expect }) {
   const beforeLive = await current();
   const base = await page.evaluate(() => document.baseURI);
   const draftUrl = new URL(`api/comparisons/${beforeLive.id}/draft`, base).href;
+  const postDraft = async (payload) => {
+    const result = await page.evaluate(
+      async ({ url, body }) => {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return {
+          ok: response.ok,
+          status: response.status,
+          body: await response.text(),
+        };
+      },
+      { url: draftUrl, body: payload },
+    );
+    return {
+      ok: result.ok,
+      status: result.status,
+      json: () => JSON.parse(result.body),
+    };
+  };
   const liveMarkdown = (beforeLive.draft?.markdown ?? "").replace(
     "Start finish.",
     "Start live finish.",
   );
-  const updated = await page.request.post(draftUrl, {
-    data: {
-      revision: beforeLive.revision,
-      markdown: liveMarkdown,
-      cleanMarkdown: liveMarkdown,
-      decisions: beforeLive.draft?.decisions ?? {},
-      reviewComments: beforeLive.reviewComments ?? [],
-    },
+  const updated = await postDraft({
+    revision: beforeLive.revision,
+    markdown: liveMarkdown,
+    cleanMarkdown: liveMarkdown,
+    decisions: beforeLive.draft?.decisions ?? {},
+    reviewComments: beforeLive.reviewComments ?? [],
   });
-  if (!updated.ok()) {
-    throw new Error(`Live draft update failed: ${updated.status()}`);
+  if (!updated.ok) {
+    throw new Error(`Live draft update failed: ${updated.status}`);
   }
   await expect(editor).toContainText("Start live finish.", { timeout: 20000 });
-  const afterLive = await updated.json();
+  const afterLive = updated.json();
   if (!(afterLive.revision > beforeLive.revision)) {
     throw new Error("Expected live draft update to advance revision");
   }
@@ -90,19 +110,17 @@ export default async function verifyComparison({ page, current, expect }) {
     "Start live finish.",
     "Start finish.",
   );
-  const restored = await page.request.post(draftUrl, {
-    data: {
-      revision: afterLive.revision,
-      markdown: restoredMarkdown,
-      cleanMarkdown: restoredMarkdown,
-      decisions: afterLive.draft?.decisions ?? {},
-      reviewComments: afterLive.reviewComments ?? [],
-    },
+  const restored = await postDraft({
+    revision: afterLive.revision,
+    markdown: restoredMarkdown,
+    cleanMarkdown: restoredMarkdown,
+    decisions: afterLive.draft?.decisions ?? beforeLive.draft?.decisions ?? {},
+    reviewComments: afterLive.reviewComments ?? beforeLive.reviewComments ?? [],
   });
-  if (!restored.ok()) {
-    throw new Error(`Live draft restore failed: ${restored.status()}`);
+  if (!restored.ok) {
+    throw new Error(`Live draft restore failed: ${restored.status}`);
   }
-  const restoredBody = await restored.json();
+  const restoredBody = restored.json();
   await expect(editor).toContainText("Start finish.", { timeout: 20000 });
   await expect(editor).not.toContainText("Start live finish.", {
     timeout: 20000,
