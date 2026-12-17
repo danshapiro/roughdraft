@@ -95,3 +95,34 @@ test("disk-only preparation derives code-comment metadata from its immutable sou
   expect(candidate).toEqual(before);
   expect(state.doc.textContent).toBe("");
 });
+
+test("detached preparation preserves cleanBaseline block-separator spelling during simultaneous merges", () => {
+  const localMarkdown =
+    "# Heading\n![Diagram](diagram.png)\n\nFirst edited paragraph.\n\nSecond paragraph.\n";
+  const localClean =
+    "# Heading\n\n![Diagram](diagram.png)\n\nFirst edited paragraph.\n\nSecond paragraph.\n";
+  const mergedMarkdown =
+    "# Heading\n![Diagram](diagram.png)\n\nFirst edited paragraph.\n\nSecond paragraph updated by agent.\n";
+  const parsed = criticMarkdownToEditorState(
+    localMarkdown,
+    editableMarkdownOptions,
+  );
+  const state = EditorState.create({ doc: schema.nodeFromJSON(parsed.doc) });
+
+  const prepared = prepareRevisionDraft(
+    {
+      markdown: mergedMarkdown,
+      decisions: {},
+      reviewComments: [],
+    },
+    state,
+    {
+      beforeReflection: true,
+      cleanBaseline: { markdown: localMarkdown, cleanMarkdown: localClean },
+    },
+  );
+
+  expect(prepared?.cleanMarkdown).toBe(
+    "# Heading\n\n![Diagram](diagram.png)\n\nFirst edited paragraph.\n\nSecond paragraph updated by agent.\n",
+  );
+});

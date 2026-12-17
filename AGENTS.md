@@ -37,7 +37,7 @@ actual user route. Check any installation Dan reported directly. Report the
 result for each target and identify any unverified or blocked rollout as
 incomplete. A source merge alone updates none of the running editors.
 
-Agent technical reference: [Original-file source service](docs/source-file-service.md)
+Agent technical references: [Original-file source service](docs/source-file-service.md) and [Realtime agent co-editing](docs/realtime-agent-coediting.md).
 
 ## Testing Principles
 

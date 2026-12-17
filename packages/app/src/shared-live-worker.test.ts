@@ -269,4 +269,37 @@ describe("shared live worker", () => {
     await vi.advanceTimersByTimeAsync(50);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("preserves a hidden background tab without periodic heartbeats when it answers worker pings and delivers subsequent SSE notices", async () => {
+    const { sources, connect } = setup();
+    const port = connect(["one"]);
+    const closeSpy = vi.spyOn(port, "close");
+    const postMessage = port.postMessage.bind(port);
+    port.postMessage = (value: Record<string, unknown>) => {
+      postMessage(value);
+      if (value.type === "ping") {
+        queueMicrotask(() => {
+          if (!port.closed) port.receive({ type: "heartbeat" });
+        });
+      }
+    };
+    port.receive({ type: "visibility", hidden: true });
+
+    await vi.advanceTimersByTimeAsync(25_000);
+
+    expect(port.closed).toBe(false);
+    expect(closeSpy).not.toHaveBeenCalled();
+    const active = sources.find((source) => !source.closed);
+    expect(active).toBeDefined();
+    active?.event({ reviewId: "one", revision: 2 }, "change", "1");
+    expect(port.messages.at(-1)).toMatchObject({
+      type: "notice",
+      reason: "changed",
+      hint: { reviewId: "one", revision: 2 },
+    });
+
+    port.receive({ type: "unsubscribe" });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
