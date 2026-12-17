@@ -61,5 +61,47 @@ export default async function verifyComparison({ page, current, expect }) {
   await expect(editor).toContainText("Start finish.");
   await expect(editor).not.toContainText("AX");
   await expect(page.getByTestId("revision-pending")).toBeEmpty();
+
+  const beforeLive = await current();
+  const base = await page.evaluate(() => document.baseURI);
+  const draftUrl = new URL(`api/comparisons/${beforeLive.id}/draft`, base).href;
+  const liveMarkdown = (beforeLive.draft?.markdown ?? "").replace(
+    "Start finish.",
+    "Start live finish.",
+  );
+  const updated = await page.request.post(draftUrl, {
+    data: {
+      revision: beforeLive.revision,
+      markdown: liveMarkdown,
+      cleanMarkdown: liveMarkdown,
+      decisions: beforeLive.draft?.decisions ?? {},
+      reviewComments: beforeLive.reviewComments ?? [],
+    },
+  });
+  if (!updated.ok()) {
+    throw new Error(`Live draft update failed: ${updated.status()}`);
+  }
+  await expect(editor).toContainText("Start live finish.", { timeout: 20000 });
+  const afterLive = await updated.json();
+  const restoredMarkdown = liveMarkdown.replace(
+    "Start live finish.",
+    "Start finish.",
+  );
+  const restored = await page.request.post(draftUrl, {
+    data: {
+      revision: afterLive.revision,
+      markdown: restoredMarkdown,
+      cleanMarkdown: restoredMarkdown,
+      decisions: afterLive.draft?.decisions ?? {},
+      reviewComments: afterLive.reviewComments ?? [],
+    },
+  });
+  if (!restored.ok()) {
+    throw new Error(`Live draft restore failed: ${restored.status()}`);
+  }
+  await expect(editor).toContainText("Start finish.", { timeout: 20000 });
+  await expect(editor).not.toContainText("Start live finish.", {
+    timeout: 20000,
+  });
   return true;
 }
