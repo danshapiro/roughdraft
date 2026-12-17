@@ -83,6 +83,9 @@ export default async function verifyComparison({ page, current, expect }) {
   }
   await expect(editor).toContainText("Start live finish.", { timeout: 20000 });
   const afterLive = await updated.json();
+  if (!(afterLive.revision > beforeLive.revision)) {
+    throw new Error("Expected live draft update to advance revision");
+  }
   const restoredMarkdown = liveMarkdown.replace(
     "Start live finish.",
     "Start finish.",
@@ -99,9 +102,13 @@ export default async function verifyComparison({ page, current, expect }) {
   if (!restored.ok()) {
     throw new Error(`Live draft restore failed: ${restored.status()}`);
   }
+  const restoredBody = await restored.json();
   await expect(editor).toContainText("Start finish.", { timeout: 20000 });
   await expect(editor).not.toContainText("Start live finish.", {
     timeout: 20000,
   });
+  if ((await current()).revision !== restoredBody.revision) {
+    throw new Error("Expected current review revision to match restored draft");
+  }
   return true;
 }

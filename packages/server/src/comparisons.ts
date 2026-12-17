@@ -4258,6 +4258,8 @@ export class ComparisonStore {
       review.liveSourceVersion = disk.version;
       this.ownDisk.set(disk.path, { observedAt: Date.now(), disk });
       this.save(review);
+      this.watchers.invalidate(this.filename(review.id));
+      this.watchers.invalidate(disk.path);
       return false;
     }
 
@@ -4315,6 +4317,8 @@ export class ComparisonStore {
     review.revision++;
     this.ownDisk.set(disk.path, { observedAt: Date.now(), disk });
     this.save(review);
+    this.watchers.invalidate(this.filename(review.id));
+    this.watchers.invalidate(disk.path);
     this.bases.remember(review.id, review.revision, this.syncDraft(review));
     log("disk-adopted", {
       id: review.id,
@@ -4690,6 +4694,7 @@ export class ComparisonStore {
       if (changed || bindingChanged) {
         if (changed && current.revision === revision) current.revision++;
         this.save(current);
+        this.watchers.invalidate(this.filename(current.id));
         log("document-reconfigured", {
           id: current.id,
           autosave: current.autosave,

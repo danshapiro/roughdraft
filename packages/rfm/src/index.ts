@@ -1217,10 +1217,12 @@ export function serializeRoughdraftEndmatter(
   body: string,
   comments: ReadonlyMap<string, RoughdraftEndmatterRecord>,
   suggestions: ReadonlyMap<string, RoughdraftEndmatterRecord>,
+  preferCrlf?: boolean,
 ): string {
   if (!comments.size && !suggestions.size) return body;
   const newline =
-    body.includes("\r\n") && !body.replaceAll("\r\n", "").includes("\n")
+    (preferCrlf ??
+    (body.includes("\r\n") && !body.replaceAll("\r\n", "").includes("\n")))
       ? "\r\n"
       : "\n";
   const data: Record<string, unknown> = {};

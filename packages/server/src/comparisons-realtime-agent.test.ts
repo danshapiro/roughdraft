@@ -10,6 +10,7 @@ import {
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DocumentWatcherRegistry } from "./document-watchers.js";
 import { createApp } from "./index.js";
 
 describe("headless disk adoption for realtime agent edits", () => {
@@ -483,5 +484,87 @@ describe("headless disk adoption for realtime agent edits", () => {
     expect(
       JSON.parse(fs.readFileSync(recordPath, "utf8")).pendingPublication,
     ).toBeDefined();
+  });
+
+  it("invalidates DocumentWatcherRegistry and emits SSE change immediately on GET when disk dir is unobservable", async () => {
+    const watcher = new DocumentWatcherRegistry({
+      unobservablePaths: [root],
+      degradedConsistencyMs: 10_000,
+      consistencyMs: 10_000,
+    });
+    host?.dispose();
+    host = createApp({
+      homeDir: root,
+      assetRoot: root,
+      comparisonsDir: path.join(root, "comparisons"),
+      staticDirPath: root,
+      watchers: watcher,
+    });
+
+    const stream = new AbortController();
+    try {
+      const origin = await listenServer(host.app);
+      const opened = await request(origin)
+        .post("/api/comparisons/document")
+        .send({ targetPath: target, autosave: target });
+      expect(opened.status).toBe(201);
+      const { id, revision } = opened.body as { id: string; revision: number };
+
+      const response = await fetch(
+        `${origin}/api/comparisons/events?ids=${id}&protocol=1`,
+        { signal: stream.signal },
+      );
+      expect(response.status).toBe(200);
+      if (!response.body) throw new Error("Expected SSE stream body");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const nextHint = async (timeoutMs: number) => {
+        const timer = setTimeout(() => stream.abort(), timeoutMs);
+        try {
+          for (;;) {
+            while (buffer.includes("\n\n")) {
+              const boundary = buffer.indexOf("\n\n");
+              const frame = buffer.slice(0, boundary);
+              buffer = buffer.slice(boundary + 2);
+              if (!frame.includes("event: change")) continue;
+              const line = frame
+                .split("\n")
+                .find((entry) => entry.startsWith("data: "));
+              if (line) return JSON.parse(line.slice(6));
+            }
+            const chunk = await reader.read();
+            if (chunk.done) throw new Error("SSE stream closed");
+            buffer += decoder.decode(chunk.value, { stream: true });
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      expect((await nextHint(2000)).reason).toBe("initial");
+
+      const updatedDisk = initialDisk.replace(
+        "Second paragraph to edit cleanly.",
+        "Second paragraph updated on unobservable disk.",
+      );
+      fs.writeFileSync(target, updatedDisk);
+      const stats = fs.statSync(target);
+      fs.utimesSync(
+        target,
+        new Date(stats.atimeMs + 2000),
+        new Date(stats.mtimeMs + 2000),
+      );
+
+      const getRes = await request(origin).get(`/api/comparisons/${id}`);
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.revision).toBe(revision + 1);
+
+      const hint = await nextHint(500);
+      expect(hint.revision).toBe(revision + 1);
+    } finally {
+      stream.abort();
+      watcher.close();
+    }
   });
 });

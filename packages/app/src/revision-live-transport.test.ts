@@ -544,4 +544,44 @@ describe("review change transport", () => {
     stop();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("resets worker hidden visibility to false when returning to foreground in fallback mode", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(JSON.stringify(state()))),
+    );
+    const stop = subscribe("review-1");
+    const worker = FakeWorker.instances[0];
+    worker.port.receive({
+      type: "fallback",
+      reason: "stream-unavailable",
+      recoverable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(worker.port.messages).toContainEqual({
+      type: "visibility",
+      hidden: true,
+    });
+
+    worker.port.messages.length = 0;
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    expect(worker.port.messages).toEqual([
+      { type: "visibility", hidden: false },
+      { type: "reconnect" },
+    ]);
+    await vi.advanceTimersByTimeAsync(0);
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

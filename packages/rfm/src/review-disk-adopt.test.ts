@@ -231,4 +231,124 @@ describe("headless RFM disk adoption", () => {
       "s2",
     ]);
   });
+
+  it("preserves reply threading when detaching a displaced inline comment thread on both review and disk-origin edits", () => {
+    const baseDisk = "Start target text end.\n\nSecond paragraph.\n";
+    const annotated =
+      'Start {==target text==}{>>Root note<<}{id="c1" by="user" at="2026-04-23T18:00:00.000Z"}{>>Reply note<<}{id="c2" by="AI" at="2026-04-23T18:05:00.000Z" re="c1"} end.\n\nSecond paragraph.\n';
+    const nextDisk = "Start completely rewritten end.\n\nSecond paragraph.\n";
+
+    // Case A: annotation exists on review only.
+    const reviewOnly = draft(annotated, {
+      cleanMarkdown: baseDisk,
+      reviewComments: [
+        commentRecord("c1", "Root note", {
+          authorType: "user",
+          authorId: "user",
+          createdAt: "2026-04-23T18:00:00.000Z",
+        }),
+        commentRecord("c2", "Reply note", {
+          changeId: "c1",
+          parentCommentId: "c1",
+          authorType: "ai",
+          createdAt: "2026-04-23T18:05:00.000Z",
+        }),
+      ],
+    });
+    const reviewOnlyResult = adoptReviewDisk(reviewOnly, nextDisk, {
+      path: "/workspace/doc.md",
+      markdown: baseDisk,
+    });
+    expect(reviewOnlyResult.status).toBe("merged");
+    expect(reviewOnlyResult.draft.reviewComments).toEqual([
+      expect.objectContaining({
+        id: "c1",
+        scope: "document",
+        changeId: "document",
+        originalQuote: "target text",
+        detachedReason: "The file changed on disk across this comment.",
+      }),
+      expect.objectContaining({
+        id: "c2",
+        changeId: "c1",
+        parentCommentId: "c1",
+        content: "Reply note",
+      }),
+    ]);
+    const reviewOnlyReply = reviewOnlyResult.draft.reviewComments.find(
+      (c) => c.id === "c2",
+    );
+    expect(reviewOnlyReply?.detachedReason).toBeUndefined();
+    expect(reviewOnlyReply?.scope).toBeUndefined();
+    expect(reviewOnlyResult.draft.markdown).toMatch(/re:\s*c1/);
+
+    // Case B: annotation originated on diskBase and disk removes/rewrites the anchored text.
+    const syncedReview = draft(annotated, {
+      cleanMarkdown: baseDisk,
+      reviewComments: [
+        commentRecord("c1", "Root note", {
+          authorType: "user",
+          authorId: "user",
+          createdAt: "2026-04-23T18:00:00.000Z",
+        }),
+        commentRecord("c2", "Reply note", {
+          changeId: "c1",
+          parentCommentId: "c1",
+          authorType: "ai",
+          createdAt: "2026-04-23T18:05:00.000Z",
+        }),
+      ],
+    });
+    const diskOriginResult = adoptReviewDisk(syncedReview, nextDisk, {
+      path: "/workspace/doc.md",
+      markdown: annotated,
+    });
+    expect(diskOriginResult.status).toBe("merged");
+    expect(diskOriginResult.draft.reviewComments).toEqual([
+      expect.objectContaining({
+        id: "c1",
+        scope: "document",
+        changeId: "document",
+        originalQuote: "target text",
+        detachedReason: "The file changed on disk across this comment.",
+      }),
+      expect.objectContaining({
+        id: "c2",
+        changeId: "c1",
+        parentCommentId: "c1",
+        content: "Reply note",
+      }),
+    ]);
+    const diskOriginReply = diskOriginResult.draft.reviewComments.find(
+      (c) => c.id === "c2",
+    );
+    expect(diskOriginReply?.detachedReason).toBeUndefined();
+    expect(diskOriginReply?.scope).toBeUndefined();
+    expect(diskOriginResult.draft.markdown).toMatch(/re:\s*c1/);
+  });
+
+  it("preserves single-line CRLF endmatter line endings when detaching a displaced comment", () => {
+    const baseDisk = "Single line original";
+    const review = draft(
+      'Single line {==original==}{>>Note<<}{id="c1" by="user" at="2026-04-23T18:00:00.000Z"}\r\n',
+      {
+        cleanMarkdown: "Single line original\r\n",
+        reviewComments: [
+          commentRecord("c1", "Note", {
+            authorType: "user",
+            authorId: "user",
+            createdAt: "2026-04-23T18:00:00.000Z",
+          }),
+        ],
+      },
+    );
+    const nextDisk = "Single line updated\r\n";
+    const result = adoptReviewDisk(review, nextDisk, {
+      path: "/workspace/doc.md",
+      markdown: `${baseDisk}\r\n`,
+    });
+    expect(result.status).toBe("merged");
+    expect(result.draft.markdown).toContain("\r\n---\r\n");
+    expect(result.draft.markdown.replaceAll("\r\n", "")).not.toContain("\n");
+  });
 });

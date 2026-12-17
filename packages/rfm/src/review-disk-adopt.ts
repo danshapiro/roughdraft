@@ -67,6 +67,12 @@ function endmatterAuthor(
   return comment.authorType === "ai" ? "AI" : comment.authorId || "user";
 }
 
+function isPureCrlf(markdown: string): boolean {
+  return (
+    markdown.includes("\r\n") && !markdown.replaceAll("\r\n", "").includes("\n")
+  );
+}
+
 function diskDraftFromMarkdown(markdown: string): SyncDraft | null {
   const projection = inspectRoughdraftProjection(markdown);
   if (!projection) return null;
@@ -467,6 +473,7 @@ function mapCleanIntoDraft(
     }
   }
 
+  const preferCrlf = isPureCrlf(projection.markdown);
   for (const id of affectedComments) {
     const existing = commentMap.get(id);
     const annotation = commentAnnotations.get(id);
@@ -475,6 +482,37 @@ function mapCleanIntoDraft(
       existing?.createdAt ??
       annotation?.createdAt ??
       "1970-01-01T00:00:00.000Z";
+    const parentId = existing?.parentCommentId ?? annotation?.parentId ?? null;
+    if (parentId) {
+      const reply: SyncComment = {
+        ...(existing ?? {
+          id,
+          createdAt,
+          ...authorFields(annotation?.author),
+        }),
+        id,
+        content,
+        createdAt,
+        changeId: parentId,
+        parentCommentId: parentId,
+      };
+      delete reply.scope;
+      delete reply.originalQuote;
+      delete reply.detachedReason;
+      commentMap.set(id, reply);
+
+      const priorEndmatter = endmatterComments.get(id);
+      endmatterComments.set(id, {
+        ...(priorEndmatter ?? {}),
+        by: priorEndmatter?.by ?? endmatterAuthor(reply),
+        at: priorEndmatter?.at ?? createdAt,
+        body: content,
+        re: parentId,
+      });
+      endmatterChanged = true;
+      continue;
+    }
+
     const comment: SyncComment = existing
       ? {
           ...existing,
@@ -512,6 +550,7 @@ function mapCleanIntoDraft(
         nextBody,
         endmatterComments,
         endmatterSuggestions,
+        preferCrlf,
       )
     : projection.endmatter.raw !== null
       ? `${nextBody}${projection.markdown.slice(projection.bodyEnd)}`
@@ -679,15 +718,58 @@ export function adoptReviewDisk(
   const diskCommentIds = new Set(
     mappedDisk.reviewComments.map((comment) => comment.id),
   );
-  mappedDisk.reviewComments.push(
-    ...mappedBefore.reviewComments.filter(
-      (comment) =>
-        comment.detachedReason &&
-        !before.reviewComments.find((old) => old.id === comment.id)
-          ?.detachedReason &&
-        !diskCommentIds.has(comment.id),
-    ),
+  const newlyDetachedRoots = mappedBefore.reviewComments.filter(
+    (comment) =>
+      comment.detachedReason &&
+      !before.reviewComments.find((old) => old.id === comment.id)
+        ?.detachedReason &&
+      !diskCommentIds.has(comment.id),
   );
+  const detachedThreadIds = new Set(
+    newlyDetachedRoots.map((comment) => comment.id),
+  );
+  const detachedReplies: SyncComment[] = [];
+  let addedReply = true;
+  while (addedReply) {
+    addedReply = false;
+    for (const comment of mappedBefore.reviewComments) {
+      if (
+        comment.parentCommentId &&
+        detachedThreadIds.has(comment.parentCommentId) &&
+        !detachedThreadIds.has(comment.id) &&
+        !diskCommentIds.has(comment.id)
+      ) {
+        detachedThreadIds.add(comment.id);
+        detachedReplies.push(comment);
+        addedReply = true;
+      }
+    }
+  }
+  const preservedDetached = [...newlyDetachedRoots, ...detachedReplies];
+  mappedDisk.reviewComments.push(...preservedDetached);
+  if (preservedDetached.length) {
+    const beforeProj = inspectRoughdraftProjection(mappedBefore.markdown);
+    const diskProj = inspectRoughdraftProjection(mappedDisk.markdown);
+    if (beforeProj && diskProj) {
+      const mergedEndmatterComments = new Map(diskProj.endmatter.comments);
+      let copied = false;
+      for (const comment of preservedDetached) {
+        if (mergedEndmatterComments.has(comment.id)) continue;
+        const entry = beforeProj.endmatter.comments.get(comment.id);
+        if (!entry) continue;
+        mergedEndmatterComments.set(comment.id, { ...entry });
+        copied = true;
+      }
+      if (copied) {
+        mappedDisk.markdown = serializeRoughdraftEndmatter(
+          mappedDisk.markdown.slice(0, diskProj.bodyEnd),
+          mergedEndmatterComments,
+          diskProj.endmatter.suggestions,
+          isPureCrlf(mappedDisk.markdown),
+        );
+      }
+    }
+  }
   const previousOutdated = new Set(
     (before.outdatedSuggestions ?? []).map((item) => item.id),
   );

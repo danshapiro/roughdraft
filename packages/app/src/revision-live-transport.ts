@@ -549,6 +549,7 @@ class ReviewLiveHub {
         this.sendSubscriptions();
       } else {
         try {
+          this.worker.port.postMessage({ type: "visibility", hidden: false });
           this.worker.port.postMessage({ type: "reconnect" });
         } catch {
           this.startPollingFallback("worker-reconnect-failed");
