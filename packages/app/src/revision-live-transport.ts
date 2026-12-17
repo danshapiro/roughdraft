@@ -228,7 +228,14 @@ class ReviewLiveHub {
           this.lastPong = Date.now();
           if (message.streaming) this.resumeStreaming();
         } else if (message.type === "pong") this.lastPong = Date.now();
-        else if (message.type === "fallback")
+        else if (message.type === "ping") {
+          this.lastPong = Date.now();
+          try {
+            worker.port.postMessage({ type: "heartbeat" });
+          } catch {
+            this.startPollingFallback("worker-heartbeat-failed");
+          }
+        } else if (message.type === "fallback")
           this.startPollingFallback(
             message.recoverable ? "stream-unavailable" : "worker-unavailable",
             message.recoverable === true,
@@ -287,6 +294,12 @@ class ReviewLiveHub {
         baseURL: this.baseURL.href,
         reviewIds: [...this.subscriptions.keys()],
       });
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState !== "visible"
+      ) {
+        this.worker.port.postMessage({ type: "visibility", hidden: true });
+      }
     } catch {
       this.startPollingFallback("worker-port-failed");
     }
@@ -522,6 +535,11 @@ class ReviewLiveHub {
       this.clearWorkerRetry();
       for (const subscription of this.subscriptions.values())
         this.stopPolling(subscription);
+      try {
+        this.worker?.port.postMessage({ type: "visibility", hidden: true });
+      } catch {
+        this.startPollingFallback("worker-port-failed");
+      }
       return;
     }
     if (this.fallback) {

@@ -4,6 +4,8 @@ export const LIVE_TRANSPORT_PROTOCOL = 2;
 const EVENT_STREAM_PROTOCOL = 1;
 const MAX_REVIEW_IDS = 64;
 const PORT_TTL_MS = 10_000;
+const HIDDEN_PORT_TTL_MS = 120_000;
+const PING_AFTER_MS = 6_000;
 interface WorkerScope {
   location: { origin: string };
   onconnect: ((event: MessageEvent) => void) | null;
@@ -12,6 +14,8 @@ interface WorkerScope {
 interface PortSubscription {
   ids: Set<string>;
   seenAt: number;
+  hidden: boolean;
+  pingedAt: number;
 }
 interface WorkerMessage {
   type?: string;
@@ -19,6 +23,7 @@ interface WorkerMessage {
   namespace?: string;
   baseURL?: string;
   reviewIds?: unknown;
+  hidden?: boolean;
 }
 
 export function installSharedLiveWorker(
@@ -186,12 +191,21 @@ export function installSharedLiveWorker(
   const sweeper = setInterval(() => {
     const now = Date.now();
     let removed = false;
-    for (const [port, subscription] of ports)
-      if (now - subscription.seenAt > PORT_TTL_MS) {
+    for (const [port, subscription] of ports) {
+      const ttl = subscription.hidden ? HIDDEN_PORT_TTL_MS : PORT_TTL_MS;
+      const idle = now - subscription.seenAt;
+      if (idle > ttl) {
         ports.delete(port);
         port.close();
         removed = true;
+      } else if (
+        idle >= PING_AFTER_MS &&
+        now - subscription.pingedAt >= PING_AFTER_MS
+      ) {
+        subscription.pingedAt = now;
+        send(port, { type: "ping" });
       }
+    }
     if (removed || !ports.size) schedule();
   }, 2000);
   scope.onconnect = (event) => {
@@ -235,7 +249,13 @@ export function installSharedLiveWorker(
         }
         namespace = message.namespace ?? incomingBase.href;
         baseURL = incomingBase.href;
-        ports.set(port, { ids: new Set(ids), seenAt: Date.now() });
+        const previous = ports.get(port);
+        ports.set(port, {
+          ids: new Set(ids),
+          seenAt: Date.now(),
+          hidden: previous?.hidden ?? false,
+          pingedAt: 0,
+        });
         send(port, {
           type: "ready",
           protocol: LIVE_TRANSPORT_PROTOCOL,
@@ -243,10 +263,18 @@ export function installSharedLiveWorker(
           streaming,
         });
         schedule();
+      } else if (message.type === "visibility") {
+        const subscription = ports.get(port);
+        if (subscription) {
+          subscription.hidden = Boolean(message.hidden);
+          subscription.seenAt = Date.now();
+          subscription.pingedAt = 0;
+        }
       } else if (message.type === "heartbeat") {
         const subscription = ports.get(port);
         if (subscription) {
           subscription.seenAt = Date.now();
+          subscription.pingedAt = 0;
           send(port, { type: "pong" });
         }
       } else if (message.type === "reconnect" && ports.has(port)) {

@@ -56,7 +56,11 @@ export interface RevisionRemoteAdapter {
   /** Validate an immutable merged candidate without changing the live editor. */
   prepare?(
     draft: RevisionDraft,
-    options?: { beforeReflection?: boolean; useSourceComments?: boolean },
+    options?: {
+      beforeReflection?: boolean;
+      useSourceComments?: boolean;
+      cleanBaseline?: Pick<RevisionDraft, "markdown" | "cleanMarkdown">;
+    },
   ): RevisionDraft | null;
   canRestorePrivateComment?(id: string, draft: unknown): boolean;
   apply(
@@ -2505,7 +2509,7 @@ export class RevisionSessionController {
       ) {
         const projected = this.adapter?.prepare?.(
           merged.draft as RevisionDraft,
-          { beforeReflection: true },
+          { beforeReflection: true, cleanBaseline: localBase },
         );
         if (
           typeof projected?.cleanMarkdown === "string" &&
@@ -3072,7 +3076,9 @@ export class RevisionSessionController {
           }
           const projected =
             result.reservation && !Object.keys(merged.idRemap ?? {}).length
-              ? this.adapter?.prepare?.(merged.draft as RevisionDraft)
+              ? this.adapter?.prepare?.(merged.draft as RevisionDraft, {
+                  cleanBaseline: localBase,
+                })
               : null;
           const prepared =
             typeof projected?.cleanMarkdown === "string"

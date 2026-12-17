@@ -515,4 +515,33 @@ describe("review change transport", () => {
     stop();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("answers worker pings with heartbeats and reports hidden visibility without recreating the worker", () => {
+    const stop = subscribe("review-1");
+    const worker = FakeWorker.instances[0];
+    expect(worker.port.messages.some((m) => m.type === "visibility")).toBe(
+      false,
+    );
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(worker.port.messages).toContainEqual({
+      type: "visibility",
+      hidden: true,
+    });
+
+    worker.port.receive({ type: "ping" });
+    expect(worker.port.messages).toContainEqual({ type: "heartbeat" });
+    expect(FakeWorker.instances).toHaveLength(1);
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

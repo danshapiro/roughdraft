@@ -1,14 +1,25 @@
 import { EditorView as CodeMirrorView } from "@codemirror/view";
 import type { Editor } from "@tiptap/core";
 import type { EditorState } from "@tiptap/pm/state";
-import { cleanSourceFromNode } from "./revision-clean-cache";
+import { cleanRevisionNode, cleanSourceFromNode } from "./revision-clean-cache";
+import { createSourceSpellingPreserver } from "./revision-markdown";
+import { documentMetadata } from "./revision-metadata";
+import { projectAcceptedDocument } from "./revision-projection";
 import { parseRemoteRevision } from "./revision-remote-source";
+import { reviewState } from "./revision-review-state";
 import type { RevisionDraft } from "./revision-session";
+import { RevisionCanonicalSpellingProof } from "./revision-spelling-proof";
+
+export interface PrepareRevisionDraftOptions {
+  beforeReflection?: boolean;
+  useSourceComments?: boolean;
+  cleanBaseline?: Pick<RevisionDraft, "markdown" | "cleanMarkdown">;
+}
 
 export function prepareRevisionEditorDraft(
   draft: RevisionDraft,
   editor: Editor,
-  options?: { beforeReflection?: boolean; useSourceComments?: boolean },
+  options?: PrepareRevisionDraftOptions,
 ): RevisionDraft | null {
   if (options?.beforeReflection) {
     if (editor.isDestroyed || editor.view.composing) return null;
@@ -31,7 +42,7 @@ export function prepareRevisionEditorDraft(
 export function prepareRevisionDraft(
   draft: RevisionDraft,
   state: EditorState,
-  options?: { useSourceComments?: boolean },
+  options?: PrepareRevisionDraftOptions,
 ): RevisionDraft | null {
   try {
     const parsed = parseRemoteRevision(draft.markdown, state);
@@ -56,9 +67,56 @@ export function prepareRevisionDraft(
     const crlf =
       draft.markdown.includes("\r\n") &&
       !/[\r\n]/.test(draft.markdown.replaceAll("\r\n", ""));
+    let cleanMarkdown = crlf ? clean.replace(/\r?\n/g, "\r\n") : clean;
+
+    if (typeof options?.cleanBaseline?.cleanMarkdown === "string") {
+      const baselineProjectedDraft = prepareRevisionDraft(
+        {
+          markdown: options.cleanBaseline.markdown,
+          decisions: {},
+          reviewComments: draft.reviewComments,
+        },
+        state,
+        { useSourceComments: options.useSourceComments },
+      );
+      const baselineClean = options.cleanBaseline.cleanMarkdown;
+      const baselineProjected = baselineProjectedDraft?.cleanMarkdown;
+      if (baselineProjected && baselineProjected !== baselineClean) {
+        const preserved = createSourceSpellingPreserver(
+          baselineClean,
+          baselineProjected,
+        )(cleanMarkdown);
+        if (preserved !== null && preserved !== cleanMarkdown) {
+          const accepted = projectAcceptedDocument(doc).doc;
+          const canonical = cleanRevisionNode(
+            accepted.type.create(
+              {
+                ...reviewState(accepted),
+                sourceMetadata: {
+                  markdown: preserved,
+                  ...documentMetadata(preserved),
+                },
+              },
+              accepted.content,
+            ),
+          );
+          if (
+            new RevisionCanonicalSpellingProof().matches(
+              preserved,
+              canonical,
+              accepted,
+              state,
+            )
+          ) {
+            cleanMarkdown = preserved;
+          }
+        }
+      }
+    }
+
     return {
       ...draft,
-      cleanMarkdown: crlf ? clean.replace(/\r?\n/g, "\r\n") : clean,
+      cleanMarkdown,
     };
   } catch (error) {
     console.warn(
