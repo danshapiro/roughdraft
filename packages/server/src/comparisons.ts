@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  adoptReviewDisk,
   type CopyDestination,
   cleanRoughdraftMarkdown,
   contentSignature,
@@ -1284,6 +1285,31 @@ export class ComparisonStore {
     );
     return state;
   }
+  private fileLockKey(filename: string): string {
+    if (this.options.fileAccess?.manages(filename)) {
+      return `file:${this.options.fileAccess.key(filename)}`;
+    }
+    const requested = path.isAbsolute(filename)
+      ? filename
+      : path.resolve(
+          this.options.documentRoot ?? this.options.projectDir ?? process.cwd(),
+          filename,
+        );
+    let canonical = requested;
+    try {
+      canonical = fs.realpathSync(requested);
+    } catch {
+      try {
+        canonical = path.join(
+          fs.realpathSync(path.dirname(requested)),
+          path.basename(requested),
+        );
+      } catch {
+        /* Validation reports the unusable parent. */
+      }
+    }
+    return `file:${canonical}`;
+  }
   mutation<T>(
     id: string | null,
     body: Record<string, unknown>,
@@ -1306,6 +1332,23 @@ export class ComparisonStore {
     }
     const keys: string[] = [];
     if (id) keys.push(`review:${id}`);
+    if (
+      !id &&
+      typeof body.targetPath === "string" &&
+      body.targetPath !== "none"
+    ) {
+      const directOwner = this.indexOwner(this.documentIndex(body.targetPath));
+      if (directOwner) keys.push(`review:${directOwner}`);
+      try {
+        const resolved = this.inspectDestination(body.targetPath).path;
+        const resolvedOwner = this.indexOwner(this.documentIndex(resolved));
+        if (resolvedOwner && !keys.includes(`review:${resolvedOwner}`)) {
+          keys.push(`review:${resolvedOwner}`);
+        }
+      } catch {
+        /* Invalid targets still run normal validation inside openDocument. */
+      }
+    }
     if (typeof body.operationId === "string")
       keys.push(`operation:${body.operationId}`);
     const record = id ? this.readReview(id) : null;
@@ -1317,32 +1360,7 @@ export class ComparisonStore {
       (body.expectedDisk as { path?: string } | null)?.path,
     ]) {
       if (typeof filename !== "string" || filename === "none") continue;
-      if (this.options.fileAccess?.manages(filename)) {
-        keys.push(`file:${this.options.fileAccess.key(filename)}`);
-        continue;
-      }
-      const requested = path.isAbsolute(filename)
-        ? filename
-        : path.resolve(
-            this.options.documentRoot ??
-              this.options.projectDir ??
-              process.cwd(),
-            filename,
-          );
-      let canonical = requested;
-      try {
-        canonical = fs.realpathSync(requested);
-      } catch {
-        try {
-          canonical = path.join(
-            fs.realpathSync(path.dirname(requested)),
-            path.basename(requested),
-          );
-        } catch {
-          /* Validation reports the unusable parent. */
-        }
-      }
-      keys.push(`file:${canonical}`);
+      keys.push(this.fileLockKey(filename));
     }
     if (!id) keys.push(`create:${this.directory}`);
     return this.locks.run(keys, action);
@@ -4209,6 +4227,147 @@ export class ComparisonStore {
       if (oldest) this.ownRecords.delete(oldest);
     }
   }
+  private adoptDocumentDisk(
+    review: StoredComparison,
+    disk: SyncDisk,
+    trigger: "read" | "open",
+  ): boolean {
+    if (
+      review.mode !== "document" ||
+      review.editor !== "unified" ||
+      !review.destinationPath ||
+      review.autosave === "none" ||
+      review.pendingPublication ||
+      review.pendingSave ||
+      review.pendingApply ||
+      disk.availability !== "available" ||
+      typeof disk.text !== "string" ||
+      disk.path !== review.destinationPath ||
+      typeof review.savedText !== "string"
+    ) {
+      return false;
+    }
+    if (
+      disk.text === review.savedText &&
+      disk.version === review.destinationVersion
+    ) {
+      return false;
+    }
+    if (disk.text === review.savedText) {
+      review.destinationVersion = disk.version;
+      review.liveSourceVersion = disk.version;
+      this.ownDisk.set(disk.path, { observedAt: Date.now(), disk });
+      this.save(review);
+      return false;
+    }
+
+    const currentDraft = this.syncDraft(review);
+    const committedClean =
+      currentDraft.cleanMarkdown ??
+      cleanDraft(review.draft ?? { markdown: review.afterText, decisions: {} });
+    if (committedClean !== review.savedText) {
+      logServerEvent("comparisons", "disk.adopt.skipped", {
+        id: review.id,
+        trigger,
+        revision: review.revision,
+        reason: "unpersisted-review-prose",
+      });
+      return false;
+    }
+
+    const previousRevision = review.revision;
+    const isPlain =
+      !review.feedback &&
+      !review.reviewComments.length &&
+      !(review.outdatedSuggestions?.length ?? 0) &&
+      !(review.draft?.reviewed?.length ?? 0) &&
+      !Object.keys(review.draft?.decisions ?? {}).length &&
+      !containsReviewMarkup(currentDraft.markdown);
+
+    if (isPlain) {
+      this.bases.remember(review.id, previousRevision, currentDraft);
+      review.draft = {
+        ...(review.draft ?? { markdown: disk.text, decisions: {} }),
+        markdown: disk.text,
+        cleanMarkdown: disk.text,
+      };
+    } else {
+      const adopted = adoptReviewDisk(currentDraft, disk.text, {
+        path: review.destinationPath,
+        markdown: review.savedText,
+      });
+      logServerEvent("comparisons", "disk.adopt.evaluated", {
+        id: review.id,
+        trigger,
+        revision: previousRevision,
+        status: adopted.status,
+        reason: adopted.reason ?? null,
+      });
+      if (adopted.status !== "merged") return false;
+      this.bases.remember(review.id, previousRevision, currentDraft);
+      this.installDraft(review, adopted.draft);
+    }
+
+    review.savedPath = review.destinationPath;
+    review.savedText = disk.text;
+    review.destinationVersion = disk.version;
+    review.liveSourceVersion = disk.version;
+    review.revision++;
+    this.ownDisk.set(disk.path, { observedAt: Date.now(), disk });
+    this.save(review);
+    this.bases.remember(review.id, review.revision, this.syncDraft(review));
+    log("disk-adopted", {
+      id: review.id,
+      trigger,
+      revision: review.revision,
+    });
+    logServerEvent("comparisons", "disk.adopted", {
+      id: review.id,
+      trigger,
+      revision: review.revision,
+      comments: review.reviewComments.length,
+      outdatedSuggestions: review.outdatedSuggestions?.length ?? 0,
+    });
+    return true;
+  }
+  readCurrentReview(id: string): StoredComparison {
+    const review = this.readReview(id);
+    if (
+      review.mode !== "document" ||
+      review.editor !== "unified" ||
+      !review.destinationPath ||
+      review.autosave === "none" ||
+      review.pendingPublication ||
+      review.pendingSave ||
+      review.pendingApply ||
+      typeof review.savedText !== "string"
+    ) {
+      return review;
+    }
+    const disk = this.currentDisk(review, true);
+    if (
+      !disk ||
+      disk.availability !== "available" ||
+      typeof disk.text !== "string" ||
+      disk.path !== review.destinationPath ||
+      (disk.text === review.savedText &&
+        disk.version === review.destinationVersion)
+    ) {
+      return review;
+    }
+    const lockKeys = [`review:${id}`, this.fileLockKey(review.destinationPath)];
+    try {
+      return this.locks.run(lockKeys, () => {
+        const latest = this.readReview(id);
+        const freshDisk = this.currentDisk(latest, true);
+        if (freshDisk) this.adoptDocumentDisk(latest, freshDisk, "read");
+        return latest;
+      });
+    } catch (error) {
+      if (error instanceof ComparisonLockBusy) return this.readReview(id);
+      throw error;
+    }
+  }
   readReview(id: string): StoredComparison {
     const filename = this.filename(id);
     if (!fs.existsSync(filename))
@@ -4458,7 +4617,28 @@ export class ComparisonStore {
         containsReviewMarkup(working.markdown);
       let changed = false;
       const revision = current.revision;
-      if (disk && !hasWork && disk.text !== current.savedText) {
+      if (
+        disk &&
+        current.destinationPath === filename &&
+        current.autosave !== "none" &&
+        policy.autosave !== "none"
+      ) {
+        if (
+          this.adoptDocumentDisk(
+            current,
+            {
+              path: filename,
+              version: disk.version,
+              hash: hash(disk.text),
+              text: disk.text,
+              availability: "available",
+            },
+            "open",
+          )
+        ) {
+          changed = true;
+        }
+      } else if (disk && !hasWork && disk.text !== current.savedText) {
         current.draft = {
           ...working,
           markdown: disk.text,
@@ -6219,7 +6399,7 @@ export function comparisonRouter(
   router.get(
     "/:id",
     handle((req, res) => {
-      res.json(store.view(load(req)));
+      res.json(store.view(store.readCurrentReview(String(req.params.id))));
     }),
   );
   router.post(
