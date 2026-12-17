@@ -1,4 +1,8 @@
 export {
+  adoptReviewDisk,
+  type ReviewDiskBase,
+} from "./review-disk-adopt.js";
+export {
   reviewHistoryProposalIds,
   nextReviewIdentity,
 } from "./review-identities.js";
@@ -847,6 +851,382 @@ export function roughdraftAttachmentContexts(
   offsets: readonly number[],
 ): Map<number, string> {
   return projectRoughdraftMarkdown(markdown, offsets).contexts;
+}
+
+/** @internal Parsed annotation in both raw source offsets and clean prose offsets. */
+export interface RoughdraftEndmatterRecord {
+  body?: string;
+  by?: string;
+  at?: string;
+  re?: string;
+  status?: string;
+  resolved?: string;
+  [key: string]: unknown;
+}
+
+/** @internal Comment fragment inside a highlight group or standalone point comment. */
+export interface RoughdraftProjectedComment {
+  id: string;
+  hasExplicitId: boolean;
+  rawFrom: number;
+  rawTo: number;
+  content: string;
+  parentId: string | null;
+  author: string | null;
+  createdAt: string | null;
+}
+
+/** @internal Highlight anchor carrying one or more inline comments. */
+export interface RoughdraftProjectedHighlightGroup {
+  kind: "highlight-comments";
+  rawFrom: number;
+  rawTo: number;
+  anchorFrom: number;
+  anchorTo: number;
+  cleanFrom: number;
+  cleanTo: number;
+  anchorText: string;
+  comments: RoughdraftProjectedComment[];
+}
+
+/** @internal Standalone comment without highlighted text. */
+export interface RoughdraftProjectedPointComment {
+  kind: "point-comment";
+  rawFrom: number;
+  rawTo: number;
+  cleanFrom: number;
+  cleanTo: number;
+  comment: RoughdraftProjectedComment;
+}
+
+/** @internal Pending addition, deletion, or substitution span. */
+export interface RoughdraftProjectedSuggestion {
+  kind: "suggestion";
+  id: string;
+  hasExplicitId: boolean;
+  suggestionKind: RfmSuggestionKind;
+  rawFrom: number;
+  rawTo: number;
+  cleanFrom: number;
+  cleanTo: number;
+  rawCleanSlice: string;
+  originalText?: string;
+  proposedText: string;
+  author: string | null;
+  createdAt: string | null;
+}
+
+/** @internal Headless source/clean mapping for a single RFM document. */
+export interface RoughdraftProjection {
+  markdown: string;
+  bodyEnd: number;
+  cleanText: string;
+  charRawStart: number[];
+  annotations: Array<
+    | RoughdraftProjectedHighlightGroup
+    | RoughdraftProjectedPointComment
+    | RoughdraftProjectedSuggestion
+  >;
+  endmatter: {
+    raw: string | null;
+    comments: Map<string, RoughdraftEndmatterRecord>;
+    suggestions: Map<string, RoughdraftEndmatterRecord>;
+  };
+}
+
+const STRUCTURAL_RFM_ERRORS = new Set([
+  "unclosed-comment",
+  "unclosed-addition",
+  "unclosed-deletion",
+  "unclosed-substitution",
+  "invalid-metadata-syntax",
+  "invalid-endmatter-yaml",
+  "duplicate-id",
+  "self-reply",
+]);
+
+/** @internal Map between raw RFM body offsets and clean accepted prose offsets. */
+export function inspectRoughdraftProjection(
+  markdown: string,
+): RoughdraftProjection | null {
+  const validation = validateRoughdraftMarkdown(markdown);
+  if (
+    validation.errors.some((diagnostic) =>
+      STRUCTURAL_RFM_ERRORS.has(diagnostic.code),
+    )
+  ) {
+    return null;
+  }
+  if (roughdraftFrontmatterReviewIds(markdown).length > 0) return null;
+
+  const endmatter = parseRoughdraftEndmatter(markdown);
+  if (endmatter.data) {
+    for (const key of Object.keys(endmatter.data)) {
+      if (key !== "comments" && key !== "suggestions") return null;
+    }
+  }
+  for (const entry of [
+    ...endmatter.comments.values(),
+    ...endmatter.suggestions.values(),
+  ]) {
+    if (
+      entry.frontmatterAnchor === true ||
+      entry.codeAnchorEncoding === "backslash" ||
+      entry.literalChangeEncoding === "backslash"
+    ) {
+      return null;
+    }
+  }
+
+  const bodyEnd =
+    endmatter.offset === null
+      ? markdown.length
+      : markdown[endmatter.offset - 1] === "\r"
+        ? endmatter.offset - 1
+        : endmatter.offset;
+  const frontmatterEnd = frontmatterLength(markdown);
+  if (frontmatterEnd > bodyEnd) return null;
+
+  let cleanText = "";
+  const charRawStart: number[] = [];
+  const annotations: RoughdraftProjection["annotations"] = [];
+  const noopDiagnostic = () => {};
+  const pushCleanRun = (from: number, to: number) => {
+    if (to <= from) return;
+    cleanText += markdown.slice(from, to);
+    for (let index = from; index < to; index++) {
+      charRawStart.push(index);
+    }
+  };
+
+  let offset = 0;
+  let fence: FenceState | null = null;
+  const ordinary = /[^\\\n`{]+/y;
+  if (frontmatterEnd > 0) {
+    pushCleanRun(0, frontmatterEnd);
+    offset = frontmatterEnd;
+  }
+
+  while (offset < bodyEnd) {
+    if (offset >= frontmatterEnd && isLineStart(markdown, offset)) {
+      const marker = matchFence(markdown, offset, fence);
+      if (marker) fence = fence ? null : marker.fence;
+      if (marker || fence) {
+        const next = Math.min(nextLineOffset(markdown, offset), bodyEnd);
+        pushCleanRun(offset, next);
+        offset = next;
+        continue;
+      }
+    }
+    if (markdown[offset] === "\\") {
+      const next = Math.min(offset + 2, bodyEnd);
+      pushCleanRun(offset, next);
+      offset = next;
+      continue;
+    }
+    const codeEnd = matchInlineCodeSpan(markdown, offset);
+    if (codeEnd !== null) {
+      if (codeEnd > bodyEnd) return null;
+      pushCleanRun(offset, codeEnd);
+      offset = codeEnd;
+      continue;
+    }
+    if (markdown.startsWith("{==", offset)) {
+      const close = markdown.indexOf("==}", offset + 3);
+      if (close === -1 || close + 3 > bodyEnd) return null;
+      const anchorText = markdown.slice(offset + 3, close);
+      if (/\{(?:==|>>|\+\+|--|~~)/.test(anchorText)) return null;
+      let cursor = close + 3;
+      const comments: RoughdraftProjectedComment[] = [];
+      while (markdown.startsWith("{>>", cursor)) {
+        const parsed = parseComment(markdown, cursor, noopDiagnostic);
+        if (!parsed || parsed.endOffset > bodyEnd) return null;
+        const attrs = hydrateMetadataAttrs(
+          parsed.metadata,
+          endmatter,
+          "comment",
+        );
+        const id = attrs.get("id") ?? `comment-${parsed.offset.toString()}`;
+        const hasExplicitId = Boolean(
+          parsed.metadata &&
+            (parsed.metadata.kind === "reference" ||
+              parsed.metadata.attrs.has("id")),
+        );
+        const content =
+          parsed.content === "" && parsed.metadata?.kind === "reference"
+            ? (attrs.get("body") ?? "")
+            : parsed.content;
+        comments.push({
+          id,
+          hasExplicitId,
+          rawFrom: parsed.offset,
+          rawTo: parsed.endOffset,
+          content,
+          parentId: attrs.get("re") ?? null,
+          author: attrs.get("by") ?? null,
+          createdAt: attrs.get("at") ?? null,
+        });
+        cursor = parsed.endOffset;
+      }
+      if (!comments.length) return null;
+      const cleanFrom = cleanText.length;
+      pushCleanRun(offset + 3, close);
+      const cleanTo = cleanText.length;
+      annotations.push({
+        kind: "highlight-comments",
+        rawFrom: offset,
+        rawTo: cursor,
+        anchorFrom: offset + 3,
+        anchorTo: close,
+        cleanFrom,
+        cleanTo,
+        anchorText,
+        comments,
+      });
+      offset = cursor;
+      continue;
+    }
+    if (markdown.startsWith("{>>", offset)) {
+      const parsed = parseComment(markdown, offset, noopDiagnostic);
+      if (parsed) {
+        if (parsed.endOffset > bodyEnd) return null;
+        const attrs = hydrateMetadataAttrs(
+          parsed.metadata,
+          endmatter,
+          "comment",
+        );
+        const id = attrs.get("id") ?? `comment-${parsed.offset.toString()}`;
+        const hasExplicitId = Boolean(
+          parsed.metadata &&
+            (parsed.metadata.kind === "reference" ||
+              parsed.metadata.attrs.has("id")),
+        );
+        const content =
+          parsed.content === "" && parsed.metadata?.kind === "reference"
+            ? (attrs.get("body") ?? "")
+            : parsed.content;
+        annotations.push({
+          kind: "point-comment",
+          rawFrom: offset,
+          rawTo: parsed.endOffset,
+          cleanFrom: cleanText.length,
+          cleanTo: cleanText.length,
+          comment: {
+            id,
+            hasExplicitId,
+            rawFrom: parsed.offset,
+            rawTo: parsed.endOffset,
+            content,
+            parentId: attrs.get("re") ?? null,
+            author: attrs.get("by") ?? null,
+            createdAt: attrs.get("at") ?? null,
+          },
+        });
+        offset = parsed.endOffset;
+        continue;
+      }
+    }
+    const suggestion = parseSuggestion(markdown, offset, noopDiagnostic);
+    if (suggestion) {
+      if (suggestion.endOffset > bodyEnd) return null;
+      if (
+        /\{(?:==|>>|\+\+|--|~~)/.test(suggestion.text) ||
+        (suggestion.originalText !== undefined &&
+          /\{(?:==|>>|\+\+|--|~~)/.test(suggestion.originalText))
+      ) {
+        return null;
+      }
+      const attrs = hydrateMetadataAttrs(
+        suggestion.metadata,
+        endmatter,
+        "suggestion",
+      );
+      const id =
+        attrs.get("id") ?? `suggestion-${suggestion.offset.toString()}`;
+      const hasExplicitId = Boolean(
+        suggestion.metadata &&
+          (suggestion.metadata.kind === "reference" ||
+            suggestion.metadata.attrs.has("id")),
+      );
+      const cleanFrom = cleanText.length;
+      let rawCleanSlice = "";
+      if (suggestion.suggestionKind === "deletion") {
+        const start = offset + 3;
+        const end = suggestion.markerEndOffset - 3;
+        rawCleanSlice = markdown.slice(start, end);
+        pushCleanRun(start, end);
+      } else if (suggestion.suggestionKind === "substitution") {
+        const separator = findRoughdraftDelimiter(markdown, "~>", offset + 3);
+        if (separator === -1) return null;
+        const start = offset + 3;
+        rawCleanSlice = markdown.slice(start, separator);
+        pushCleanRun(start, separator);
+      }
+      const cleanTo = cleanText.length;
+      annotations.push({
+        kind: "suggestion",
+        id,
+        hasExplicitId,
+        suggestionKind: suggestion.suggestionKind,
+        rawFrom: offset,
+        rawTo: suggestion.endOffset,
+        cleanFrom,
+        cleanTo,
+        rawCleanSlice,
+        originalText: suggestion.originalText,
+        proposedText: suggestion.replacementText ?? suggestion.text,
+        author: attrs.get("by") ?? null,
+        createdAt: attrs.get("at") ?? null,
+      });
+      offset = suggestion.endOffset;
+      continue;
+    }
+    ordinary.lastIndex = offset;
+    if (ordinary.exec(markdown)) {
+      const next = Math.min(ordinary.lastIndex, bodyEnd);
+      pushCleanRun(offset, next);
+      offset = next;
+      continue;
+    }
+    pushCleanRun(offset, offset + 1);
+    offset++;
+  }
+
+  if (cleanText !== cleanRoughdraftMarkdown(markdown)) return null;
+
+  return {
+    markdown,
+    bodyEnd,
+    cleanText,
+    charRawStart,
+    annotations,
+    endmatter: {
+      raw: endmatter.raw,
+      comments: new Map(
+        [...endmatter.comments].map(([id, entry]) => [id, { ...entry }]),
+      ),
+      suggestions: new Map(
+        [...endmatter.suggestions].map(([id, entry]) => [id, { ...entry }]),
+      ),
+    },
+  };
+}
+
+/** @internal Serialize RFM YAML endmatter while preserving the exact body string. */
+export function serializeRoughdraftEndmatter(
+  body: string,
+  comments: ReadonlyMap<string, RoughdraftEndmatterRecord>,
+  suggestions: ReadonlyMap<string, RoughdraftEndmatterRecord>,
+): string {
+  if (!comments.size && !suggestions.size) return body;
+  const newline =
+    body.includes("\r\n") && !body.replaceAll("\r\n", "").includes("\n")
+      ? "\r\n"
+      : "\n";
+  const data: Record<string, unknown> = {};
+  if (comments.size > 0) data.comments = Object.fromEntries(comments);
+  if (suggestions.size > 0) data.suggestions = Object.fromEntries(suggestions);
+  return `${body}${newline}---${newline}${stringifyYaml(data).replaceAll("\n", newline)}`;
 }
 
 function projectRoughdraftMarkdown(
